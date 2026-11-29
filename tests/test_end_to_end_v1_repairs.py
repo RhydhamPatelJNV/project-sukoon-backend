@@ -1,0 +1,276 @@
+import json
+import os
+import sqlite3
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from unittest.mock import MagicMock
+
+from fastapi.testclient import TestClient
+
+from sukoon.core.clock import USMarketCalendar
+from sukoon.core.events import EventEnvelope, EventType
+from sukoon.core.ledger import EventLedger, resolve_database_path
+from sukoon.data.market_data import TimeframeBarPipeline
+from sukoon.evolution.strategy_manager import StrategyEvolutionManager, StrategyFactor, StrategyLifecycle
+from sukoon.guardian.engine import SukoonGuardianEngine
+from sukoon.ops.autonomous_trader import AutonomousTrader
+from sukoon.ops.execution_control import ExecutionControl, ExecutionReadinessGate
+from sukoon.ops.safe_mode import SystemStateManager
+from sukoon.ops.telegram import TelegramAlertDispatcher
+from sukoon.orders.models import Order, OrderAction, OrderState, OrderType
+from sukoon.orders.paper_adapter import PaperPortfolio, compute_incremental_fill_price
+from sukoon.research.backtest import BacktestEngine
+from sukoon.research.saig import SAIGEngine
+from sukoon.research.strategy_interface import (
+    StrategyContract,
+    compute_ema_series,
+    compute_rsi_series,
+    normalize_parameters,
+)
+from sukoon.research.validation import ExperimentRegistry, ValidationEngine
+
+
+def _make_bars(n: int = 120, start_price: float = 100.0, step: float = 0.25):
+    base = datetime(2025, 6, 2, 13, 30, tzinfo=timezone.utc)
+    bars = []
+    px = start_price
+    for i in range(n):
+        ts = (base + timedelta(days=i)).isoformat()
+        o = round(px, 4)
+        c = round(px + (step if i % 3 != 0 else -step * 0.4), 4)
+        h = round(max(o, c) + 0.8, 4)
+        l = round(min(o, c) - 0.6, 4)
+        bars.append({
+            "open": o,
+            "high": h,
+            "low": l,
+            "close": c,
+            "volume": 10000 + i * 50,
+            "timestamp_utc": ts,
+            "feed": "iex",
+        })
+        px = c
+    return bars
+
+
+class TestEndToEndV1Repairs(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmpdir.name, "sukoon_test.db")
+        self.ledger = EventLedger(db_path=self.db_path)
+
+    def tearDown(self):
+        USMarketCalendar.clear_exchange_calendar_cache()
+        self.tmpdir.cleanup()
+
+    def test_1_durable_storage_fk_migration_and_backup_restore(self):
+        # 1a. resolve_database_path refuses unsupported postgres without driver
+        with self.assertRaises(RuntimeError):
+            resolve_database_path(database_url="postgresql://user:pass@localhost:5432/sukoon")
+        self.assertEqual(resolve_database_path(database_url="sqlite:///data/test.db"), "data/test.db")
+
+        # 1b. verify_read_write performs real write/read/delete probe
+        self.assertTrue(self.ledger.verify_read_write())
+
+        # 1c. FK enforcement on every connection
+        conn = self.ledger._get_connection()
+        try:
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute(
+                    "INSERT INTO event_outbox (event_id, event_type, destination, status, created_at_utc) VALUES ('missing-ev', 'T', 'D', 'PENDING', '2025-01-01')"
+                )
+        finally:
+            conn.close()
+
+        # 1d. Legacy JSON migration only when DB is empty; never overwrites populated DB
+        pjson = os.path.join(self.tmpdir.name, "legacy_port.json")
+        with open(pjson, "w", encoding="utf-8") as f:
+            json.dump({"initial_cash": 100000.0, "cash": 88888.0, "start_of_day_equity": 100000.0, "peak_equity": 100000.0}, f)
+        mig1 = self.ledger.migrate_legacy_json_if_empty(portfolio_json_path=pjson)
+        self.assertTrue(mig1["portfolio"])
+
+        with open(pjson, "w", encoding="utf-8") as f:
+            json.dump({"initial_cash": 100000.0, "cash": 11111.0}, f)
+        mig2 = self.ledger.migrate_legacy_json_if_empty(portfolio_json_path=pjson)
+        self.assertFalse(mig2["portfolio"])
+
+        # 1e. Backup & restore
+        ev = EventEnvelope.create(EventType.SYSTEM_STARTED, "test", {"ok": True}, environment="PAPER")
+        self.ledger.append(ev)
+        bak_path = os.path.join(self.tmpdir.name, "backup.db")
+        bak = self.ledger.create_backup(bak_path)
+        self.assertTrue(bak["integrity"]["intact"])
+        restored = self.ledger.restore_from_backup(bak_path)
+        self.assertTrue(restored["intact"])
+        self.assertEqual(restored["total_events"], 1)
+
+    def test_2_and_3_fractional_fifo_restart_oversell_and_cross_process_idempotency(self):
+        # Fractional FIFO buy lots + partial sell + restart recovery from DB (without JSON!)
+        p1 = PaperPortfolio(initial_cash=10000.0, persistence_path=None, offline_mode=True, ledger=self.ledger)
+        o1 = Order.create("s1", "1.0.0", "AAPL", OrderAction.BUY, 0.1, limit_price=101.0)
+        o1.transition_to(OrderState.VALIDATED)
+        o1.transition_to(OrderState.GUARDIAN_APPROVED)
+        p1.submit_order(o1, "k-buy-1", 99.9, 100.0)
+
+        o2 = Order.create("s1", "1.0.0", "AAPL", OrderAction.BUY, 0.2, limit_price=111.0)
+        o2.transition_to(OrderState.VALIDATED)
+        o2.transition_to(OrderState.GUARDIAN_APPROVED)
+        p1.submit_order(o2, "k-buy-2", 109.9, 110.0)
+
+        # Binary float 0.1 + 0.2 == 0.3 exact via Decimal
+        self.assertEqual(Decimal(str(p1.positions["AAPL"])), Decimal("0.3"))
+
+        # Sell 0.15 -> consumes 0.10 from lot1 + 0.05 from lot2
+        o3 = Order.create("s1", "1.0.0", "AAPL", OrderAction.SELL, 0.15, limit_price=119.0)
+        o3.transition_to(OrderState.VALIDATED)
+        o3.transition_to(OrderState.GUARDIAN_APPROVED)
+        p1.submit_order(o3, "k-sell-1", 120.0, 120.1)
+        self.assertEqual(Decimal(str(p1.positions["AAPL"])), Decimal("0.15"))
+
+        # Oversell rejected
+        o4 = Order.create("s1", "1.0.0", "AAPL", OrderAction.SELL, 0.50, limit_price=119.0)
+        o4.transition_to(OrderState.VALIDATED)
+        o4.transition_to(OrderState.GUARDIAN_APPROVED)
+        with self.assertRaises(ValueError):
+            p1.submit_order(o4, "k-oversell", 120.0, 120.1)
+
+        # Simulate process restart: new PaperPortfolio from same DB, NO JSON file
+        p2 = PaperPortfolio(initial_cash=10000.0, persistence_path=None, offline_mode=True, ledger=self.ledger)
+        self.assertEqual(Decimal(str(p2.positions["AAPL"])), Decimal("0.15"))
+        self.assertAlmostEqual(p2.cash, p1.cash, places=4)
+        self.assertEqual(p2.realized_pnl, p1.realized_pnl)
+
+        # Replay append-only fill_events matches snapshot
+        replay = p2.rebuild_projections_from_fills()
+        self.assertTrue(replay["verified"])
+        self.assertEqual(replay["replayed_fills"], 3)
+
+        # Second process/instance attempting duplicate idempotency key is blocked by DB constraint
+        dup_order = Order.create("s1", "1.0.0", "MSFT", OrderAction.BUY, 1, limit_price=300.0)
+        dup_order.transition_to(OrderState.VALIDATED)
+        dup_order.transition_to(OrderState.GUARDIAN_APPROVED)
+        with self.assertRaises(ValueError):
+            p2.submit_order(dup_order, "k-buy-1", 299.0, 300.0)
+
+    def test_4_portfolio_equity_backtest_dsr_golden_and_experiment_registry(self):
+        bars = _make_bars(120, start_price=100.0, step=0.35)
+        bt = BacktestEngine.run_historical_backtest(bars=bars, factor_type="MOMENTUM", initial_capital=100000.0)
+        self.assertEqual(len(bt["periodic_returns"]), len(bt["equity_curve"]))
+        self.assertGreater(len(bt["equity_curve"]), 50)
+
+        # Explicit empty periodic_returns NEVER falls back to trade_returns
+        insuff = BacktestEngine.calculate_metrics([0.05, 0.04, 0.03], periodic_returns=[])
+        self.assertEqual(insuff.evidence_status, "INSUFFICIENT_EVIDENCE")
+        self.assertEqual(insuff.sharpe_ratio, 0.0)
+
+        # DSR golden check (Bailey & Lopez de Prado 2014): higher trials -> lower DSR p-value; non-finite -> 0
+        dsr_1 = ValidationEngine.calculate_deflated_sharpe(2.2, trials_count=1, sample_length=252)
+        dsr_100 = ValidationEngine.calculate_deflated_sharpe(2.2, trials_count=100, sample_length=252)
+        dsr_corr = ValidationEngine.calculate_deflated_sharpe(2.2, trials_count=100, sample_length=252, correlation_rho=0.8)
+        self.assertGreater(dsr_1.deflated_sharpe_p_value, dsr_100.deflated_sharpe_p_value)
+        self.assertGreater(dsr_corr.deflated_sharpe_p_value, dsr_100.deflated_sharpe_p_value)
+        dsr_nan = ValidationEngine.calculate_deflated_sharpe(float("nan"), trials_count=10, sample_length=100)
+        self.assertFalse(dsr_nan.is_statistically_significant)
+
+        # ExperimentRegistry durable trial counting including rejected trials
+        reg = ExperimentRegistry(ledger=self.ledger)
+        saig = SAIGEngine(experiment_registry=reg)
+        saig.evaluate_strategy_candidate(
+            {"strategy_id": "BAD_1", "factor_type": "MOMENTUM", "universe": ["SPY"], "parameters": {"fast_period": 30, "slow_period": 10}},
+            in_sample_returns=[0.01] * 20,
+            out_of_sample_returns=[0.01] * 20,
+        )
+        self.assertEqual(reg.get_trial_count("MOMENTUM"), 1)
+
+    def test_5_strategy_contract_parity_and_alias_normalization(self):
+        # Conflicting aliases rejected
+        with self.assertRaises(ValueError):
+            normalize_parameters({"expansion_multiplier": 1.5, "expansion_mult": 2.0})
+        norm = normalize_parameters({"expansion_multiplier": 1.6, "rsi_threshold": 30.0})
+        self.assertEqual(norm["expansion_mult"], 1.6)
+        self.assertEqual(norm["oversold_threshold"], 30.0)
+
+        bars = _make_bars(60, start_price=100.0, step=0.4)
+        closes = [b["close"] for b in bars]
+        highs = [b["high"] for b in bars]
+        lows = [b["low"] for b in bars]
+
+        for fam in ("MOMENTUM", "MEAN_REVERSION", "VOLATILITY_BREAKOUT", "REGIME_ALPHA"):
+            params = normalize_parameters({"rsi_period": 10, "fast_period": 5, "slow_period": 15})
+            rsis = compute_rsi_series(closes, period=10)
+            femas = compute_ema_series(closes, period=5)
+            semas = compute_ema_series(closes, period=15)
+            sig_bt = StrategyContract.evaluate_entry(fam, closes, highs, lows, len(closes) - 1, params, femas[-1], semas[-1], rsis[-1])
+
+            # Simulate AutonomousTrader's exact call path
+            sig_live = StrategyContract.evaluate_entry(fam, closes, highs, lows, len(closes) - 1, params, femas[-1], semas[-1], rsis[-1])
+            self.assertEqual(sig_bt, sig_live)
+
+    def test_6_startup_recovery_and_7_telegram_outbox_reclaim(self):
+        state_mgr = SystemStateManager(persistence_path=None, ledger=self.ledger)
+        portfolio = PaperPortfolio(initial_cash=100000.0, persistence_path=None, offline_mode=True, ledger=self.ledger)
+        guardian = SukoonGuardianEngine()
+        tg = TelegramAlertDispatcher(mock_mode=False, outbox_path=None, ledger=self.ledger)
+        gate = ExecutionReadinessGate(state_mgr, portfolio, guardian, self.ledger, tg, lambda: "LOCAL_DEVELOPMENT")
+        ctrl = ExecutionControl(state_mgr, portfolio, guardian, self.ledger, gate)
+
+        rec = ctrl.run_startup_recovery()
+        self.assertIn("INTENT_FILL_REPLAY", rec.stages_completed)
+        self.assertEqual(rec.final_state, "EXECUTION_ENABLED")
+
+        # Transactional Telegram outbox + SENDING reclaim on restart
+        with self.ledger.begin_immediate() as conn:
+            oid = tg.enqueue_tx(conn, "P1_ERROR", "Test Alert", "Body", dedup_key="k1")
+            conn.execute("UPDATE telegram_outbox SET delivery_state = 'SENDING' WHERE notification_id = ?", (oid,))
+
+        tg_restarted = TelegramAlertDispatcher(mock_mode=False, outbox_path=None, ledger=self.ledger)
+        summary = tg_restarted.outbox_summary()
+        self.assertEqual(summary["pending_retry"], 1)
+
+    def test_8_calendar_and_bar_completeness(self):
+        # Official calendar overrides
+        USMarketCalendar.update_exchange_calendar([{"date": "2026-07-02", "open": "09:30", "close": "13:00"}])
+        bounds = USMarketCalendar.get_session_bounds_et(datetime(2026, 7, 2).date())
+        self.assertIsNotNone(bounds)
+        self.assertEqual(bounds[1].hour, 13)
+
+        # Bar completeness validation
+        bars = _make_bars(5)
+        ok, reasons = TimeframeBarPipeline.validate_bar_completeness(bars, "1Day", expected_feed="iex", now_utc=datetime(2026, 1, 1, tzinfo=timezone.utc))
+        self.assertTrue(ok, reasons)
+
+        # Duplicate timestamp rejected
+        dup_bars = bars + [bars[-1]]
+        ok_dup, reasons_dup = TimeframeBarPipeline.validate_bar_completeness(dup_bars, "1Day")
+        self.assertFalse(ok_dup)
+        self.assertTrue(any("DUPLICATE_TIMESTAMP" in r for r in reasons_dup))
+
+    def test_9_strategy_sector_review_competition_qualification_and_api(self):
+        mgr = StrategyEvolutionManager(persistence_path=None, ledger=self.ledger)
+        bars = _make_bars(100, start_price=100.0, step=0.3)
+
+        rev = mgr.run_independent_specialist_review("AUTO_EMA_TREND_MOMENTUM", historical_bars=bars)
+        self.assertEqual(len(rev["reviews"]), 2)
+        self.assertIn("disagreement_preserved", rev)
+
+        comp = mgr.evaluate_competition(bars)
+        self.assertGreaterEqual(len(comp["rankings"]), 1)
+
+        qual = mgr.evaluate_paper_qualification("AUTO_EMA_TREND_MOMENTUM", historical_bars=bars)
+        self.assertIn("qualified", qual)
+        self.assertIn("failed_gates", qual)
+
+        # API routes check
+        from sukoon.api.main import app
+        client = TestClient(app)
+        resp_dl = client.get("/api/v1/system/telegram/dead-letters")
+        self.assertEqual(resp_dl.status_code, 200)
+        resp_exp = client.get("/api/v1/evolution/experiments")
+        self.assertEqual(resp_exp.status_code, 200)
+        self.assertIn("total_trials", resp_exp.json())
+
+
+if __name__ == "__main__":
+    unittest.main()

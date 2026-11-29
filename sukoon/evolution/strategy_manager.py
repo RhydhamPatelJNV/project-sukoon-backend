@@ -21,16 +21,29 @@ import httpx
 
 from sukoon.research.backtest import BacktestEngine
 from sukoon.research.saig import SAIGEngine, SAIGVerdict, AdversarialSeverity
+from sukoon.research.validation import ExperimentRegistry
 
 
 class StrategyLifecycle(str, Enum):
     DISCOVERED = "DISCOVERED"                   # Newly synthesized hypothesis (non-runnable)
+    GENERATED = "GENERATED"                     # Structured specification generated (non-runnable)
     RESEARCH = "RESEARCH"                       # Quantitative research phase (non-runnable)
+    REVIEWING = "REVIEWING"                     # Independent specialist review (non-runnable)
     BACKTESTING = "BACKTESTING"                 # Historical backtest phase (non-runnable)
+    VALIDATING = "VALIDATING"                   # Statistical validation phase (non-runnable)
+    OUT_OF_SAMPLE = "OUT_OF_SAMPLE"             # Out-of-sample evaluation (non-runnable)
+    ROBUSTNESS_TESTING = "ROBUSTNESS_TESTING"   # Sensitivity & stress testing (non-runnable)
+    COMPETITION = "COMPETITION"                 # Multi-strategy standardized competition (non-runnable)
+    PAPER_QUALIFICATION = "PAPER_QUALIFICATION" # Final pre-paper gate (non-runnable)
     INCUBATING = "INCUBATING"                   # Paper incubating, accumulating >=20 trades & >=7d
+    PAPER_ACTIVE = "PAPER_ACTIVE"               # Qualified paper-trading deployment
     CONFIDENT_ACTIVE = "CONFIDENT_ACTIVE"       # Statistically verified & SAIG PASS
+    PROMOTION_ELIGIBLE = "PROMOTION_ELIGIBLE"   # Eligible for operator live review (live still locked)
     PROBATION = "PROBATION"                     # Paper-only restricted sizing
     PAUSED = "PAUSED"                           # Operator-paused: strictly non-runnable
+    NEEDS_REVISION = "NEEDS_REVISION"           # Critic/validator requested revision (non-runnable)
+    SUSPENDED = "SUSPENDED"                     # Auto-suspended due to breach (non-runnable)
+    QUARANTINED = "QUARANTINED"                 # Quarantined due to anomaly/decay (non-runnable)
     REJECTED = "REJECTED"                       # Failed SAIG / validation: non-runnable
     RETIRED = "RETIRED"                         # Retired: non-runnable
     DROPPED = "DROPPED"                         # Legacy alias for retired: non-runnable
@@ -105,20 +118,77 @@ class StrategyEvolutionManager:
     """Governs the autonomous generation, continuous confidence monitoring,
     promotion, demotion, and simultaneous execution of trading strategies."""
 
-    def __init__(self, persistence_path: Optional[str] = "data/strategies_lifecycle.json") -> None:
+    def __init__(
+        self,
+        persistence_path: Optional[str] = "data/strategies_lifecycle.json",
+        ledger: Optional[Any] = None,
+        cortex_runtime: Optional[Any] = None,
+    ) -> None:
         self.persistence_path = persistence_path
+        self.ledger = ledger
+        self.cortex_runtime = cortex_runtime
         self.strategies: Dict[str, DynamicStrategy] = {}
         self.simultaneous_enabled: bool = True
         self.confidence_threshold_high: float = 75.0   # Upheld for production / real money
         self.confidence_threshold_drop: float = 45.0   # Automatically dropped
         self.max_concurrent_active: int = 4
-        self.saig_engine = SAIGEngine()
+        self.experiment_registry = ExperimentRegistry(ledger=ledger)
+        self.saig_engine = SAIGEngine(experiment_registry=self.experiment_registry)
+        self.reviews: Dict[str, List[Dict[str, Any]]] = {}
+        self.competitions: List[Dict[str, Any]] = []
 
-        self._load_from_disk()
+        if self.ledger is not None:
+            if self.persistence_path and os.path.exists(self.persistence_path):
+                self.ledger.migrate_legacy_json_if_empty(strategies_json_path=self.persistence_path)
+            self._load_from_db()
+        if not self.strategies:
+            self._load_from_disk()
 
         # If empty, autonomously initialize diverse initial candidate pool
         if not self.strategies:
             self.bootstrap_initial_strategies()
+
+    def _deserialize_strategy(self, item: Dict[str, Any]) -> DynamicStrategy:
+        return DynamicStrategy(
+            strategy_id=item["strategy_id"],
+            name=item["name"],
+            hypothesis=item["hypothesis"],
+            factor_type=StrategyFactor(item["factor_type"]),
+            universe=item["universe"],
+            timeframe=item["timeframe"],
+            parameters=item["parameters"],
+            lifecycle=StrategyLifecycle(item["lifecycle"]),
+            confidence_score=float(item.get("confidence_score", 65.0)),
+            confidence_rationale=item.get("confidence_rationale", ""),
+            total_trades=item.get("total_trades", 0),
+            winning_trades=item.get("winning_trades", 0),
+            losing_trades=item.get("losing_trades", 0),
+            win_rate=float(item.get("win_rate", 0.0)),
+            profit_factor=float(item.get("profit_factor", 1.0)),
+            sharpe_ratio=float(item.get("sharpe_ratio", 0.0)),
+            total_pnl=float(item.get("total_pnl", 0.0)),
+            max_drawdown_pct=float(item.get("max_drawdown_pct", 0.0)),
+            consecutive_losses=item.get("consecutive_losses", 0),
+            created_at_utc=item.get("created_at_utc", ""),
+            last_evaluated_utc=item.get("last_evaluated_utc", ""),
+            is_user_overridden=item.get("is_user_overridden", False),
+            trade_returns=[float(x) for x in item.get("trade_returns", [])]
+        )
+
+    def _load_from_db(self) -> None:
+        if not self.ledger:
+            return
+        conn = self.ledger._get_connection()
+        try:
+            rows = conn.execute("SELECT payload_json FROM strategy_lifecycle_state").fetchall()
+            for r in rows:
+                try:
+                    self.strategies[json.loads(r[0])["strategy_id"]] = self._deserialize_strategy(json.loads(r[0]))
+                except Exception:
+                    pass
+        finally:
+            if self.ledger._shared_conn is None:
+                conn.close()
 
     def _load_from_disk(self) -> None:
         if not self.persistence_path or not os.path.exists(self.persistence_path):
@@ -127,36 +197,32 @@ class StrategyEvolutionManager:
             with open(self.persistence_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             for item in data.get("strategies", []):
-                strat = DynamicStrategy(
-                    strategy_id=item["strategy_id"],
-                    name=item["name"],
-                    hypothesis=item["hypothesis"],
-                    factor_type=StrategyFactor(item["factor_type"]),
-                    universe=item["universe"],
-                    timeframe=item["timeframe"],
-                    parameters=item["parameters"],
-                    lifecycle=StrategyLifecycle(item["lifecycle"]),
-                    confidence_score=float(item.get("confidence_score", 65.0)),
-                    confidence_rationale=item.get("confidence_rationale", ""),
-                    total_trades=item.get("total_trades", 0),
-                    winning_trades=item.get("winning_trades", 0),
-                    losing_trades=item.get("losing_trades", 0),
-                    win_rate=float(item.get("win_rate", 0.0)),
-                    profit_factor=float(item.get("profit_factor", 1.0)),
-                    sharpe_ratio=float(item.get("sharpe_ratio", 0.0)),
-                    total_pnl=float(item.get("total_pnl", 0.0)),
-                    max_drawdown_pct=float(item.get("max_drawdown_pct", 0.0)),
-                    consecutive_losses=item.get("consecutive_losses", 0),
-                    created_at_utc=item.get("created_at_utc", ""),
-                    last_evaluated_utc=item.get("last_evaluated_utc", ""),
-                    is_user_overridden=item.get("is_user_overridden", False),
-                    trade_returns=[float(x) for x in item.get("trade_returns", [])]
-                )
+                strat = self._deserialize_strategy(item)
                 self.strategies[strat.strategy_id] = strat
         except Exception as e:
             print(f"[StrategyEvolution] Warning: failed to load persistence: {e}")
 
     def save_to_disk(self) -> None:
+        if self.ledger is not None:
+            try:
+                now_str = datetime.now(timezone.utc).isoformat()
+                with self.ledger.begin_immediate() as conn:
+                    for s in self.strategies.values():
+                        conn.execute(
+                            """
+                            INSERT INTO strategy_lifecycle_state (
+                                strategy_id, lifecycle, confidence_score, payload_json, updated_at_utc
+                            ) VALUES (?, ?, ?, ?, ?)
+                            ON CONFLICT(strategy_id) DO UPDATE SET
+                                lifecycle = excluded.lifecycle,
+                                confidence_score = excluded.confidence_score,
+                                payload_json = excluded.payload_json,
+                                updated_at_utc = excluded.updated_at_utc
+                            """,
+                            (s.strategy_id, s.lifecycle.value, float(s.confidence_score), json.dumps(asdict(s), sort_keys=True), now_str),
+                        )
+            except Exception as e:
+                print(f"[StrategyEvolution] Warning: failed to persist strategies to DB: {e}")
         if not self.persistence_path:
             return
         try:
@@ -396,9 +462,11 @@ class StrategyEvolutionManager:
             oos_ret = bt["out_of_sample_returns"]
 
         spec_dict = asdict(strat)
-        # Count total attempted hypotheses in this strategy's factor family as empirical trials_count (Section 11.6)
+        spec_dict["experiment_registry"] = self.experiment_registry
+        reg_trials = self.experiment_registry.get_trial_count(strat.factor_type.value)
         spec_dict["trials_count"] = max(
             1,
+            reg_trials,
             sum(1 for s in self.strategies.values() if s.factor_type == strat.factor_type),
         )
         return self.saig_engine.evaluate_strategy_candidate(
@@ -420,7 +488,12 @@ class StrategyEvolutionManager:
         """Returns strategies eligible for execution. Supports simultaneous execution."""
         eligible = [
             s for s in self.strategies.values()
-            if s.lifecycle in (StrategyLifecycle.CONFIDENT_ACTIVE, StrategyLifecycle.INCUBATING, StrategyLifecycle.PROBATION)
+            if s.lifecycle in (
+                StrategyLifecycle.CONFIDENT_ACTIVE,
+                StrategyLifecycle.PAPER_ACTIVE,
+                StrategyLifecycle.INCUBATING,
+                StrategyLifecycle.PROBATION,
+            )
         ]
         # Sort by confidence descending
         eligible.sort(key=lambda s: s.confidence_score, reverse=True)
@@ -462,3 +535,188 @@ class StrategyEvolutionManager:
 
     def list_all_strategies(self) -> List[Dict[str, Any]]:
         return [asdict(s) for s in self.strategies.values()]
+
+    def run_independent_specialist_review(
+        self,
+        strategy_id: str,
+        historical_bars: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Executes independent generator/researcher vs critic/overfitting review via CortexRuntime
+        (when configured) and deterministic SAIG mathematical checks, preserving disagreements.
+        """
+        strat = self.strategies.get(strategy_id)
+        if not strat:
+            raise KeyError(f"Strategy {strategy_id} not found.")
+
+        saig_verdict = self.audit_strategy(strategy_id, historical_bars=historical_bars)
+        reviews: List[Dict[str, Any]] = []
+        now_str = datetime.now(timezone.utc).isoformat()
+
+        # 1. Strategy Researcher / Proponent view
+        proponent_verdict = "APPROVE_FOR_VALIDATION" if strat.confidence_score >= 50.0 else "NEEDS_TUNING"
+        proponent_rationale = f"Hypothesis '{strat.hypothesis}' targets {strat.factor_type.value} on {strat.universe}."
+        if self.cortex_runtime is not None:
+            try:
+                from sukoon.cortex.catalog import get_specialist
+                card = get_specialist("G08-R01") or get_specialist("G01-R01")
+                if card:
+                    out = self.cortex_runtime.execute_specialist_task(
+                        card,
+                        f"rev-prop-{strategy_id}-{uuid.uuid4().hex[:6]}",
+                        {"strategy_id": strategy_id, "hypothesis": strat.hypothesis, "parameters": strat.parameters},
+                    )
+                    if out.findings:
+                        proponent_rationale = out.findings[0].claim
+            except Exception:
+                pass
+        reviews.append({
+            "review_id": f"rev-{uuid.uuid4().hex[:10]}",
+            "strategy_id": strategy_id,
+            "specialist_id": "G08-R01",
+            "role": "Strategy Researcher",
+            "verdict": proponent_verdict,
+            "confidence": strat.confidence_score,
+            "rationale": proponent_rationale,
+            "created_at_utc": now_str,
+        })
+
+        # 2. Independent Strategy Critic & Overfitting Investigator (cannot be overridden by proponent)
+        critic_verdict = "PASS" if saig_verdict.passed else "CHALLENGE"
+        critic_rationale = (
+            f"SAIG verdict {saig_verdict.verdict} with {len(saig_verdict.objections)} objections "
+            f"({saig_verdict.critical_objections_count} critical)."
+        )
+        if self.cortex_runtime is not None:
+            try:
+                from sukoon.cortex.catalog import get_specialist
+                card = get_specialist("G15-R01")
+                if card:
+                    out = self.cortex_runtime.execute_specialist_task(
+                        card,
+                        f"rev-crit-{strategy_id}-{uuid.uuid4().hex[:6]}",
+                        {"strategy_id": strategy_id, "saig_verdict": saig_verdict.verdict, "objections": [o.objection_title for o in saig_verdict.objections]},
+                    )
+                    if out.findings:
+                        critic_rationale = f"{critic_rationale} | Cortex: {out.findings[0].claim}"
+            except Exception:
+                pass
+        reviews.append({
+            "review_id": f"rev-{uuid.uuid4().hex[:10]}",
+            "strategy_id": strategy_id,
+            "specialist_id": "G15-R01",
+            "role": "Overfitting & Strategy Critic",
+            "verdict": critic_verdict,
+            "confidence": 100.0 if not saig_verdict.passed else 85.0,
+            "rationale": critic_rationale,
+            "objections": [o.objection_title for o in saig_verdict.objections],
+            "created_at_utc": now_str,
+        })
+
+        disagreement = (proponent_verdict == "APPROVE_FOR_VALIDATION" and critic_verdict == "CHALLENGE")
+        self.reviews[strategy_id] = reviews
+
+        if self.ledger is not None:
+            try:
+                with self.ledger.begin_immediate() as conn:
+                    for rv in reviews:
+                        conn.execute(
+                            """
+                            INSERT INTO strategy_reviews (
+                                review_id, strategy_id, specialist_id, verdict, confidence, payload_json, created_at_utc
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (rv["review_id"], strategy_id, rv["specialist_id"], rv["verdict"], float(rv["confidence"]), json.dumps(rv, sort_keys=True), now_str),
+                        )
+            except Exception:
+                pass
+
+        return {
+            "strategy_id": strategy_id,
+            "reviews": reviews,
+            "disagreement_preserved": disagreement,
+            "saig_verdict": saig_verdict.verdict,
+            "saig_passed": saig_verdict.passed,
+        }
+
+    def evaluate_competition(
+        self,
+        historical_bars: List[Dict[str, Any]],
+        initial_capital: float = 100000.0,
+    ) -> Dict[str, Any]:
+        """Standardized multi-strategy competition on identical bars, capital, and transaction costs."""
+        rankings: List[Dict[str, Any]] = []
+        for strat in self.strategies.values():
+            if strat.lifecycle in (StrategyLifecycle.RETIRED, StrategyLifecycle.DROPPED, StrategyLifecycle.REJECTED):
+                continue
+            bt = BacktestEngine.run_historical_backtest(
+                bars=historical_bars,
+                factor_type=strat.factor_type.value,
+                parameters=strat.parameters,
+                initial_capital=initial_capital,
+            )
+            m = bt["metrics"]
+            saig_v = self.audit_strategy(strat.strategy_id, historical_bars=historical_bars)
+            composite = round(
+                (m.sharpe_ratio * 0.45) + (m.calmar_ratio * 0.25) - (m.max_drawdown_pct * 2.0) + (0.5 if saig_v.passed else -1.0),
+                4,
+            )
+            rankings.append({
+                "strategy_id": strat.strategy_id,
+                "name": strat.name,
+                "factor_type": strat.factor_type.value,
+                "sharpe_ratio": m.sharpe_ratio,
+                "sortino_ratio": m.sortino_ratio,
+                "max_drawdown_pct": m.max_drawdown_pct,
+                "total_trades": m.total_trades,
+                "evidence_status": m.evidence_status,
+                "saig_verdict": saig_v.verdict,
+                "saig_passed": saig_v.passed,
+                "composite_score": composite,
+            })
+        rankings.sort(key=lambda r: (r["saig_passed"], r["composite_score"]), reverse=True)
+        comp = {
+            "competition_id": f"comp-{uuid.uuid4().hex[:10]}",
+            "evaluated_at_utc": datetime.now(timezone.utc).isoformat(),
+            "initial_capital": initial_capital,
+            "bars_count": len(historical_bars),
+            "rankings": rankings,
+        }
+        self.competitions.append(comp)
+        if self.ledger is not None:
+            try:
+                with self.ledger.begin_immediate() as conn:
+                    conn.execute(
+                        "INSERT INTO strategy_competitions (competition_id, payload_json, created_at_utc) VALUES (?, ?, ?)",
+                        (comp["competition_id"], json.dumps(comp, sort_keys=True), comp["evaluated_at_utc"]),
+                    )
+            except Exception:
+                pass
+        return comp
+
+    def evaluate_paper_qualification(
+        self,
+        strategy_id: str,
+        historical_bars: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Evaluates all mandatory qualification gates before paper deployment."""
+        strat = self.strategies.get(strategy_id)
+        if not strat:
+            raise KeyError(f"Strategy {strategy_id} not found.")
+        failed_gates: List[str] = []
+        if not strat.hypothesis or not strat.universe:
+            failed_gates.append("INCOMPLETE_SPECIFICATION")
+        saig_v = self.audit_strategy(strategy_id, historical_bars=historical_bars)
+        if not saig_v.passed:
+            failed_gates.append(f"SAIG_FAILED:{saig_v.verdict}")
+        review_res = self.run_independent_specialist_review(strategy_id, historical_bars=historical_bars)
+        if review_res.get("disagreement_preserved"):
+            failed_gates.append("UNRESOLVED_SPECIALIST_DISAGREEMENT")
+        qualified = len(failed_gates) == 0
+        return {
+            "strategy_id": strategy_id,
+            "qualified": qualified,
+            "failed_gates": failed_gates,
+            "saig_verdict": saig_v.verdict,
+            "evaluated_at_utc": datetime.now(timezone.utc).isoformat(),
+        }

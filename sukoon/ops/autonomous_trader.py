@@ -25,7 +25,12 @@ from sukoon.evolution.strategy_manager import StrategyEvolutionManager, Strategy
 from sukoon.guardian.engine import SukoonGuardianEngine
 from sukoon.orders.models import Order, OrderAction, OrderState, OrderType
 from sukoon.orders.paper_adapter import PaperPortfolio
-from sukoon.research.strategy_interface import StrategyContract
+from sukoon.research.strategy_interface import (
+    StrategyContract,
+    compute_ema_series,
+    compute_rsi_series,
+    normalize_parameters,
+)
 
 
 class AutonomousTrader:
@@ -166,36 +171,14 @@ class AutonomousTrader:
         return quotes
 
     def _compute_rsi(self, prices: List[float], period: int = 14) -> float:
-        """Calculates standard Relative Strength Index (RSI)."""
-        if len(prices) < period + 1:
-            return 50.0
-        gains = []
-        losses = []
-        for i in range(1, len(prices)):
-            diff = prices[i] - prices[i - 1]
-            if diff > 0:
-                gains.append(diff)
-                losses.append(0.0)
-            else:
-                gains.append(0.0)
-                losses.append(abs(diff))
-
-        avg_gain = sum(gains[-period:]) / period
-        avg_loss = sum(losses[-period:]) / period
-        if avg_loss == 0:
-            return 100.0
-        rs = avg_gain / avg_loss
-        return round(100.0 - (100.0 / (1.0 + rs)), 2)
+        """Calculates canonical Wilder's smoothed Relative Strength Index (RSI) via StrategyContract."""
+        series = compute_rsi_series(prices, period=period)
+        return series[-1] if series else 50.0
 
     def _compute_ema(self, prices: List[float], period: int) -> float:
-        """Calculates Exponential Moving Average."""
-        if not prices:
-            return 0.0
-        multiplier = 2.0 / (period + 1.0)
-        ema = prices[0]
-        for p in prices[1:]:
-            ema = (p - ema) * multiplier + ema
-        return round(ema, 2)
+        """Calculates canonical Exponential Moving Average via StrategyContract."""
+        series = compute_ema_series(prices, period=period)
+        return round(series[-1], 2) if series else 0.0
 
     async def _query_groq_rationale(self, symbol: str, action: str, price: float, rsi: float, reason: str, strat_name: str, confidence: float) -> str:
         """Asks Groq AI Quantitative Specialist for 1-sentence analytical reasoning."""
@@ -305,12 +288,13 @@ class AutonomousTrader:
             if not self.evolution_mgr.simultaneous_enabled and executed_this_cycle >= 1:
                 break
 
-            params = strat.parameters
-            fast_p = params.get("fast_period", 9)
-            slow_p = params.get("slow_period", 21)
-            take_profit_pct = params.get("take_profit_pct", 2.2) / 100.0
-            stop_loss_pct = params.get("stop_loss_pct", 1.2) / 100.0
-            rsi_oversold = params.get("oversold_threshold", 32.0)
+            params = normalize_parameters(strat.parameters)
+            fast_p = int(params["fast_period"])
+            slow_p = int(params["slow_period"])
+            rsi_p = int(params["rsi_period"])
+            take_profit_pct = float(params["take_profit_pct"]) / 100.0
+            stop_loss_pct = float(params["stop_loss_pct"]) / 100.0
+            rsi_oversold = float(params["oversold_threshold"])
 
             for sym in strat.universe:
                 if sym not in quotes:
@@ -331,9 +315,9 @@ class AutonomousTrader:
                     continue
 
                 current_price = q["mid"]
-                rsi = self._compute_rsi(history, period=14)
-                fast_ema = self._compute_ema(history, period=fast_p)
-                slow_ema = self._compute_ema(history, period=slow_p)
+                rsi = compute_rsi_series(history, period=rsi_p)[-1]
+                fast_ema = compute_ema_series(history, period=fast_p)[-1]
+                slow_ema = compute_ema_series(history, period=slow_p)[-1]
 
                 current_pos = self.portfolio.positions.get(sym, 0)
                 avg_cost = self.portfolio.cost_basis.get(sym, current_price)
@@ -382,11 +366,8 @@ class AutonomousTrader:
                 if action is None:
                     continue
 
-                # Scale capital by strategy confidence score!
-                # High confidence (>=75%) gets full allocation; probation gets scaled down
-                confidence_ratio = max(0.3, strat.confidence_score / 100.0)
-                target_notional = 3500.0 * confidence_ratio
-                qty = max(1, int(target_notional / current_price))
+                # Scale capital by strategy confidence score via shared StrategyContract sizing
+                qty = StrategyContract.compute_target_quantity(strat.confidence_score, current_price)
                 if action == OrderAction.SELL:
                     qty = current_pos
 

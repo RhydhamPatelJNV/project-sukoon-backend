@@ -60,6 +60,29 @@ class USMarketCalendar:
     POST_CLOSE = time(20, 0)
 
     INDIA_TZ = timezone(timedelta(hours=5, minutes=30))
+    _official_calendar_cache: Dict[str, tuple] = {}
+
+    @classmethod
+    def update_exchange_calendar(cls, calendar_entries: list[Dict[str, Any]]) -> int:
+        """Populates official exchange trading calendar entries from Alpaca /v2/calendar."""
+        updated = 0
+        for entry in calendar_entries or []:
+            d_str = entry.get("date")
+            open_str = entry.get("open")
+            close_str = entry.get("close")
+            if d_str and open_str and close_str:
+                try:
+                    oh, om = [int(x) for x in open_str.split(":")[:2]]
+                    ch, cm = [int(x) for x in close_str.split(":")[:2]]
+                    cls._official_calendar_cache[d_str] = (time(oh, om), time(ch, cm))
+                    updated += 1
+                except Exception:
+                    pass
+        return updated
+
+    @classmethod
+    def clear_exchange_calendar_cache(cls) -> None:
+        cls._official_calendar_cache.clear()
 
     @classmethod
     def is_us_dst(cls, dt_utc: datetime) -> bool:
@@ -168,9 +191,16 @@ class USMarketCalendar:
     @classmethod
     def get_session_bounds_et(cls, d: Any) -> Optional[tuple]:
         """Returns (RTH_OPEN, RTH_CLOSE) for date d in Eastern Time, or None on holidays/weekends."""
-        if cls.is_us_market_holiday(d):
+        d_date = d if isinstance(d, date) and not isinstance(d, datetime) else d.date()
+        d_str = d_date.isoformat()
+        if cls._official_calendar_cache:
+            if d_str in cls._official_calendar_cache:
+                return cls._official_calendar_cache[d_str]
+            if cls.is_us_market_holiday(d_date):
+                return None
+        if cls.is_us_market_holiday(d_date):
             return None
-        rth_close = time(13, 0) if cls.is_early_close_day(d) else cls.RTH_CLOSE
+        rth_close = time(13, 0) if cls.is_early_close_day(d_date) else cls.RTH_CLOSE
         return (cls.RTH_OPEN, rth_close)
 
     @classmethod

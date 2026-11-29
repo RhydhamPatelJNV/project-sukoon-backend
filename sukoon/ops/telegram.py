@@ -78,6 +78,7 @@ class TelegramAlertDispatcher:
         self.suppressed_count: int = 0
         self._retry_task: Optional[asyncio.Task] = None
         self._retry_running: bool = False
+        self.last_persistence_error: Optional[str] = None
         self._load_outbox()
 
     def _load_outbox(self) -> None:
@@ -98,11 +99,12 @@ class TelegramAlertDispatcher:
                 self._outbox = [
                     {
                         "outbox_id": r[0],
+                        "notification_id": r[0],
                         "alert_key": r[1],
                         "severity": r[2],
                         "title": r[3],
                         "formatted_text": r[4],
-                        "delivery_state": r[5],
+                        "delivery_state": "RETRY_WAIT" if r[5] == "SENDING" else r[5],
                         "attempt_count": r[6],
                         "next_attempt_epoch": r[7],
                         "last_error": r[8],
@@ -113,8 +115,8 @@ class TelegramAlertDispatcher:
                     for r in reversed(rows)
                 ]
                 return
-            except Exception:
-                pass
+            except Exception as exc:
+                self.last_persistence_error = str(exc)
         if not self.outbox_path or not os.path.exists(self.outbox_path):
             return
         try:
@@ -126,47 +128,46 @@ class TelegramAlertDispatcher:
     def _save_outbox(self) -> None:
         if self.ledger is not None:
             try:
-                conn = self.ledger._get_connection()
-                now_str = datetime.now(timezone.utc).isoformat()
-                for item in self._outbox[-200:]:
-                    oid = item.get("outbox_id") or str(uuid.uuid4())
-                    item["outbox_id"] = oid
-                    conn.execute(
-                        """
-                        INSERT INTO telegram_outbox (
-                            notification_id, event_id, dedup_key, severity, title, formatted_text,
-                            delivery_state, attempt_count, next_attempt_epoch, last_attempt_at,
-                            last_error, created_at, delivered_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(notification_id) DO UPDATE SET
-                            delivery_state = excluded.delivery_state,
-                            attempt_count = excluded.attempt_count,
-                            next_attempt_epoch = excluded.next_attempt_epoch,
-                            last_attempt_at = excluded.last_attempt_at,
-                            last_error = excluded.last_error,
-                            delivered_at = excluded.delivered_at
-                        """,
-                        (
-                            oid,
-                            item.get("event_id"),
-                            item.get("alert_key"),
-                            item.get("severity", "INFO"),
-                            item.get("title", ""),
-                            item.get("formatted_text", ""),
-                            item.get("delivery_state", "RETRY_WAIT"),
-                            int(item.get("attempt_count", 0)),
-                            float(item.get("next_attempt_epoch", 0.0)),
-                            item.get("last_attempt_at"),
-                            item.get("last_error"),
-                            item.get("created_at_utc", now_str),
-                            item.get("delivered_at"),
-                        ),
-                    )
-                conn.commit()
-                if self.ledger._shared_conn is None:
-                    conn.close()
-            except Exception:
-                pass
+                with self.ledger.begin_immediate() as conn:
+                    now_str = datetime.now(timezone.utc).isoformat()
+                    for item in self._outbox[-200:]:
+                        oid = item.get("notification_id") or item.get("outbox_id") or f"tg-{uuid.uuid4().hex[:12]}"
+                        item["outbox_id"] = oid
+                        item["notification_id"] = oid
+                        conn.execute(
+                            """
+                            INSERT INTO telegram_outbox (
+                                notification_id, event_id, dedup_key, severity, title, formatted_text,
+                                delivery_state, attempt_count, next_attempt_epoch, last_attempt_at,
+                                last_error, created_at, delivered_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(notification_id) DO UPDATE SET
+                                delivery_state = excluded.delivery_state,
+                                attempt_count = excluded.attempt_count,
+                                next_attempt_epoch = excluded.next_attempt_epoch,
+                                last_attempt_at = excluded.last_attempt_at,
+                                last_error = excluded.last_error,
+                                delivered_at = excluded.delivered_at
+                            """,
+                            (
+                                oid,
+                                item.get("event_id"),
+                                item.get("alert_key"),
+                                item.get("severity", "INFO"),
+                                item.get("title", ""),
+                                item.get("formatted_text", ""),
+                                item.get("delivery_state", "RETRY_WAIT"),
+                                int(item.get("attempt_count", 0)),
+                                float(item.get("next_attempt_epoch", 0.0)),
+                                item.get("last_attempt_at"),
+                                item.get("last_error"),
+                                item.get("created_at") or item.get("created_at_utc") or now_str,
+                                item.get("delivered_at"),
+                            ),
+                        )
+                self.last_persistence_error = None
+            except Exception as exc:
+                self.last_persistence_error = str(exc)
         if not self.outbox_path:
             return
         try:
@@ -260,6 +261,47 @@ class TelegramAlertDispatcher:
             "dead_letter": sum(1 for x in self._outbox if x.get("delivery_state") == "DEAD_LETTER"),
             "delivered_outbox": sum(1 for x in self._outbox if x.get("delivery_state") == "DELIVERED"),
         }
+
+    def get_dead_letters(self) -> List[Dict[str, Any]]:
+        return [dict(x) for x in self._outbox if x.get("delivery_state") == "DEAD_LETTER"]
+
+    def enqueue_tx(
+        self,
+        conn: Any,
+        severity: str,
+        title: str,
+        body: str,
+        event_id: Optional[str] = None,
+        dedup_key: Optional[str] = None,
+    ) -> str:
+        """Inserts a notification into telegram_outbox inside the caller's durable transaction."""
+        now_str = datetime.now(timezone.utc).isoformat()
+        oid = f"tg-{uuid.uuid4().hex[:12]}"
+        formatted_text = f"*[Project Sukoon — {title}]*\n\n{body}\n\n_Timestamp: {now_str}_"
+        conn.execute(
+            """
+            INSERT INTO telegram_outbox (
+                notification_id, event_id, dedup_key, severity, title, formatted_text,
+                delivery_state, attempt_count, next_attempt_epoch, last_attempt_at,
+                last_error, created_at, delivered_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'RETRY_WAIT', 0, ?, NULL, NULL, ?, NULL)
+            """,
+            (oid, event_id, dedup_key, severity.upper(), title, formatted_text, time.time(), now_str),
+        )
+        self._outbox.append({
+            "outbox_id": oid,
+            "notification_id": oid,
+            "event_id": event_id,
+            "alert_key": dedup_key,
+            "severity": severity.upper(),
+            "title": title,
+            "formatted_text": formatted_text,
+            "delivery_state": "RETRY_WAIT",
+            "attempt_count": 0,
+            "next_attempt_epoch": time.time(),
+            "created_at": now_str,
+        })
+        return oid
 
     def validate_startup_config(self) -> Dict[str, Any]:
         """Validates mandatory Telegram notification readiness (Section 20)."""

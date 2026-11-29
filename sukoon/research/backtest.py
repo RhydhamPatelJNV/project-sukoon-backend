@@ -14,6 +14,7 @@ from sukoon.research.strategy_interface import (
     StrategyContract,
     compute_ema_series,
     compute_rsi_series,
+    normalize_parameters,
 )
 
 
@@ -84,6 +85,9 @@ class BacktestEngine:
         trade_returns: List[float],
         annualization_factor: float = 252.0,
         periodic_returns: Optional[List[float]] = None,
+        risk_free_rate_periodic: float = 0.0,
+        mar_periodic: float = 0.0,
+        elapsed_years: Optional[float] = None,
     ) -> BacktestMetrics:
         t_arr = np.array(trade_returns or [], dtype=np.float64)
         total_trades = int(len(t_arr))
@@ -109,8 +113,8 @@ class BacktestEngine:
             avg_loss=round(avg_loss, 6),
         )
 
-        # Periodic portfolio returns are the authoritative basis for CAGR/Sharpe/Sortino/Calmar/MDD
-        series_src = periodic_returns if (periodic_returns is not None and len(periodic_returns) >= 2) else trade_returns
+        # Never substitute trade_returns when periodic_returns is explicitly supplied
+        series_src = periodic_returns if periodic_returns is not None else trade_returns
         if not series_src or len(series_src) < 2:
             empty_pm = PortfolioPeriodMetrics(
                 sample_count=len(series_src or []),
@@ -149,14 +153,20 @@ class BacktestEngine:
             )
 
         returns = np.array(series_src, dtype=np.float64)
+        returns = returns[np.isfinite(returns)]
         n_samples = len(returns)
+        if n_samples < 2:
+            return BacktestEngine.calculate_metrics([], annualization_factor=annualization_factor, periodic_returns=[])
+
         cum_equity = np.cumprod(1.0 + returns)
         total_return = float(cum_equity[-1] - 1.0)
 
-        # Geometric CAGR over the observed period count
-        years = max(n_samples / annualization_factor, 1.0 / annualization_factor)
+        # Geometric CAGR over elapsed calendar years (or observed period count / annualization_factor)
+        years = float(elapsed_years) if (elapsed_years is not None and elapsed_years > 0) else max(n_samples / annualization_factor, 1.0 / annualization_factor)
         if cum_equity[-1] > 0:
-            cagr = float((cum_equity[-1] ** (1.0 / years)) - 1.0)
+            log_eq = math.log(float(cum_equity[-1]))
+            exp_val = min(50.0, max(-50.0, log_eq / max(years, 1e-6)))
+            cagr = math.exp(exp_val) - 1.0
         else:
             cagr = -1.0
 
@@ -165,22 +175,26 @@ class BacktestEngine:
         max_dd = float(np.min(drawdowns)) if len(drawdowns) > 0 else 0.0
         abs_max_dd = abs(max_dd)
 
-        mean_ret = float(np.mean(returns))
-        std_ret = float(np.std(returns, ddof=1)) if n_samples > 1 else 0.0
+        excess_ret = returns - risk_free_rate_periodic
+        mean_excess = float(np.mean(excess_ret))
+        std_ret = float(np.std(excess_ret, ddof=1)) if n_samples > 1 else 0.0
         ann_vol = std_ret * math.sqrt(annualization_factor)
-        ann_ret_arith = mean_ret * annualization_factor
+        ann_ret_arith = mean_excess * annualization_factor
         sharpe = (ann_ret_arith / ann_vol) if ann_vol > 1e-9 else 0.0
 
-        downside = returns[returns < 0]
-        downside_std = float(np.std(downside, ddof=1)) if len(downside) > 1 else (abs(float(downside[0])) if len(downside) == 1 else 0.0)
-        ann_downside_vol = downside_std * math.sqrt(annualization_factor)
+        # Downside deviation against MAR (Sortino)
+        downside_diff = np.minimum(0.0, returns - mar_periodic)
+        downside_dev = math.sqrt(float(np.mean(downside_diff ** 2)))
+        ann_downside_vol = downside_dev * math.sqrt(annualization_factor)
         sortino = (ann_ret_arith / ann_downside_vol) if ann_downside_vol > 1e-9 else 0.0
 
         calmar = (cagr / abs_max_dd) if abs_max_dd > 1e-6 else 0.0
 
-        norm_ret = (returns - mean_ret) / std_ret if std_ret > 1e-9 else np.zeros_like(returns)
+        mean_ret = float(np.mean(returns))
+        std_raw = float(np.std(returns, ddof=1)) if n_samples > 1 else 0.0
+        norm_ret = (returns - mean_ret) / std_raw if std_raw > 1e-9 else np.zeros_like(returns)
         skewness = float(np.mean(norm_ret ** 3))
-        kurtosis = float(np.mean(norm_ret ** 4)) if std_ret > 1e-9 else 3.0
+        kurtosis = float(np.mean(norm_ret ** 4)) if std_raw > 1e-9 else 3.0
 
         evidence_status = "SUFFICIENT_EVIDENCE" if (n_samples >= 20 and total_trades >= 5) else "INSUFFICIENT_EVIDENCE"
         period_metrics = PortfolioPeriodMetrics(
@@ -233,26 +247,33 @@ class BacktestEngine:
         slippage_bps: float = 5.0,
         factor_type: str = "MOMENTUM",
         parameters: Optional[Dict[str, Any]] = None,
+        initial_capital: float = 100000.0,
+        position_allocation_pct: float = 0.25,
+        commission_per_share: float = 0.005,
+        annualization_factor: float = 252.0,
     ) -> Dict[str, Any]:
         """
-        Executes a strict chronological, leak-free backtest using the actual strategy family rules (Section 13).
-        Signals evaluated at bar[i] close enter at bar[i+1] open with adverse slippage.
+        Executes a strict chronological, leak-free backtest with marked-to-market portfolio equity curve.
+        Signals evaluated at bar[i] close enter/exit at bar[i+1] open with adverse slippage & commission.
         """
         fam = factor_type.upper()
         supported_families = {"MOMENTUM", "MEAN_REVERSION", "VOLATILITY_BREAKOUT", "REGIME_ALPHA"}
         if fam not in supported_families:
             raise ValueError(f"Strategy family '{factor_type}' is not implemented in deterministic backtester.")
 
-        params = parameters or {}
-        fast_period = int(params.get("fast_period", fast_period))
-        slow_period = int(params.get("slow_period", slow_period))
-        rsi_period = int(params.get("rsi_period", rsi_period))
-        rsi_oversold = float(params.get("oversold_threshold", params.get("rsi_threshold", rsi_oversold)))
-        overbought = float(params.get("overbought_threshold", 72.0))
-        atr_period = int(params.get("atr_period", 14))
-        expansion_mult = float(params.get("expansion_mult", 1.8))
-        take_profit_pct = float(params.get("take_profit_pct", take_profit_pct))
-        stop_loss_pct = float(params.get("stop_loss_pct", stop_loss_pct))
+        merged_params = dict(parameters or {})
+        merged_params.setdefault("fast_period", fast_period)
+        merged_params.setdefault("slow_period", slow_period)
+        merged_params.setdefault("rsi_period", rsi_period)
+        merged_params.setdefault("oversold_threshold", rsi_oversold)
+        merged_params.setdefault("take_profit_pct", take_profit_pct)
+        merged_params.setdefault("stop_loss_pct", stop_loss_pct)
+        params = normalize_parameters(merged_params)
+
+        fast_period = int(params["fast_period"])
+        slow_period = int(params["slow_period"])
+        rsi_period = int(params["rsi_period"])
+        atr_period = int(params["atr_period"])
 
         start_idx = max(slow_period, rsi_period, atr_period)
         if not bars or len(bars) < start_idx + 5:
@@ -260,9 +281,11 @@ class BacktestEngine:
                 "factor_type": fam,
                 "trade_returns": [],
                 "periodic_returns": [],
+                "equity_curve": [],
                 "in_sample_returns": [],
                 "out_of_sample_returns": [],
-                "metrics": cls.calculate_metrics([]),
+                "holdout_returns": [],
+                "metrics": cls.calculate_metrics([], periodic_returns=[]),
                 "information_cutoff_utc": bars[-1].get("timestamp_utc", "") if bars else "",
             }
 
@@ -275,26 +298,22 @@ class BacktestEngine:
         slow_emas = _compute_ema_series(closes, period=slow_period)
 
         slip = slippage_bps / 10000.0
-        tp = take_profit_pct / 100.0
-        sl = stop_loss_pct / 100.0
+        cash = float(initial_capital)
+        shares = 0.0
+        entry_price = 0.0
+        prev_equity = float(initial_capital)
 
         trade_returns: List[float] = []
         periodic_returns: List[float] = []
-        in_position = False
-        entry_price = 0.0
+        equity_curve: List[Dict[str, Any]] = []
 
         for i in range(start_idx, len(ordered) - 1):
             next_open = float(ordered[i + 1]["open"])
-            if next_open <= 0:
+            next_close = closes[i + 1]
+            if next_open <= 0 or next_close <= 0:
                 continue
 
-            # Track bar-by-bar portfolio periodic return
-            if in_position and i > start_idx and closes[i - 1] > 0:
-                periodic_returns.append(round((closes[i] - closes[i - 1]) / closes[i - 1], 6))
-            else:
-                periodic_returns.append(0.0)
-
-            if not in_position:
+            if shares == 0.0:
                 sig = StrategyContract.evaluate_entry(
                     factor_type=fam,
                     closes=closes,
@@ -307,13 +326,19 @@ class BacktestEngine:
                     rsi=rsis[i],
                 )
                 if sig.action == "BUY":
-                    entry_price = next_open * (1.0 + slip)
-                    in_position = True
+                    fill_px = next_open * (1.0 + slip)
+                    alloc = cash * position_allocation_pct
+                    buy_shares = round(alloc / fill_px, 6)
+                    if buy_shares > 0:
+                        cost = buy_shares * fill_px + (buy_shares * commission_per_share)
+                        if cost <= cash:
+                            cash -= cost
+                            shares = buy_shares
+                            entry_price = fill_px
             else:
-                curr_close = closes[i]
                 sig = StrategyContract.evaluate_exit(
                     factor_type=fam,
-                    current_price=curr_close,
+                    current_price=closes[i],
                     entry_price=entry_price,
                     params=params,
                     fast_ema=fast_emas[i],
@@ -321,20 +346,42 @@ class BacktestEngine:
                     rsi=rsis[i],
                 )
                 if sig.action == "SELL":
-                    exit_price = next_open * (1.0 - slip)
-                    net_ret = (exit_price - entry_price) / entry_price
+                    exit_px = next_open * (1.0 - slip)
+                    comm = shares * commission_per_share
+                    proceeds = (shares * exit_px) - comm
+                    net_ret = ((exit_px - entry_price) / entry_price) - ((2.0 * commission_per_share) / entry_price)
                     trade_returns.append(round(net_ret, 6))
-                    in_position = False
+                    cash += proceeds
+                    shares = 0.0
                     entry_price = 0.0
 
-        split_idx = int(len(periodic_returns) * 0.6)
-        trade_split = int(len(trade_returns) * 0.6)
+            # Marked-to-market portfolio equity at end of bar i+1
+            curr_equity = cash + (shares * next_close)
+            per_ret = ((curr_equity - prev_equity) / prev_equity) if prev_equity > 0 else 0.0
+            periodic_returns.append(round(per_ret, 8))
+            equity_curve.append({
+                "timestamp_utc": ordered[i + 1].get("timestamp_utc", ""),
+                "equity": round(curr_equity, 4),
+                "cash": round(cash, 4),
+                "position_value": round(shares * next_close, 4),
+            })
+            prev_equity = curr_equity
+
+        n_p = len(periodic_returns)
+        split_is = int(n_p * 0.6)
+        split_oos = int(n_p * 0.8)
         return {
             "factor_type": fam,
             "trade_returns": trade_returns,
             "periodic_returns": periodic_returns,
-            "in_sample_returns": periodic_returns[:split_idx] if len(periodic_returns) >= 30 else trade_returns[:trade_split],
-            "out_of_sample_returns": periodic_returns[split_idx:] if len(periodic_returns) >= 30 else trade_returns[trade_split:],
-            "metrics": cls.calculate_metrics(trade_returns, periodic_returns=periodic_returns),
+            "equity_curve": equity_curve,
+            "in_sample_returns": periodic_returns[:split_is],
+            "out_of_sample_returns": periodic_returns[split_is:split_oos] if n_p >= 25 else periodic_returns[split_is:],
+            "holdout_returns": periodic_returns[split_oos:] if n_p >= 25 else [],
+            "metrics": cls.calculate_metrics(
+                trade_returns,
+                annualization_factor=annualization_factor,
+                periodic_returns=periodic_returns,
+            ),
             "information_cutoff_utc": ordered[-1].get("timestamp_utc", ""),
         }

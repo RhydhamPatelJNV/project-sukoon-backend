@@ -27,8 +27,13 @@ class SystemStateManager:
     container rebuilds, and multiple uvicorn worker processes.
     """
 
-    def __init__(self, persistence_path: Optional[str] = "data/system_state.json") -> None:
+    def __init__(
+        self,
+        persistence_path: Optional[str] = "data/system_state.json",
+        ledger: Optional[Any] = None,
+    ) -> None:
         self.persistence_path = persistence_path
+        self.ledger = ledger
         self._state: Dict[str, Any] = {
             "is_paused": False,
             "pause_reason": None,
@@ -41,7 +46,11 @@ class SystemStateManager:
             "environment": os.getenv("SUKOON_ENV", "PAPER"),
             "boot_time_utc": datetime.now(timezone.utc).isoformat()
         }
-        if self.persistence_path:
+        if self.ledger is not None:
+            if self.persistence_path and os.path.exists(self.persistence_path):
+                self.ledger.migrate_legacy_json_if_empty(system_state_json_path=self.persistence_path)
+            self._load_from_db()
+        elif self.persistence_path:
             self._load_from_disk()
 
     @property
@@ -89,6 +98,24 @@ class SystemStateManager:
         self._state["safe_mode_at_utc"] = None
         self._save_to_disk()
 
+    def _load_from_db(self) -> None:
+        if not self.ledger:
+            return
+        conn = self.ledger._get_connection()
+        try:
+            row = conn.execute(
+                "SELECT payload_json FROM system_control_state WHERE state_key = 'system_state'"
+            ).fetchone()
+            if row:
+                saved = json.loads(row[0])
+                self._state.update(saved)
+                self._state["boot_time_utc"] = datetime.now(timezone.utc).isoformat()
+        except Exception as e:
+            print(f"[SystemStateManager] Notice: Failed to load state from DB ({e})")
+        finally:
+            if self.ledger._shared_conn is None:
+                conn.close()
+
     def _load_from_disk(self) -> None:
         if not self.persistence_path or not os.path.exists(self.persistence_path):
             return
@@ -101,6 +128,22 @@ class SystemStateManager:
             print(f"[SystemStateManager] Notice: Failed to load state from disk ({e})")
 
     def _save_to_disk(self) -> None:
+        if self.ledger is not None:
+            try:
+                now_str = datetime.now(timezone.utc).isoformat()
+                with self.ledger.begin_immediate() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO system_control_state (state_key, payload_json, updated_at_utc)
+                        VALUES ('system_state', ?, ?)
+                        ON CONFLICT(state_key) DO UPDATE SET
+                            payload_json = excluded.payload_json,
+                            updated_at_utc = excluded.updated_at_utc
+                        """,
+                        (json.dumps(self._state, sort_keys=True), now_str),
+                    )
+            except Exception as e:
+                print(f"[SystemStateManager] Warning: Failed to persist operational state to DB ({e})")
         if not self.persistence_path:
             return
         try:

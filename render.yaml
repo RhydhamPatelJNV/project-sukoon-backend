@@ -5,10 +5,22 @@ services:
     plan: free
     region: oregon
     buildCommand: "pip install -r requirements.txt"
-    startCommand: "uvicorn sukoon.api.main:app --host 0.0.0.0 --port $PORT"
+    startCommand: "uvicorn sukoon.api.main:app --host 0.0.0.0 --port $PORT --workers 1"
+    disk:
+      name: sukoon-data
+      mountPath: /var/data
+      sizeGB: 1
     envVars:
       - key: SUKOON_ENV
         value: PAPER
+      - key: SUKOON_DEPLOY_ENV
+        value: DEPLOYED_PAPER
+      - key: SUKOON_DATA_DIR
+        value: /var/data
+      - key: SUKOON_DATABASE_URL
+        value: sqlite:////var/data/sukoon_ledger.db
+      - key: SUKOON_RAM_CEILING_MB
+        value: "512"
       - key: SUKOON_LOG_LEVEL
         value: INFO
       - key: ALPACA_DATA_FEED

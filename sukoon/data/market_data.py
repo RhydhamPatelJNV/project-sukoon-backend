@@ -228,3 +228,48 @@ class TimeframeBarPipeline:
             self._cache.pop(oldest_key, None)
         self._cache[cache_key] = (now_epoch, result)
         return result
+
+    @staticmethod
+    def validate_bar_completeness(
+        bars: List[Dict[str, Any]],
+        timeframe: str,
+        expected_feed: str = "iex",
+        now_utc: Optional[datetime] = None,
+        max_staleness_seconds: Optional[float] = None,
+    ) -> Tuple[bool, List[str]]:
+        """
+        Validates bar series for monotonic timestamps, duplicates, feed identity,
+        future-bar leakage, and optional staleness. Fails closed on any violation.
+        """
+        reasons: List[str] = []
+        if not bars:
+            return False, ["NO_BARS_AVAILABLE"]
+        ref_now = now_utc or datetime.now(timezone.utc)
+        prev_dt: Optional[datetime] = None
+        seen: set[str] = set()
+        for b in bars:
+            ts_str = b.get("timestamp_utc", "")
+            if ts_str in seen:
+                reasons.append(f"DUPLICATE_TIMESTAMP:{ts_str}")
+                break
+            seen.add(ts_str)
+            dt = parse_bar_timestamp(ts_str)
+            if dt is None:
+                reasons.append(f"INVALID_TIMESTAMP:{ts_str}")
+                break
+            if dt > ref_now:
+                reasons.append(f"FUTURE_BAR_DETECTED:{ts_str}")
+                break
+            if prev_dt is not None and dt <= prev_dt:
+                reasons.append(f"NON_MONOTONIC_TIMESTAMP:{ts_str}")
+                break
+            prev_dt = dt
+            feed = b.get("feed")
+            if expected_feed and feed and feed != expected_feed:
+                reasons.append(f"UNEXPECTED_FEED:{feed}!= {expected_feed}")
+                break
+        if not reasons and max_staleness_seconds is not None and prev_dt is not None:
+            age = (ref_now - prev_dt).total_seconds()
+            if age > max_staleness_seconds:
+                reasons.append(f"STALE_BAR_SERIES:{age:.1f}s>{max_staleness_seconds}s")
+        return len(reasons) == 0, reasons

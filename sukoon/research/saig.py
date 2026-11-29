@@ -49,8 +49,13 @@ class SAIGEngine:
     Challenges and attempts to disprove quantitative edge through 15 concrete adversarial attacks.
     """
 
-    def __init__(self, validation_engine: Optional[ValidationEngine] = None) -> None:
+    def __init__(
+        self,
+        validation_engine: Optional[ValidationEngine] = None,
+        experiment_registry: Optional[Any] = None,
+    ) -> None:
         self.validation_engine = validation_engine or ValidationEngine()
+        self.experiment_registry = experiment_registry
 
     def evaluate_strategy_candidate(
         self,
@@ -206,7 +211,7 @@ class SAIGEngine:
                     required_remediation="Demonstrate positive risk-adjusted excess return over out-of-sample window."
                 ))
             else:
-                reg = strategy_spec.get("experiment_registry")
+                reg = strategy_spec.get("experiment_registry") or self.experiment_registry
                 reg_trials = reg.get_trial_count(strategy_spec.get("factor_type")) if reg is not None else 0
                 effective_trials = max(1, int(strategy_spec.get("trials_count", 1)), reg_trials)
                 dsr = self.validation_engine.calculate_deflated_sharpe(
@@ -318,6 +323,29 @@ class SAIGEngine:
         else:
             verdict = "CLEARED_FOR_PAPER"
             passed = True
+
+        reg = strategy_spec.get("experiment_registry") or self.experiment_registry
+        if reg is not None:
+            try:
+                import uuid as _uuid
+                oos_bm = BacktestEngine.calculate_metrics(out_of_sample_returns, periodic_returns=out_of_sample_returns) if len(out_of_sample_returns) >= 2 else None
+                reg.record_trial(
+                    experiment_id=f"saig-{strat_id}-{_uuid.uuid4().hex[:8]}",
+                    strategy_id=strat_id,
+                    strategy_family=str(strategy_spec.get("factor_type", "MOMENTUM")),
+                    symbol_universe=list(universe),
+                    parameters=dict(params),
+                    sample_count=n_is + n_oos,
+                    observed_sharpe=float(oos_bm.sharpe_ratio) if oos_bm else 0.0,
+                    deflated_sharpe_p_value=0.0,
+                    passed_validation=passed,
+                    max_drawdown=float(oos_bm.max_drawdown_pct) if oos_bm else 0.0,
+                    skewness=float(oos_bm.skewness) if oos_bm else 0.0,
+                    kurtosis=float(oos_bm.kurtosis) if oos_bm else 3.0,
+                    outcome=verdict,
+                )
+            except Exception:
+                pass
 
         return SAIGVerdict(
             strategy_id=strat_id,

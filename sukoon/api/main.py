@@ -75,9 +75,9 @@ PORTFOLIO_PATH = os.path.join(DATA_DIR, "paper_portfolio.json")
 STRATEGY_PATH = os.path.join(DATA_DIR, "strategies_lifecycle.json")
 SYSTEM_STATE_PATH = os.path.join(DATA_DIR, "system_state.json")
 
-# Shared durable service state (backed by disk persistence - Section 24.1 & 28.6)
-state_mgr = SystemStateManager(persistence_path=SYSTEM_STATE_PATH)
-ledger = EventLedger(LEDGER_DB_PATH)
+# Shared durable service state (backed by SQLite ledger & disk persistence - Section 24.1 & 28.6)
+ledger = EventLedger(LEDGER_DB_PATH, database_url=os.getenv("SUKOON_DATABASE_URL"))
+state_mgr = SystemStateManager(persistence_path=SYSTEM_STATE_PATH, ledger=ledger)
 symbol_master = SymbolMaster()
 data_quality_engine = DataQualityEngine()
 guardian = SukoonGuardianEngine(symbol_master=symbol_master)
@@ -85,7 +85,7 @@ if state_mgr.safe_mode:
     guardian.kill_switch.engage(state_mgr._state.get("safe_mode_reason", "Durable safe mode active"), triggered_by="STATE_RELOAD")
 
 paper_portfolio = PaperPortfolio(initial_cash=100000.0, persistence_path=PORTFOLIO_PATH, ledger=ledger)
-strategy_evolution_mgr = StrategyEvolutionManager(persistence_path=STRATEGY_PATH)
+strategy_evolution_mgr = StrategyEvolutionManager(persistence_path=STRATEGY_PATH, ledger=ledger)
 specialist_monitor = SpecialistMonitor()
 telegram_dispatcher = TelegramAlertDispatcher(ledger=ledger)
 news_adapter = FinnhubNewsAdapter()
@@ -293,7 +293,8 @@ def get_system_readiness() -> Dict[str, Any]:
     groq_ready = bool(groq_key and not groq_key.startswith("change-me"))
     res.update({
         "database": "CONNECTED" if res["checks"].get("storage_verification") == "PASS" and res["checks"].get("ledger_recovery") == "PASS" else "ERROR",
-        "sqlite_ledger_path": LEDGER_DB_PATH,
+        "database_backend": getattr(ledger, "backend_type", "sqlite"),
+        "sqlite_ledger_path": getattr(ledger, "db_path", LEDGER_DB_PATH),
         "portfolio_persistence_path": PORTFOLIO_PATH,
         "groq_cloud_runtime": "CONFIGURED" if groq_ready else "OFFLINE",
         "symbol_master": f"READY ({len(active_syms)} symbols)" if active_syms else "EMPTY",
@@ -860,6 +861,42 @@ def get_telegram_status(_auth: str = Depends(require_operator_auth)) -> Dict[str
 @app.get("/api/v1/telegram/alerts")
 def get_telegram_alerts(limit: int = Query(50, le=200), _auth: str = Depends(require_operator_auth)) -> List[Dict[str, Any]]:
     return [a.to_dict() if hasattr(a, "to_dict") else a for a in telegram_dispatcher.get_dispatched_alerts(limit=limit)]
+
+@app.get("/api/v1/system/telegram/dead-letters")
+def get_telegram_dead_letters(_auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
+    """Returns permanently failed Telegram notifications in dead-letter state."""
+    items = telegram_dispatcher.get_dead_letters() if hasattr(telegram_dispatcher, "get_dead_letters") else []
+    return {"count": len(items), "dead_letters": items}
+
+@app.post("/api/v1/evolution/strategy/{strategy_id}/review")
+def review_strategy_independent(strategy_id: str, _auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
+    """Runs independent specialist vs critic review for a strategy and persists findings."""
+    try:
+        return strategy_evolution_mgr.run_independent_specialist_review(strategy_id)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+@app.post("/api/v1/evolution/strategy/{strategy_id}/qualify")
+def qualify_strategy_for_paper(strategy_id: str, _auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
+    """Evaluates all mandatory paper-trading qualification gates for a strategy."""
+    try:
+        return strategy_evolution_mgr.evaluate_paper_qualification(strategy_id)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+@app.get("/api/v1/evolution/experiments")
+def get_experiment_registry_summary(_auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
+    """Returns durable experiment trial counts across strategy families."""
+    reg = strategy_evolution_mgr.experiment_registry
+    return {
+        "total_trials": reg.get_trial_count(),
+        "by_family": {
+            "MOMENTUM": reg.get_trial_count("MOMENTUM"),
+            "MEAN_REVERSION": reg.get_trial_count("MEAN_REVERSION"),
+            "VOLATILITY_BREAKOUT": reg.get_trial_count("VOLATILITY_BREAKOUT"),
+            "REGIME_ALPHA": reg.get_trial_count("REGIME_ALPHA"),
+        },
+    }
 
 @app.post("/api/v1/telegram/test")
 def send_telegram_test(req: TelegramTestAlertRequest, _auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:

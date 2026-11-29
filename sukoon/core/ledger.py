@@ -8,28 +8,85 @@ import hashlib
 import json
 import os
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 from sukoon.core.events import EventEnvelope
 
 
-class EventLedger:
-    """Append-only, immutable event ledger with transactional outbox."""
+def resolve_database_path(db_path: str = ":memory:", database_url: Optional[str] = None) -> str:
+    """Resolves SUKOON_DATABASE_URL / db_path, refusing silent fallback for unsupported remote URLs."""
+    url = (database_url or "").strip()
+    if not url:
+        return db_path
+    lower = url.lower()
+    if lower in ("sqlite:///:memory:", "sqlite://:memory:"):
+        return ":memory:"
+    if lower.startswith("sqlite:////"):
+        return url[10:]
+    if lower.startswith("sqlite:///"):
+        return url[10:]
+    if lower.startswith("postgresql://") or lower.startswith("postgres://") or lower.startswith("postgresql+"):
+        raise RuntimeError(
+            "PostgreSQL SUKOON_DATABASE_URL configured, but synchronous PostgreSQL driver/adapter is not enabled in this runtime. "
+            "Use sqlite:////var/data/sukoon_ledger.db on a mounted persistent disk or install psycopg/PostgreSQL backend."
+        )
+    raise RuntimeError(f"Unsupported SUKOON_DATABASE_URL scheme: {url.split(':', 1)[0]}")
 
-    def __init__(self, db_path: str = ":memory:") -> None:
-        self.db_path = db_path
+
+class EventLedger:
+    """Append-only, immutable event ledger & authoritative durable state store."""
+
+    def __init__(self, db_path: str = ":memory:", database_url: Optional[str] = None) -> None:
+        self.database_url = (database_url or "").strip()
+        self.db_path = resolve_database_path(db_path=db_path, database_url=self.database_url)
+        self.backend_type = "sqlite"
+        if self.db_path != ":memory:":
+            parent = os.path.dirname(os.path.abspath(self.db_path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
         self._shared_conn: Optional[sqlite3.Connection] = None
-        if db_path == ":memory:":
-            self._shared_conn = sqlite3.connect(":memory:")
-            self._shared_conn.row_factory = sqlite3.Row
+        if self.db_path == ":memory:":
+            self._shared_conn = self._configure_connection(sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False))
         self._init_db()
+
+    def _configure_connection(self, conn: sqlite3.Connection) -> sqlite3.Connection:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        if self.db_path != ":memory:":
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+        return conn
 
     def _get_connection(self) -> sqlite3.Connection:
         if self._shared_conn is not None:
+            self._shared_conn.execute("PRAGMA foreign_keys = ON")
             return self._shared_conn
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        return conn
+        conn = sqlite3.connect(self.db_path, timeout=10.0, isolation_level=None, check_same_thread=False)
+        return self._configure_connection(conn)
+
+    @contextmanager
+    def begin_immediate(self) -> Iterator[sqlite3.Connection]:
+        """Acquires an immediate SQLite write lock for cross-process serialized transactions."""
+        conn = self._get_connection()
+        started = False
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            started = True
+            yield conn
+            conn.execute("COMMIT")
+            started = False
+        except Exception:
+            if started:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+            raise
+        finally:
+            if self._shared_conn is None:
+                conn.close()
 
     def _init_db(self) -> None:
         conn = self._get_connection()
@@ -142,6 +199,67 @@ class EventLedger:
             )
         """)
 
+        # Durable Portfolio Snapshot (Version 2)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS portfolio_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                initial_cash TEXT NOT NULL,
+                cash TEXT NOT NULL,
+                start_of_day_equity TEXT NOT NULL,
+                peak_equity TEXT NOT NULL,
+                realized_pnl TEXT NOT NULL DEFAULT '0',
+                total_fees TEXT NOT NULL DEFAULT '0',
+                updated_at_utc TEXT NOT NULL
+            )
+        """)
+
+        # Durable FIFO Inventory Lots (Version 2)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS fifo_lots (
+                lot_id TEXT PRIMARY KEY,
+                symbol TEXT NOT NULL,
+                remaining_qty TEXT NOT NULL,
+                unit_cost TEXT NOT NULL,
+                acquired_at_utc TEXT NOT NULL,
+                order_id TEXT
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_fifo_lots_symbol ON fifo_lots(symbol, acquired_at_utc);")
+
+        # Durable Processed Fills & Idempotency Keys (Version 2)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS processed_fills (
+                fill_uid TEXT PRIMARY KEY,
+                processed_at_utc TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS idempotency_keys (
+                idempotency_key TEXT PRIMARY KEY,
+                order_id TEXT NOT NULL,
+                client_order_id TEXT NOT NULL UNIQUE,
+                created_at_utc TEXT NOT NULL
+            )
+        """)
+
+        # Durable Strategy Lifecycle & System Control State (Version 2)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS strategy_lifecycle_state (
+                strategy_id TEXT PRIMARY KEY,
+                lifecycle TEXT NOT NULL,
+                confidence_score REAL NOT NULL,
+                payload_json TEXT NOT NULL,
+                updated_at_utc TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS system_control_state (
+                state_key TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                updated_at_utc TEXT NOT NULL
+            )
+        """)
+
         # Schema Version Tracking
         conn.execute("""
             CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -149,63 +267,169 @@ class EventLedger:
                 applied_at_utc TEXT NOT NULL
             )
         """)
-        conn.execute(
-            "INSERT OR IGNORE INTO schema_migrations (version, applied_at_utc) VALUES (1, ?)",
-            (datetime.now(timezone.utc).isoformat(),),
-        )
+        # Strategy Specialist Reviews & Competition History (Version 3)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS strategy_reviews (
+                review_id TEXT PRIMARY KEY,
+                strategy_id TEXT NOT NULL,
+                specialist_id TEXT NOT NULL,
+                verdict TEXT NOT NULL,
+                confidence REAL NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at_utc TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS strategy_competitions (
+                competition_id TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                created_at_utc TEXT NOT NULL
+            )
+        """)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for ver in (1, 2, 3):
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at_utc) VALUES (?, ?)",
+                (ver, now_iso),
+            )
         conn.commit()
         if self._shared_conn is None:
             conn.close()
 
     def verify_read_write(self) -> bool:
-        """Executes a real read/write health check against the underlying SQLite database (Section 3.5)."""
-        conn = self._get_connection()
+        """Executes a real BEGIN IMMEDIATE write/read/delete/commit check against SQLite."""
         try:
-            conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()
-            return True
+            with self.begin_immediate() as conn:
+                probe_ts = datetime.now(timezone.utc).isoformat()
+                conn.execute(
+                    "INSERT OR REPLACE INTO schema_migrations (version, applied_at_utc) VALUES (-1, ?)",
+                    (probe_ts,),
+                )
+                row = conn.execute(
+                    "SELECT applied_at_utc FROM schema_migrations WHERE version = -1"
+                ).fetchone()
+                conn.execute("DELETE FROM schema_migrations WHERE version = -1")
+                return bool(row and row[0] == probe_ts)
         except Exception:
             return False
-        finally:
-            if self._shared_conn is None:
-                conn.close()
+
+    def migrate_legacy_json_if_empty(
+        self,
+        portfolio_json_path: Optional[str] = None,
+        strategies_json_path: Optional[str] = None,
+        system_state_json_path: Optional[str] = None,
+    ) -> Dict[str, bool]:
+        """Imports legacy JSON files ONLY when corresponding DB tables are empty; never overwrites populated DB."""
+        migrated = {"portfolio": False, "strategies": False, "system_state": False}
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self.begin_immediate() as conn:
+            if portfolio_json_path and os.path.exists(portfolio_json_path):
+                cnt = conn.execute("SELECT COUNT(*) FROM portfolio_state").fetchone()[0]
+                if cnt == 0:
+                    try:
+                        with open(portfolio_json_path, "r", encoding="utf-8") as f:
+                            pdata = json.load(f)
+                        conn.execute(
+                            """
+                            INSERT INTO portfolio_state (
+                                id, initial_cash, cash, start_of_day_equity, peak_equity,
+                                realized_pnl, total_fees, updated_at_utc
+                            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                str(pdata.get("initial_cash", 100000.0)),
+                                str(pdata.get("cash", 100000.0)),
+                                str(pdata.get("start_of_day_equity", 100000.0)),
+                                str(pdata.get("peak_equity", 100000.0)),
+                                str(pdata.get("realized_pnl", 0.0)),
+                                str(pdata.get("total_fees", 0.0)),
+                                now_iso,
+                            ),
+                        )
+                        migrated["portfolio"] = True
+                    except Exception:
+                        pass
+
+            if strategies_json_path and os.path.exists(strategies_json_path):
+                cnt = conn.execute("SELECT COUNT(*) FROM strategy_lifecycle_state").fetchone()[0]
+                if cnt == 0:
+                    try:
+                        with open(strategies_json_path, "r", encoding="utf-8") as f:
+                            sdata = json.load(f)
+                        items = sdata.get("strategies", sdata) if isinstance(sdata, dict) else {}
+                        if isinstance(items, dict):
+                            for sid, sdict in items.items():
+                                if not isinstance(sdict, dict):
+                                    continue
+                                conn.execute(
+                                    """
+                                    INSERT OR IGNORE INTO strategy_lifecycle_state (
+                                        strategy_id, lifecycle, confidence_score, payload_json, updated_at_utc
+                                    ) VALUES (?, ?, ?, ?, ?)
+                                    """,
+                                    (
+                                        sid,
+                                        str(sdict.get("lifecycle", "INCUBATING")),
+                                        float(sdict.get("confidence_score", 50.0)),
+                                        json.dumps(sdict, sort_keys=True),
+                                        now_iso,
+                                    ),
+                                )
+                            migrated["strategies"] = True
+                    except Exception:
+                        pass
+
+            if system_state_json_path and os.path.exists(system_state_json_path):
+                cnt = conn.execute("SELECT COUNT(*) FROM system_control_state").fetchone()[0]
+                if cnt == 0:
+                    try:
+                        with open(system_state_json_path, "r", encoding="utf-8") as f:
+                            stdata = json.load(f)
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO system_control_state (
+                                state_key, payload_json, updated_at_utc
+                            ) VALUES ('system_state', ?, ?)
+                            """,
+                            (json.dumps(stdata, sort_keys=True), now_iso),
+                        )
+                        migrated["system_state"] = True
+                    except Exception:
+                        pass
+        return migrated
 
     def append(self, event: EventEnvelope, destinations: Optional[List[str]] = None) -> int:
         """Atomically append an event to the ledger and enqueue to the outbox."""
-        conn = self._get_connection()
-        cursor = conn.cursor()
-        cursor.execute("""
-            INSERT INTO event_ledger (
-                event_id, event_type, schema_version, occurred_at_utc,
-                received_at_utc, source, environment, correlation_id,
-                payload_hash, payload_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            event.event_id,
-            event.event_type,
-            event.schema_version,
-            event.occurred_at_utc,
-            event.received_at_utc,
-            event.source,
-            event.environment,
-            event.correlation_id,
-            event.payload_hash,
-            json.dumps(event.payload, sort_keys=True)
-        ))
-        seq_id = cursor.lastrowid or 0
+        with self.begin_immediate() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT INTO event_ledger (
+                    event_id, event_type, schema_version, occurred_at_utc,
+                    received_at_utc, source, environment, correlation_id,
+                    payload_hash, payload_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                event.event_id,
+                event.event_type,
+                event.schema_version,
+                event.occurred_at_utc,
+                event.received_at_utc,
+                event.source,
+                event.environment,
+                event.correlation_id,
+                event.payload_hash,
+                json.dumps(event.payload, sort_keys=True)
+            ))
+            seq_id = cursor.lastrowid or 0
 
-        # Outbox entries
-        if destinations:
-            for dest in destinations:
-                cursor.execute("""
-                    INSERT INTO event_outbox (
-                        event_id, event_type, destination, status, created_at_utc
-                    ) VALUES (?, ?, ?, 'PENDING', ?)
-                """, (event.event_id, event.event_type, dest, event.received_at_utc))
-
-        conn.commit()
-        if self._shared_conn is None:
-            conn.close()
-        return seq_id
+            if destinations:
+                for dest in destinations:
+                    cursor.execute("""
+                        INSERT INTO event_outbox (
+                            event_id, event_type, destination, status, created_at_utc
+                        ) VALUES (?, ?, ?, 'PENDING', ?)
+                    """, (event.event_id, event.event_type, dest, event.received_at_utc))
+            return seq_id
 
     def get_by_event_id(self, event_id: str) -> Optional[EventEnvelope]:
         conn = self._get_connection()
@@ -293,7 +517,31 @@ class EventLedger:
         if not os.path.exists(backup_path):
             return {"intact": False, "total_events": 0, "corrupted_event_ids": [], "error": "Backup file missing"}
         restored = EventLedger(db_path=backup_path)
-        return restored.verify_integrity()
+        res = restored.verify_integrity()
+        if restored._shared_conn is not None:
+            restored._shared_conn.close()
+        return res
+
+    def restore_from_backup(self, backup_path: str) -> Dict[str, Any]:
+        """Verifies backup integrity and restores it into this ledger's database path."""
+        verify_res = self.verify_backup(backup_path)
+        if not verify_res.get("intact"):
+            raise RuntimeError(f"Refusing restore from corrupt or missing backup: {verify_res}")
+        if self.db_path == ":memory:":
+            src = sqlite3.connect(backup_path)
+            try:
+                src.backup(self._get_connection())
+            finally:
+                src.close()
+        else:
+            src = sqlite3.connect(backup_path)
+            dst = sqlite3.connect(self.db_path)
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+                src.close()
+        return self.verify_integrity()
 
     @staticmethod
     def _row_to_envelope(row: sqlite3.Row) -> EventEnvelope:

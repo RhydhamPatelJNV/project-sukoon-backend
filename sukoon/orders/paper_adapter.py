@@ -23,6 +23,10 @@ class PersistenceError(RuntimeError):
     """Raised when durable persistence of order intent or fill fails (fail-closed)."""
 
 
+class _DuplicateFillNoOp(Exception):
+    """Internal sentinel for idempotent duplicate fill handling."""
+
+
 def compute_incremental_fill_price(
     q_prev: Union[int, float, Decimal],
     a_prev: Union[int, float, Decimal],
@@ -88,8 +92,12 @@ class PaperPortfolio:
         is_test = offline_mode or (persistence_path is None) or (os.getenv("SUKOON_TESTING") == "1")
         self.alpaca_broker = None if is_test else (alpaca_broker or AlpacaPaperBroker())
 
-        # Restore previous state if persistence file exists
-        if self.persistence_path:
+        # Restore previous state: DB is authoritative when ledger is attached
+        if self.ledger is not None:
+            if self.persistence_path and os.path.exists(self.persistence_path):
+                self.ledger.migrate_legacy_json_if_empty(portfolio_json_path=self.persistence_path)
+            self._load_from_db()
+        elif self.persistence_path:
             self._load_from_disk()
 
         # Sync with live Alpaca paper account if configured
@@ -157,6 +165,11 @@ class PaperPortfolio:
 
     def _deserialize_order(self, item: Dict[str, Any]) -> Order:
         from sukoon.orders.models import TimeInForce
+        # Parse quantity without truncating fractional shares (Section 7.4)
+        raw_qty = item.get("quantity", 0)
+        qty = _parse_broker_qty(raw_qty)
+        raw_filled = item.get("filled_quantity", 0)
+        filled_qty = _parse_broker_qty(raw_filled)
         return Order(
             order_id=item["order_id"],
             client_order_id=item["client_order_id"],
@@ -165,17 +178,131 @@ class PaperPortfolio:
             symbol=item["symbol"],
             action=OrderAction(item["action"]),
             order_type=OrderType(item["order_type"]),
-            quantity=int(item["quantity"]),
+            quantity=qty,
             limit_price=item.get("limit_price"),
             time_in_force=TimeInForce(item.get("time_in_force", "DAY")),
             environment=item.get("environment", "PAPER"),
             created_at_utc=item.get("created_at_utc", ""),
             current_state=OrderState(item["current_state"]),
-            filled_quantity=int(item.get("filled_quantity", 0)),
+            filled_quantity=filled_qty,
             filled_avg_price=float(item.get("filled_avg_price", 0.0)),
             guardian_token=item.get("guardian_token"),
             state_history=item.get("state_history", []),
         )
+
+    def _load_from_db(self) -> None:
+        """Restores authoritative portfolio state, FIFO lots, idempotency keys, processed fills, and order intents from SQLite."""
+        if not self.ledger:
+            return
+        conn = self.ledger._get_connection()
+        try:
+            row = conn.execute(
+                "SELECT initial_cash, cash, start_of_day_equity, peak_equity, realized_pnl, total_fees FROM portfolio_state WHERE id = 1"
+            ).fetchone()
+            if row:
+                self.initial_cash = float(Decimal(str(row[0])))
+                self.cash = float(Decimal(str(row[1])))
+                self.start_of_day_equity = float(Decimal(str(row[2])))
+                self.peak_equity = float(Decimal(str(row[3])))
+                self.realized_pnl = Decimal(str(row[4]))
+                self.total_fees = Decimal(str(row[5]))
+
+            # Restore FIFO lots and derive positions + cost_basis
+            lot_rows = conn.execute(
+                "SELECT lot_id, symbol, remaining_qty, unit_cost, acquired_at_utc, order_id FROM fifo_lots ORDER BY acquired_at_utc ASC"
+            ).fetchall()
+            self.fifo_lots = {}
+            self.positions = {}
+            self.cost_basis = {}
+            for lr in lot_rows:
+                sym = lr[1]
+                rem_q = Decimal(str(lr[2]))
+                unit_c = Decimal(str(lr[3]))
+                if rem_q <= Decimal("0"):
+                    continue
+                self.fifo_lots.setdefault(sym, []).append({
+                    "lot_id": lr[0],
+                    "qty": float(rem_q),
+                    "price": float(unit_c),
+                    "qty_dec": rem_q,
+                    "price_dec": unit_c,
+                    "acquired_at_utc": lr[4],
+                    "order_id": lr[5] or "",
+                })
+            for sym, lots in self.fifo_lots.items():
+                total_q = sum(Decimal(str(l.get("qty_dec", l["qty"]))) for l in lots)
+                total_c = sum(Decimal(str(l.get("qty_dec", l["qty"]))) * Decimal(str(l.get("price_dec", l["price"]))) for l in lots)
+                if total_q > Decimal("0"):
+                    self.positions[sym] = int(total_q) if total_q == total_q.to_integral_value() else float(total_q)
+                    self.cost_basis[sym] = float((total_c / total_q).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP))
+
+            # Restore idempotency keys
+            ik_rows = conn.execute("SELECT idempotency_key, order_id FROM idempotency_keys").fetchall()
+            self.idempotency_keys = {r[0]: r[1] for r in ik_rows}
+
+            # Restore processed fill IDs
+            pf_rows = conn.execute("SELECT fill_uid FROM processed_fills").fetchall()
+            fe_rows = conn.execute("SELECT fill_uid FROM fill_events").fetchall()
+            self._processed_fill_ids = {r[0] for r in pf_rows} | {r[0] for r in fe_rows}
+
+            # Restore order intents
+            oi_rows = conn.execute("SELECT intent_id, idempotency_key, payload_json FROM order_intents ORDER BY created_at_utc ASC").fetchall()
+            for oir in oi_rows:
+                try:
+                    odict = json.loads(oir[2])
+                    ord_obj = self._deserialize_order(odict)
+                    self.orders[ord_obj.order_id] = ord_obj
+                    if oir[1] and oir[1] not in self.idempotency_keys:
+                        self.idempotency_keys[oir[1]] = ord_obj.order_id
+                except Exception:
+                    pass
+        finally:
+            if self.ledger._shared_conn is None:
+                conn.close()
+
+    def _save_snapshot_tx(self, conn: Any, symbol: Optional[str] = None) -> None:
+        """Persists portfolio_state and optionally replaces fifo_lots for `symbol` inside an active transaction."""
+        now_str = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            """
+            INSERT INTO portfolio_state (
+                id, initial_cash, cash, start_of_day_equity, peak_equity,
+                realized_pnl, total_fees, updated_at_utc
+            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                initial_cash = excluded.initial_cash,
+                cash = excluded.cash,
+                start_of_day_equity = excluded.start_of_day_equity,
+                peak_equity = excluded.peak_equity,
+                realized_pnl = excluded.realized_pnl,
+                total_fees = excluded.total_fees,
+                updated_at_utc = excluded.updated_at_utc
+            """,
+            (
+                str(Decimal(str(self.initial_cash))),
+                str(Decimal(str(self.cash))),
+                str(Decimal(str(self.start_of_day_equity))),
+                str(Decimal(str(self.peak_equity))),
+                str(self.realized_pnl),
+                str(self.total_fees),
+                now_str,
+            ),
+        )
+        if symbol is not None:
+            conn.execute("DELETE FROM fifo_lots WHERE symbol = ?", (symbol,))
+            for idx, lot in enumerate(self.fifo_lots.get(symbol, [])):
+                q_str = str(lot.get("qty_dec", lot["qty"]))
+                p_str = str(lot.get("price_dec", lot["price"]))
+                if Decimal(q_str) <= Decimal("0"):
+                    continue
+                lot_id = lot.get("lot_id") or f"lot-{symbol}-{idx}-{now_str}"
+                conn.execute(
+                    """
+                    INSERT INTO fifo_lots (lot_id, symbol, remaining_qty, unit_cost, acquired_at_utc, order_id)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (lot_id, symbol, q_str, p_str, lot.get("acquired_at_utc") or now_str, lot.get("order_id") or ""),
+                )
 
     def _load_from_disk(self) -> None:
         """Restores cash balance, positions, cost basis, active order intents, and trade history from disk."""
@@ -187,7 +314,7 @@ class PaperPortfolio:
             self.cash = float(data.get("cash", self.initial_cash))
             self.start_of_day_equity = float(data.get("start_of_day_equity", self.cash))
             self.peak_equity = float(data.get("peak_equity", self.cash))
-            self.positions = {k: int(v) for k, v in data.get("positions", {}).items()}
+            self.positions = {k: _parse_broker_qty(v) for k, v in data.get("positions", {}).items()}
             self.cost_basis = {k: float(v) for k, v in data.get("cost_basis", {}).items()}
             self.idempotency_keys = data.get("idempotency_keys", {})
             self._processed_fill_ids = set(data.get("processed_fill_ids", []))
@@ -234,57 +361,229 @@ class PaperPortfolio:
                 raise PersistenceError(f"Durable portfolio persistence failed: {e}") from e
             print(f"[PaperPortfolio] Notice: Failed to persist portfolio state ({e})")
 
-    def _persist_order_intent_db(self, order: Order, idempotency_key: str) -> None:
-        """Transactionally persists order intent into SQLite order_intents table when ledger is attached (fail-closed)."""
+    def _persist_order_intent_db(self, order: Order, idempotency_key: str, reserve_new: bool = False) -> None:
+        """Transactionally persists order intent & idempotency key into SQLite using BEGIN IMMEDIATE (fail-closed)."""
         if not self.ledger:
             return
         try:
-            conn = self.ledger._get_connection()
-            now_str = datetime.now(timezone.utc).isoformat()
-            action_val = order.action.value if hasattr(order.action, "value") else str(order.action)
-            type_val = order.order_type.value if hasattr(order.order_type, "value") else str(order.order_type)
-            state_val = order.current_state.value if hasattr(order.current_state, "value") else str(order.current_state)
-            conn.execute(
-                """
-                INSERT INTO order_intents (
-                    intent_id, client_order_id, idempotency_key, broker_order_id,
-                    strategy_id, symbol, action, quantity, filled_quantity, filled_avg_price,
-                    order_type, limit_price, environment, lifecycle_state, payload_json,
-                    created_at_utc, updated_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(client_order_id) DO UPDATE SET
-                    broker_order_id = excluded.broker_order_id,
-                    filled_quantity = excluded.filled_quantity,
-                    filled_avg_price = excluded.filled_avg_price,
-                    lifecycle_state = excluded.lifecycle_state,
-                    payload_json = excluded.payload_json,
-                    updated_at_utc = excluded.updated_at_utc
-                """,
-                (
-                    order.order_id,
-                    order.client_order_id,
-                    idempotency_key,
-                    order.order_id,
-                    order.strategy_id,
-                    order.symbol,
-                    action_val,
-                    str(order.quantity),
-                    str(order.filled_quantity),
-                    str(order.filled_avg_price),
-                    type_val,
-                    str(order.limit_price) if order.limit_price is not None else None,
-                    order.environment,
-                    state_val,
-                    json.dumps(self._serialize_order(order), sort_keys=True),
-                    order.created_at_utc or now_str,
-                    now_str,
-                ),
-            )
-            conn.commit()
-            if self.ledger._shared_conn is None:
-                conn.close()
+            with self.ledger.begin_immediate() as conn:
+                now_str = datetime.now(timezone.utc).isoformat()
+                action_val = order.action.value if hasattr(order.action, "value") else str(order.action)
+                type_val = order.order_type.value if hasattr(order.order_type, "value") else str(order.order_type)
+                state_val = order.current_state.value if hasattr(order.current_state, "value") else str(order.current_state)
+
+                if reserve_new:
+                    dup = conn.execute(
+                        "SELECT order_id FROM idempotency_keys WHERE idempotency_key = ?",
+                        (idempotency_key,),
+                    ).fetchone()
+                    if dup:
+                        raise ValueError(f"Duplicate order submission blocked by DB idempotency key: {idempotency_key} (Order {dup[0]})")
+                    unk = conn.execute(
+                        "SELECT intent_id FROM order_intents WHERE lifecycle_state = ? LIMIT 1",
+                        (OrderState.UNKNOWN_REQUIRES_RECONCILIATION.value,),
+                    ).fetchone()
+                    if unk:
+                        raise RuntimeError(f"Execution blocked: unresolved UNKNOWN_REQUIRES_RECONCILIATION order {unk[0]} in DB.")
+                    active_dup = conn.execute(
+                        """
+                        SELECT intent_id FROM order_intents
+                        WHERE strategy_id = ? AND symbol = ? AND action = ?
+                          AND lifecycle_state IN ('CREATED','VALIDATED','GUARDIAN_APPROVED','SUBMITTED','ACKNOWLEDGED','PARTIALLY_FILLED','UNKNOWN_REQUIRES_RECONCILIATION')
+                        LIMIT 1
+                        """,
+                        (order.strategy_id, order.symbol.upper(), action_val),
+                    ).fetchone()
+                    if active_dup:
+                        raise ValueError(f"Duplicate pending order blocked in DB for ({order.strategy_id}, {order.symbol}, {action_val}).")
+
+                    conn.execute(
+                        "INSERT INTO idempotency_keys (idempotency_key, order_id, client_order_id, created_at_utc) VALUES (?, ?, ?, ?)",
+                        (idempotency_key, order.order_id, order.client_order_id, now_str),
+                    )
+
+                conn.execute(
+                    """
+                    INSERT INTO order_intents (
+                        intent_id, client_order_id, idempotency_key, broker_order_id,
+                        strategy_id, symbol, action, quantity, filled_quantity, filled_avg_price,
+                        order_type, limit_price, environment, lifecycle_state, payload_json,
+                        created_at_utc, updated_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(client_order_id) DO UPDATE SET
+                        broker_order_id = excluded.broker_order_id,
+                        filled_quantity = excluded.filled_quantity,
+                        filled_avg_price = excluded.filled_avg_price,
+                        lifecycle_state = excluded.lifecycle_state,
+                        payload_json = excluded.payload_json,
+                        updated_at_utc = excluded.updated_at_utc
+                    """,
+                    (
+                        order.order_id,
+                        order.client_order_id,
+                        idempotency_key,
+                        order.order_id,
+                        order.strategy_id,
+                        order.symbol,
+                        action_val,
+                        str(order.quantity),
+                        str(order.filled_quantity),
+                        str(order.filled_avg_price),
+                        type_val,
+                        str(order.limit_price) if order.limit_price is not None else None,
+                        order.environment,
+                        state_val,
+                        json.dumps(self._serialize_order(order), sort_keys=True),
+                        order.created_at_utc or now_str,
+                        now_str,
+                    ),
+                )
+        except (ValueError, RuntimeError):
+            raise
         except Exception as e:
             raise PersistenceError(f"SQLite order_intents persistence failed (fail-closed): {e}") from e
+
+    def _apply_fill_transactionally(self, fill_uid: str, fill: FillResult, ord_obj: Order) -> bool:
+        """
+        Single shared fill-application function for immediate broker responses, polling, and replay.
+        Validates finite positive quantities/prices, deduplicates by fill_uid, updates FIFO/cash/positions,
+        and commits fill_events + processed_fills + order_intents + fifo_lots + portfolio_state atomically.
+        Returns True if applied, False if duplicate no-op.
+        """
+        import math
+        if fill_uid in self._processed_fill_ids:
+            return False
+        if not math.isfinite(float(fill.filled_qty)) or float(fill.filled_qty) <= 0:
+            raise ValueError(f"Invalid fill quantity: {fill.filled_qty}")
+        if not math.isfinite(float(fill.fill_price)) or float(fill.fill_price) <= 0:
+            raise ValueError(f"Invalid fill price: {fill.fill_price}")
+
+        # Apply in-memory Decimal FIFO & cash update (validate before DB commit; snapshot for rollback)
+        prev_cash = self.cash
+        prev_realized = self.realized_pnl
+        prev_fees = self.total_fees
+        prev_positions = dict(self.positions)
+        prev_cost_basis = dict(self.cost_basis)
+        prev_lots = {k: [dict(l) for l in v] for k, v in self.fifo_lots.items()}
+
+        try:
+            self._update_position(fill)
+            if self.ledger is not None:
+                with self.ledger.begin_immediate() as conn:
+                    dup = conn.execute(
+                        "SELECT 1 FROM processed_fills WHERE fill_uid = ?",
+                        (fill_uid,),
+                    ).fetchone()
+                    if dup:
+                        raise _DuplicateFillNoOp()
+                    now_str = datetime.now(timezone.utc).isoformat()
+                    action_val = fill.action.value if hasattr(fill.action, "value") else str(fill.action)
+                    conn.execute(
+                        "INSERT INTO processed_fills (fill_uid, processed_at_utc) VALUES (?, ?)",
+                        (fill_uid, now_str),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO fill_events (
+                            fill_uid, order_id, symbol, action,
+                            delta_qty, incremental_price, cumulative_qty, cumulative_avg_price,
+                            fee, processed_at_utc
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            fill_uid,
+                            fill.order_id,
+                            fill.symbol,
+                            action_val,
+                            str(fill.filled_qty),
+                            str(fill.fill_price),
+                            str(ord_obj.filled_quantity),
+                            str(ord_obj.filled_avg_price),
+                            str(fill.commission),
+                            fill.timestamp_utc,
+                        ),
+                    )
+                    state_val = ord_obj.current_state.value if hasattr(ord_obj.current_state, "value") else str(ord_obj.current_state)
+                    conn.execute(
+                        """
+                        UPDATE order_intents
+                        SET broker_order_id = ?, filled_quantity = ?, filled_avg_price = ?,
+                            lifecycle_state = ?, payload_json = ?, updated_at_utc = ?
+                        WHERE client_order_id = ?
+                        """,
+                        (
+                            ord_obj.order_id,
+                            str(ord_obj.filled_quantity),
+                            str(ord_obj.filled_avg_price),
+                            state_val,
+                            json.dumps(self._serialize_order(ord_obj), sort_keys=True),
+                            now_str,
+                            ord_obj.client_order_id,
+                        ),
+                    )
+                    self._save_snapshot_tx(conn, symbol=fill.symbol)
+            self._processed_fill_ids.add(fill_uid)
+            return True
+        except _DuplicateFillNoOp:
+            self.cash = prev_cash
+            self.realized_pnl = prev_realized
+            self.total_fees = prev_fees
+            self.positions = prev_positions
+            self.cost_basis = prev_cost_basis
+            self.fifo_lots = prev_lots
+            self._processed_fill_ids.add(fill_uid)
+            return False
+        except Exception:
+            self.cash = prev_cash
+            self.realized_pnl = prev_realized
+            self.total_fees = prev_fees
+            self.positions = prev_positions
+            self.cost_basis = prev_cost_basis
+            self.fifo_lots = prev_lots
+            raise
+
+    def rebuild_projections_from_fills(self) -> Dict[str, Any]:
+        """Replays append-only fill_events from SQLite to verify portfolio_state & positions consistency."""
+        if not self.ledger:
+            return {"verified": True, "replayed_fills": 0, "cash_delta": 0.0, "position_mismatches": []}
+        conn = self.ledger._get_connection()
+        try:
+            rows = conn.execute(
+                "SELECT fill_uid, order_id, symbol, action, delta_qty, incremental_price, fee, processed_at_utc FROM fill_events ORDER BY rowid ASC"
+            ).fetchall()
+        finally:
+            if self.ledger._shared_conn is None:
+                conn.close()
+
+        replay = PaperPortfolio(initial_cash=self.initial_cash, persistence_path=None, offline_mode=True, ledger=None)
+        for r in rows:
+            fr = FillResult(
+                order_id=r[1],
+                symbol=r[2],
+                action=OrderAction(r[3]),
+                filled_qty=_parse_broker_qty(r[4]),
+                fill_price=float(Decimal(str(r[5]))),
+                commission=float(Decimal(str(r[6]))),
+                slippage_bps=0.0,
+                is_complete=True,
+                timestamp_utc=r[7],
+            )
+            replay._update_position(fr)
+
+        cash_delta = round(abs(replay.cash - self.cash), 4)
+        mismatches = []
+        all_syms = set(replay.positions.keys()) | set(self.positions.keys())
+        for sym in sorted(all_syms):
+            rq = Decimal(str(replay.positions.get(sym, 0)))
+            lq = Decimal(str(self.positions.get(sym, 0)))
+            if rq != lq:
+                mismatches.append(f"{sym}: replayed={rq} vs live={lq}")
+        return {
+            "verified": cash_delta <= 0.01 and len(mismatches) == 0,
+            "replayed_fills": len(rows),
+            "cash_delta": cash_delta,
+            "position_mismatches": mismatches,
+        }
 
     def _persist_fill_event_db(self, fill_uid: str, fill: FillResult, ord_obj: Order) -> None:
         """Persists a verified fill delta into SQLite fill_events when ledger is attached."""
@@ -335,9 +634,24 @@ class PaperPortfolio:
         self.last_reconciliation_report = None
         self.positions = {}
         self.cost_basis = {}
+        self.fifo_lots = {}
+        self.realized_pnl = Decimal("0")
+        self.total_fees = Decimal("0")
         self.orders = {}
         self.idempotency_keys = {}
+        self._processed_fill_ids = set()
         self.history = []
+        if self.ledger is not None:
+            try:
+                with self.ledger.begin_immediate() as conn:
+                    conn.execute("DELETE FROM fifo_lots")
+                    conn.execute("DELETE FROM fill_events")
+                    conn.execute("DELETE FROM processed_fills")
+                    conn.execute("DELETE FROM idempotency_keys")
+                    conn.execute("DELETE FROM order_intents")
+                    self._save_snapshot_tx(conn)
+            except Exception as e:
+                print(f"[PaperPortfolio] Notice: Failed to reset DB portfolio state ({e})")
         self._save_to_disk()
 
     def get_equity(self, current_prices: Optional[Dict[str, float]] = None) -> float:
@@ -360,24 +674,26 @@ class PaperPortfolio:
 
     def get_pending_exposure(self, symbol: Optional[str] = None) -> Dict[str, Any]:
         """Calculates open-order remaining quantities and notional for exposure & risk checks (Section 4.3)."""
-        pending_buy_qty = 0
-        pending_sell_qty = 0
-        pending_buy_notional = 0.0
+        pending_buy_qty = Decimal("0")
+        pending_sell_qty = Decimal("0")
+        pending_buy_notional = Decimal("0")
         for o in self.orders.values():
             if o.current_state not in self.NON_TERMINAL_STATES:
                 continue
             if symbol and o.symbol.upper() != symbol.upper():
                 continue
-            rem = max(0, o.quantity - o.filled_quantity)
+            rem = max(Decimal("0"), Decimal(str(o.quantity)) - Decimal(str(o.filled_quantity)))
             if o.action == OrderAction.BUY:
                 pending_buy_qty += rem
-                pending_buy_notional += rem * float(o.limit_price or 0.0)
+                pending_buy_notional += rem * Decimal(str(o.limit_price or 0.0))
             elif o.action == OrderAction.SELL:
                 pending_sell_qty += rem
+        pb_q = int(pending_buy_qty) if pending_buy_qty == pending_buy_qty.to_integral_value() else float(pending_buy_qty)
+        ps_q = int(pending_sell_qty) if pending_sell_qty == pending_sell_qty.to_integral_value() else float(pending_sell_qty)
         return {
-            "pending_buy_qty": pending_buy_qty,
-            "pending_sell_qty": pending_sell_qty,
-            "pending_buy_notional": round(pending_buy_notional, 2),
+            "pending_buy_qty": pb_q,
+            "pending_sell_qty": ps_q,
+            "pending_buy_notional": float(pending_buy_notional.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
         }
 
     def has_active_order(self, strategy_id: str, symbol: str, action: OrderAction) -> bool:
@@ -462,7 +778,6 @@ class PaperPortfolio:
                         )
                     return None
 
-                self._processed_fill_ids.add(fill_uid)
                 ord_obj.filled_quantity = b_filled_qty
                 ord_obj.filled_avg_price = b_avg_price
                 new_fill = FillResult(
@@ -476,8 +791,7 @@ class PaperPortfolio:
                     is_complete=(b_stat == "FILLED" or b_filled_qty >= ord_obj.quantity),
                     timestamp_utc=datetime.now(timezone.utc).isoformat(),
                 )
-                self._update_position(new_fill)
-                self._persist_fill_event_db(fill_uid, new_fill, ord_obj)
+                self._apply_fill_transactionally(fill_uid, new_fill, ord_obj)
 
         return new_fill
 
@@ -707,12 +1021,16 @@ class PaperPortfolio:
         det_cid = f"suk-{hashlib.sha256(f'{order.environment}|{order.strategy_id}|{order.symbol}|{action_val}|{order.quantity}|{idempotency_key}'.encode()).hexdigest()[:24]}"
         order.client_order_id = det_cid
 
-        # Persist intent BEFORE external broker submission (fail-closed restart-safe idempotency)
+        # Persist intent & reserve idempotency key BEFORE external broker submission (fail-closed)
         self.idempotency_keys[idempotency_key] = order.order_id
         self.orders[order.order_id] = order
         try:
-            self._persist_order_intent_db(order, idempotency_key)
+            self._persist_order_intent_db(order, idempotency_key, reserve_new=True)
             self._save_to_disk(fail_on_error=True)
+        except (ValueError, RuntimeError):
+            self.idempotency_keys.pop(idempotency_key, None)
+            self.orders.pop(order.order_id, None)
+            raise
         except Exception as persist_err:
             self.idempotency_keys.pop(idempotency_key, None)
             self.orders.pop(order.order_id, None)
@@ -750,6 +1068,10 @@ class PaperPortfolio:
                         order.transition_to(OrderState.UNKNOWN_REQUIRES_RECONCILIATION, f"Ambiguous broker response: {exc}")
                     else:
                         order.transition_to(OrderState.REJECTED, f"Broker rejected order: {exc}")
+                    try:
+                        self._persist_order_intent_db(order, idempotency_key)
+                    except Exception:
+                        pass
                     self._save_to_disk()
                     raise RuntimeError(f"Broker submission failed (no synthetic fill generated): {exc}") from exc
 
@@ -761,51 +1083,48 @@ class PaperPortfolio:
                 self.orders[alpaca_id] = order
 
             alpaca_status = (alpaca_order.get("status") or "accepted").upper()
-            filled_qty = min(order.quantity, int(float(alpaca_order.get("filled_qty") or 0)))
+            filled_qty = min(float(order.quantity), float(_parse_broker_qty(alpaca_order.get("filled_qty") or 0)))
+            filled_qty_val: Any = int(filled_qty) if filled_qty.is_integer() else round(filled_qty, 8)
             fill_price = float(alpaca_order.get("filled_avg_price") or order.limit_price or current_ask or 0.0)
 
             if alpaca_status in ("ACCEPTED", "PENDING_NEW", "NEW", "HELD"):
                 order.transition_to(OrderState.ACKNOWLEDGED, f"Alpaca Order Queued ({alpaca_status})")
             elif alpaca_status == "PARTIALLY_FILLED" and filled_qty > 0:
                 order.transition_to(OrderState.ACKNOWLEDGED, "Alpaca broker ACK")
-                order.transition_to(OrderState.PARTIALLY_FILLED, f"Partial fill {filled_qty}/{order.quantity}")
-                fill_uid = f"{order.order_id}:partial:{filled_qty}"
-                if fill_uid not in self._processed_fill_ids:
-                    self._processed_fill_ids.add(fill_uid)
-                    order.filled_quantity = filled_qty
-                    order.filled_avg_price = fill_price
-                    fill = FillResult(
-                        order_id=order.order_id,
-                        symbol=order.symbol,
-                        action=order.action,
-                        filled_qty=filled_qty,
-                        fill_price=fill_price,
-                        commission=0.0,
-                        slippage_bps=0.0,
-                        is_complete=False,
-                        timestamp_utc=datetime.now(timezone.utc).isoformat()
-                    )
-                    self._update_position(fill)
+                order.transition_to(OrderState.PARTIALLY_FILLED, f"Partial fill {filled_qty_val}/{order.quantity}")
+                fill_uid = f"{order.order_id}:cum:{filled_qty_val}"
+                order.filled_quantity = filled_qty_val
+                order.filled_avg_price = fill_price
+                fill = FillResult(
+                    order_id=order.order_id,
+                    symbol=order.symbol,
+                    action=order.action,
+                    filled_qty=filled_qty_val,
+                    fill_price=fill_price,
+                    commission=0.0,
+                    slippage_bps=0.0,
+                    is_complete=False,
+                    timestamp_utc=datetime.now(timezone.utc).isoformat()
+                )
+                self._apply_fill_transactionally(fill_uid, fill, order)
             elif alpaca_status == "FILLED" and filled_qty > 0:
                 order.transition_to(OrderState.ACKNOWLEDGED, "Alpaca broker ACK")
                 order.transition_to(OrderState.FILLED, "Filled on Alpaca Exchange")
-                fill_uid = f"{order.order_id}:filled:{filled_qty}"
-                if fill_uid not in self._processed_fill_ids:
-                    self._processed_fill_ids.add(fill_uid)
-                    order.filled_quantity = filled_qty
-                    order.filled_avg_price = fill_price
-                    fill = FillResult(
-                        order_id=order.order_id,
-                        symbol=order.symbol,
-                        action=order.action,
-                        filled_qty=filled_qty,
-                        fill_price=fill_price,
-                        commission=0.0,
-                        slippage_bps=0.0,
-                        is_complete=True,
-                        timestamp_utc=datetime.now(timezone.utc).isoformat()
-                    )
-                    self._update_position(fill)
+                fill_uid = f"{order.order_id}:cum:{filled_qty_val}"
+                order.filled_quantity = filled_qty_val
+                order.filled_avg_price = fill_price
+                fill = FillResult(
+                    order_id=order.order_id,
+                    symbol=order.symbol,
+                    action=order.action,
+                    filled_qty=filled_qty_val,
+                    fill_price=fill_price,
+                    commission=0.0,
+                    slippage_bps=0.0,
+                    is_complete=True,
+                    timestamp_utc=datetime.now(timezone.utc).isoformat()
+                )
+                self._apply_fill_transactionally(fill_uid, fill, order)
             elif alpaca_status in ("REJECTED", "CANCELED", "EXPIRED"):
                 order.transition_to(OrderState.REJECTED if alpaca_status == "REJECTED" else OrderState.CANCELED, f"Alpaca status: {alpaca_status}")
             else:
@@ -814,7 +1133,8 @@ class PaperPortfolio:
             # Mode B: OFFLINE_SIMULATION — isolated local simulator only
             fill = self.fill_sim.simulate_fill(order, current_bid, current_ask)
             if fill:
-                self._update_position(fill)
+                fill_uid = f"{order.order_id}:sim:{fill.filled_qty}"
+                self._apply_fill_transactionally(fill_uid, fill, order)
 
         # 3. Record in persistent history
         action_val = order.action.value if hasattr(order.action, "value") else str(order.action)
@@ -841,40 +1161,61 @@ class PaperPortfolio:
         return fill
 
     def _update_position(self, fill: FillResult) -> None:
-        """Applies exact Decimal FIFO lot matching, realized P&L, cash, and cost basis."""
+        """Applies exact Decimal FIFO lot matching, realized P&L, cash, and cost basis. Rejects overselling."""
         sym = fill.symbol
         qty_d = Decimal(str(fill.filled_qty))
         price_d = Decimal(str(fill.fill_price))
         fee_d = Decimal(str(fill.commission or 0.0))
-        self.total_fees = float((Decimal(str(self.total_fees)) + fee_d).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
+        self.total_fees = (Decimal(str(self.total_fees)) + fee_d).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
 
         if fill.action == OrderAction.BUY:
             trade_cost = (qty_d * price_d) + fee_d
             self.cash = float((Decimal(str(self.cash)) - trade_cost).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
             lots = self.fifo_lots.setdefault(sym, [])
-            lots.append({"qty": float(qty_d), "price": float(price_d)})
+            lots.append({
+                "lot_id": f"lot-{sym}-{fill.order_id}-{len(lots)}",
+                "qty": float(qty_d),
+                "price": float(price_d),
+                "qty_dec": qty_d,
+                "price_dec": price_d,
+                "acquired_at_utc": fill.timestamp_utc,
+                "order_id": fill.order_id,
+            })
 
-            total_qty_d = sum(Decimal(str(lot["qty"])) for lot in lots)
-            total_cost_d = sum(Decimal(str(lot["qty"])) * Decimal(str(lot["price"])) for lot in lots)
-            self.positions[sym] = int(total_qty_d) if total_qty_d == int(total_qty_d) else float(total_qty_d)
+            total_qty_d = sum(Decimal(str(lot.get("qty_dec", lot["qty"]))) for lot in lots)
+            total_cost_d = sum(Decimal(str(lot.get("qty_dec", lot["qty"]))) * Decimal(str(lot.get("price_dec", lot["price"]))) for lot in lots)
+            self.positions[sym] = int(total_qty_d) if total_qty_d == total_qty_d.to_integral_value() else float(total_qty_d)
             self.cost_basis[sym] = float((total_cost_d / total_qty_d).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)) if total_qty_d > 0 else 0.0
 
         elif fill.action == OrderAction.SELL:
-            proceeds = (qty_d * price_d) - fee_d
-            self.cash = float((Decimal(str(self.cash)) + proceeds).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
             lots = self.fifo_lots.get(sym)
             if not lots and self.positions.get(sym, 0) > 0:
-                lots = [{"qty": float(self.positions[sym]), "price": float(self.cost_basis.get(sym, 0.0))}]
+                lots = [{
+                    "lot_id": f"lot-{sym}-seed",
+                    "qty": float(self.positions[sym]),
+                    "price": float(self.cost_basis.get(sym, 0.0)),
+                    "qty_dec": Decimal(str(self.positions[sym])),
+                    "price_dec": Decimal(str(self.cost_basis.get(sym, 0.0))),
+                    "acquired_at_utc": fill.timestamp_utc,
+                    "order_id": "",
+                }]
                 self.fifo_lots[sym] = lots
+
+            avail_qty = sum(Decimal(str(l.get("qty_dec", l["qty"]))) for l in (lots or []))
+            if qty_d > avail_qty:
+                raise ValueError(f"Oversell rejected for {sym}: sell_qty={qty_d} exceeds available long inventory={avail_qty}")
+
+            proceeds = (qty_d * price_d) - fee_d
+            self.cash = float((Decimal(str(self.cash)) + proceeds).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
 
             remaining_sell = qty_d
             realized_delta = -fee_d
             new_lots = []
             for lot in (lots or []):
-                lot_qty = Decimal(str(lot["qty"]))
-                lot_price = Decimal(str(lot["price"]))
+                lot_qty = Decimal(str(lot.get("qty_dec", lot["qty"])))
+                lot_price = Decimal(str(lot.get("price_dec", lot["price"])))
                 if remaining_sell <= 0:
-                    new_lots.append({"qty": float(lot_qty), "price": float(lot_price)})
+                    new_lots.append(lot)
                     continue
                 if lot_qty <= remaining_sell:
                     realized_delta += (price_d - lot_price) * lot_qty
@@ -882,16 +1223,19 @@ class PaperPortfolio:
                 else:
                     realized_delta += (price_d - lot_price) * remaining_sell
                     leftover = lot_qty - remaining_sell
-                    new_lots.append({"qty": float(leftover), "price": float(lot_price)})
+                    updated_lot = dict(lot)
+                    updated_lot["qty"] = float(leftover)
+                    updated_lot["qty_dec"] = leftover
+                    new_lots.append(updated_lot)
                     remaining_sell = Decimal("0")
 
-            self.realized_pnl = float((Decimal(str(self.realized_pnl)) + realized_delta).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
+            self.realized_pnl = (Decimal(str(self.realized_pnl)) + realized_delta).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
 
             if new_lots:
                 self.fifo_lots[sym] = new_lots
-                total_qty_d = sum(Decimal(str(lot["qty"])) for lot in new_lots)
-                total_cost_d = sum(Decimal(str(lot["qty"])) * Decimal(str(lot["price"])) for lot in new_lots)
-                self.positions[sym] = int(total_qty_d) if total_qty_d == int(total_qty_d) else float(total_qty_d)
+                total_qty_d = sum(Decimal(str(lot.get("qty_dec", lot["qty"]))) for lot in new_lots)
+                total_cost_d = sum(Decimal(str(lot.get("qty_dec", lot["qty"]))) * Decimal(str(lot.get("price_dec", lot["price"]))) for lot in new_lots)
+                self.positions[sym] = int(total_qty_d) if total_qty_d == total_qty_d.to_integral_value() else float(total_qty_d)
                 self.cost_basis[sym] = float((total_cost_d / total_qty_d).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP))
             else:
                 self.fifo_lots.pop(sym, None)
@@ -906,8 +1250,8 @@ class PaperPortfolio:
                 if alpaca_orders:
                     alpaca_hist = []
                     for ao in alpaca_orders:
-                        filled_qty = int(ao.get("filled_qty") or 0)
-                        qty = int(ao.get("qty") or 0)
+                        filled_qty = _parse_broker_qty(ao.get("filled_qty") or 0)
+                        qty = _parse_broker_qty(ao.get("qty") or 0)
                         filled_price = float(ao.get("filled_avg_price") or ao.get("limit_price") or 0.0)
                         limit_p = float(ao.get("limit_price") or 0.0)
                         notional = round((filled_qty or qty) * (filled_price or limit_p), 2)
@@ -932,3 +1276,34 @@ class PaperPortfolio:
                 print(f"[PaperPortfolio] Alpaca orders query notice: {e}")
 
         return list(reversed(self.history))[:limit]
+
+    def reconcile_pending_intents(self) -> Dict[str, Any]:
+        """Reconciles every non-terminal local order intent by client_order_id before retrying or releasing reservations."""
+        if self.execution_mode != "BROKER_CONNECTED_PAPER":
+            return {"checked": 0, "resolved": 0, "unknown": 0}
+        checked = 0
+        resolved = 0
+        unknown = 0
+        for ord_obj in list(self.orders.values()):
+            if ord_obj.current_state not in self.NON_TERMINAL_STATES:
+                continue
+            checked += 1
+            if not ord_obj.client_order_id:
+                unknown += 1
+                continue
+            res = self.alpaca_broker.fetch_order_by_client_id_checked(ord_obj.client_order_id)
+            if res.success and res.data:
+                self._apply_broker_order_update(ord_obj, res.data)
+                if ord_obj.current_state not in self.NON_TERMINAL_STATES:
+                    resolved += 1
+            elif res.error_code and res.error_code.startswith("HTTP_404"):
+                if ord_obj.current_state in (OrderState.CREATED, OrderState.VALIDATED, OrderState.GUARDIAN_APPROVED):
+                    ord_obj.transition_to(OrderState.CANCELED, "Pre-dispatch intent never reached broker (404)")
+                    resolved += 1
+                else:
+                    if ord_obj.current_state != OrderState.UNKNOWN_REQUIRES_RECONCILIATION:
+                        ord_obj.transition_to(OrderState.UNKNOWN_REQUIRES_RECONCILIATION, "Submitted intent missing at broker (404)")
+                    unknown += 1
+            else:
+                unknown += 1
+        return {"checked": checked, "resolved": resolved, "unknown": unknown}

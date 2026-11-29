@@ -8,7 +8,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 
 class OrderAction(str, Enum):
@@ -84,13 +84,13 @@ class Order:
     symbol: str
     action: OrderAction
     order_type: OrderType
-    quantity: int
+    quantity: Union[int, float]
     limit_price: Optional[float]
     time_in_force: TimeInForce
     environment: str  # PAPER, LIVE
     created_at_utc: str
     current_state: OrderState = OrderState.CREATED
-    filled_quantity: int = 0
+    filled_quantity: Union[int, float] = 0
     filled_avg_price: float = 0.0
     guardian_token: Optional[str] = None
     state_history: List[Dict[str, Any]] = field(default_factory=list)
@@ -120,7 +120,7 @@ class Order:
         strategy_version: str,
         symbol: str,
         action: OrderAction,
-        quantity: int,
+        quantity: Union[int, float],
         order_type: OrderType = OrderType.LIMIT,
         limit_price: Optional[float] = None,
         time_in_force: TimeInForce = TimeInForce.DAY,

@@ -138,6 +138,18 @@ class AlpacaPaperBroker:
     def fetch_positions_checked(self) -> BrokerQueryResult:
         return self._checked_get("/v2/positions", expect_type=list)
 
+    def fetch_calendar_checked(self, start_date: Optional[str] = None, end_date: Optional[str] = None) -> BrokerQueryResult:
+        """Queries Alpaca authoritative exchange trading calendar (/v2/calendar)."""
+        qs = "/v2/calendar"
+        params = []
+        if start_date:
+            params.append(f"start={start_date}")
+        if end_date:
+            params.append(f"end={end_date}")
+        if params:
+            qs = f"{qs}?{'&'.join(params)}"
+        return self._checked_get(qs, expect_type=list)
+
     def fetch_orders_checked(self, status: str = "all", limit: int = 500, max_pages: int = 20) -> BrokerQueryResult:
         """Paginates through Alpaca orders using until cursor until exhausted or max_pages reached."""
         all_orders: List[Dict[str, Any]] = []

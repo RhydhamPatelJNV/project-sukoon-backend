@@ -68,10 +68,14 @@ class FillSimulator:
         else:
             return None
 
-        # Calculate fill quantity (supporting partial fills)
-        fill_qty = int(order.quantity * self.fill_ratio)
-        if fill_qty <= 0:
+        # Calculate fill quantity (supporting partial fills and fractional shares)
+        if self.fill_ratio >= 1.0:
             fill_qty = order.quantity
+        else:
+            raw_q = order.quantity * self.fill_ratio
+            fill_qty = int(raw_q) if isinstance(order.quantity, int) and int(raw_q) > 0 else round(raw_q, 8)
+            if fill_qty <= 0:
+                fill_qty = order.quantity
 
         commission = max(self.min_commission, fill_qty * self.commission_per_share)
         now_str = datetime.now(timezone.utc).isoformat()

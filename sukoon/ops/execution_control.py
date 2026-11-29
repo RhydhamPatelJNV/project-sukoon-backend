@@ -179,6 +179,9 @@ class ExecutionReadinessGate:
             checks["unknown_orders"] = "PASS"
 
         # 4. Mandatory Telegram Delivery Readiness
+        if getattr(self.telegram, "last_persistence_error", None):
+            checks["telegram_outbox_persistence"] = "FAIL"
+            reasons.append(f"Telegram outbox persistence error: {self.telegram.last_persistence_error}")
         if deploy_env in ("DEPLOYED_PAPER", "LIVE"):
             if not self.telegram.is_configured:
                 checks["telegram_delivery"] = "FAIL"
@@ -359,7 +362,29 @@ class ExecutionControl:
                 self.readiness_gate.last_recovery_result = res
                 return res
 
-            # 3. BROKER_CONNECTION_VERIFICATION & 4. BROKER_RECONCILIATION
+            # 3. INTENT_FILL_REPLAY
+            stages.append("INTENT_FILL_REPLAY")
+            try:
+                if getattr(self.portfolio, "ledger", None) is not None and hasattr(self.portfolio, "rebuild_projections_from_fills"):
+                    replay_res = self.portfolio.rebuild_projections_from_fills()
+                    if not replay_res.get("verified"):
+                        errors.append(f"INTENT_FILL_REPLAY mismatch: {replay_res}")
+                if self.portfolio.execution_mode == "BROKER_CONNECTED_PAPER" and hasattr(self.portfolio, "reconcile_pending_intents"):
+                    self.portfolio.reconcile_pending_intents()
+            except Exception as e:
+                errors.append(f"INTENT_FILL_REPLAY error: {e}")
+
+            if errors:
+                res = StartupRecoveryResult(
+                    stage_reached="INTENT_FILL_REPLAY",
+                    final_state="EXECUTION_DISABLED",
+                    stages_completed=stages,
+                    errors=errors,
+                )
+                self.readiness_gate.last_recovery_result = res
+                return res
+
+            # 4. BROKER_CONNECTION_VERIFICATION & 5. BROKER_RECONCILIATION
             if self.portfolio.execution_mode == "BROKER_CONNECTED_PAPER":
                 stages.append("BROKER_CONNECTION_VERIFICATION")
                 broker = self.portfolio.alpaca_broker
@@ -371,6 +396,8 @@ class ExecutionControl:
                         errors.append(f"BROKER_CONNECTION_VERIFICATION failed: {acc_res.error_code} {acc_res.error_message}")
 
                 if errors:
+                    self.state_mgr.engage_safe_mode("Startup broker connection verification failed", triggered_by="STARTUP_RECOVERY")
+                    self.guardian.kill_switch.engage("Startup broker connection verification failed", triggered_by="STARTUP_RECOVERY")
                     res = StartupRecoveryResult(
                         stage_reached="BROKER_CONNECTION_VERIFICATION",
                         final_state="EXECUTION_DISABLED",
@@ -390,6 +417,8 @@ class ExecutionControl:
                     errors.append(f"BROKER_RECONCILIATION error: {e}")
 
                 if errors:
+                    self.state_mgr.engage_safe_mode("Startup broker reconciliation failed", triggered_by="STARTUP_RECOVERY")
+                    self.guardian.kill_switch.engage("Startup broker reconciliation failed", triggered_by="STARTUP_RECOVERY")
                     res = StartupRecoveryResult(
                         stage_reached="BROKER_RECONCILIATION",
                         final_state="EXECUTION_DISABLED",
@@ -405,6 +434,14 @@ class ExecutionControl:
                     self.portfolio.reconcile_with_broker()
                 except Exception as e:
                     errors.append(f"BROKER_RECONCILIATION error: {e}")
+                    res = StartupRecoveryResult(
+                        stage_reached="BROKER_RECONCILIATION",
+                        final_state="EXECUTION_DISABLED",
+                        stages_completed=stages,
+                        errors=errors,
+                    )
+                    self.readiness_gate.last_recovery_result = res
+                    return res
 
             # 5. READINESS_VALIDATION
             stages.append("READINESS_VALIDATION")

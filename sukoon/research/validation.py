@@ -93,12 +93,22 @@ class ValidationEngine:
         skewness: float = 0.0,
         kurtosis: float = 3.0,
         annualized: bool = True,
-        annualization_factor: float = 252.0
+        annualization_factor: float = 252.0,
+        correlation_rho: float = 0.0,
     ) -> DeflatedSharpeResult:
         """
         Bailey & López de Prado (2014) Deflated Sharpe Ratio (DSR).
-        Computes the probability that observed Sharpe exceeds expected maximum Sharpe of N random trials.
+        Computes the probability that observed Sharpe exceeds expected maximum Sharpe of N trials.
+        Supports optional correlation adjustment (`correlation_rho` in [0, 1)) for related parameter sets.
         """
+        if not math.isfinite(observed_sharpe) or not math.isfinite(skewness) or not math.isfinite(kurtosis):
+            return DeflatedSharpeResult(
+                observed_sharpe=0.0,
+                deflated_sharpe_p_value=0.0,
+                haircut_sharpe=0.0,
+                trials_tested=max(0, trials_count),
+                is_statistically_significant=False,
+            )
         if trials_count < 1 or sample_length < 2:
             return DeflatedSharpeResult(
                 observed_sharpe=observed_sharpe,
@@ -107,6 +117,10 @@ class ValidationEngine:
                 trials_tested=trials_count,
                 is_statistically_significant=False
             )
+
+        effective_trials = trials_count
+        if 0.0 < correlation_rho < 1.0 and trials_count > 1:
+            effective_trials = max(1, int(round(1.0 + (trials_count - 1) * (1.0 - correlation_rho))))
 
         # Convert annualized Sharpe to per-period Sharpe
         periodic_sr = observed_sharpe / math.sqrt(annualization_factor) if annualized else observed_sharpe
@@ -117,11 +131,11 @@ class ValidationEngine:
 
         # Expected maximum per-period Sharpe under null hypothesis (Bailey & López de Prado 2014)
         euler_mascheroni = 0.5772156649
-        if trials_count <= 1:
+        if effective_trials <= 1:
             expected_max_periodic_sr = 0.0
         else:
-            p1 = min(0.999999, max(1e-6, 1.0 - (1.0 / trials_count)))
-            p2 = min(0.999999, max(1e-6, 1.0 - (1.0 / (trials_count * math.e))))
+            p1 = min(0.999999, max(1e-6, 1.0 - (1.0 / effective_trials)))
+            p2 = min(0.999999, max(1e-6, 1.0 - (1.0 / (effective_trials * math.e))))
             expected_max_periodic_sr = sr_std * (
                 (1.0 - euler_mascheroni) * _norm_ppf(p1)
                 + euler_mascheroni * _norm_ppf(p2)
@@ -192,6 +206,11 @@ class ExperimentRegistry:
         deflated_sharpe_p_value: float,
         passed_validation: bool,
         max_drawdown: float = 0.0,
+        skewness: float = 0.0,
+        kurtosis: float = 3.0,
+        outcome: str = "",
+        data_window: str = "",
+        code_version: str = "1.0.0",
     ) -> None:
         import json
         from datetime import datetime, timezone
@@ -202,6 +221,11 @@ class ExperimentRegistry:
                 "universe": symbol_universe,
                 "sample_count": int(sample_count),
                 "deflated_sharpe_p_value": float(deflated_sharpe_p_value),
+                "skewness": float(skewness),
+                "kurtosis": float(kurtosis),
+                "outcome": outcome or ("SELECTED" if passed_validation else "REJECTED"),
+                "data_window": data_window,
+                "code_version": code_version,
             }
             conn.execute(
                 """

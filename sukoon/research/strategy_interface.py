@@ -8,6 +8,48 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 
+def normalize_parameters(params: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    Normalizes legacy parameter aliases into canonical schema and rejects conflicting aliases.
+    """
+    raw = dict(params or {})
+    if "expansion_multiplier" in raw and "expansion_mult" in raw:
+        if float(raw["expansion_multiplier"]) != float(raw["expansion_mult"]):
+            raise ValueError(
+                f"Conflicting aliases expansion_multiplier={raw['expansion_multiplier']} "
+                f"and expansion_mult={raw['expansion_mult']}"
+            )
+    if "expansion_multiplier" in raw and "expansion_mult" not in raw:
+        raw["expansion_mult"] = raw["expansion_multiplier"]
+    raw.setdefault("expansion_mult", 1.8)
+
+    if "rsi_threshold" in raw and "oversold_threshold" in raw:
+        if float(raw["rsi_threshold"]) != float(raw["oversold_threshold"]):
+            raise ValueError(
+                f"Conflicting aliases rsi_threshold={raw['rsi_threshold']} "
+                f"and oversold_threshold={raw['oversold_threshold']}"
+            )
+    if "rsi_threshold" in raw and "oversold_threshold" not in raw:
+        raw["oversold_threshold"] = raw["rsi_threshold"]
+    raw.setdefault("oversold_threshold", 32.0)
+
+    raw.setdefault("fast_period", 9)
+    raw.setdefault("slow_period", 21)
+    raw.setdefault("rsi_period", 14)
+    raw.setdefault("atr_period", 14)
+    raw.setdefault("overbought_threshold", 70.0)
+    raw.setdefault("rsi_min", 48.0)
+    raw.setdefault("rsi_max", 65.0)
+    raw.setdefault("take_profit_pct", 2.2)
+    raw.setdefault("stop_loss_pct", 1.2)
+
+    if int(raw["fast_period"]) >= int(raw["slow_period"]):
+        raise ValueError(f"fast_period ({raw['fast_period']}) must be < slow_period ({raw['slow_period']})")
+    if int(raw["rsi_period"]) < 2 or int(raw["atr_period"]) < 2:
+        raise ValueError("rsi_period and atr_period must be >= 2")
+    return raw
+
+
 @dataclass(frozen=True)
 class StrategySignal:
     action: str  # "BUY", "SELL", or "HOLD"
@@ -18,20 +60,56 @@ class StrategySignal:
 
 
 def compute_rsi_series(closes: List[float], period: int = 14) -> List[float]:
+    """Canonical Wilder's smoothed RSI series (100% parity between backtest and live execution)."""
     rsis = [50.0] * len(closes)
-    if len(closes) < period + 1:
+    if period < 2 or len(closes) < period + 1:
         return rsis
-    for idx in range(period, len(closes)):
-        gains = []
-        losses = []
-        for j in range(idx - period + 1, idx + 1):
-            diff = closes[j] - closes[j - 1]
-            gains.append(diff if diff > 0 else 0.0)
-            losses.append(abs(diff) if diff < 0 else 0.0)
-        avg_g = sum(gains) / period
-        avg_l = sum(losses) / period
+    gains = []
+    losses = []
+    for i in range(1, period + 1):
+        diff = closes[i] - closes[i - 1]
+        gains.append(diff if diff > 0 else 0.0)
+        losses.append(abs(diff) if diff < 0 else 0.0)
+    avg_g = sum(gains) / period
+    avg_l = sum(losses) / period
+    rsis[period] = 100.0 if avg_l == 0 else round(100.0 - (100.0 / (1.0 + (avg_g / avg_l))), 2)
+    for idx in range(period + 1, len(closes)):
+        diff = closes[idx] - closes[idx - 1]
+        g = diff if diff > 0 else 0.0
+        l = abs(diff) if diff < 0 else 0.0
+        avg_g = ((avg_g * (period - 1)) + g) / period
+        avg_l = ((avg_l * (period - 1)) + l) / period
         rsis[idx] = 100.0 if avg_l == 0 else round(100.0 - (100.0 / (1.0 + (avg_g / avg_l))), 2)
     return rsis
+
+
+def compute_atr_series(
+    highs: List[float],
+    lows: List[float],
+    closes: List[float],
+    period: int = 14,
+) -> List[float]:
+    """Canonical True Range & Wilder's smoothed ATR series."""
+    n = len(closes)
+    atrs = [0.0] * n
+    if n == 0 or len(highs) != n or len(lows) != n:
+        return atrs
+    trs = [highs[0] - lows[0]]
+    for i in range(1, n):
+        tr = max(
+            highs[i] - lows[i],
+            abs(highs[i] - closes[i - 1]),
+            abs(lows[i] - closes[i - 1]),
+        )
+        trs.append(tr)
+    if n <= period:
+        return trs
+    atr = sum(trs[1 : period + 1]) / period
+    atrs[period] = atr
+    for i in range(period + 1, n):
+        atr = ((atr * (period - 1)) + trs[i]) / period
+        atrs[i] = atr
+    return atrs
 
 
 def compute_ema_series(closes: List[float], period: int) -> List[float]:
@@ -60,16 +138,19 @@ class StrategyContract:
         rsi: float,
     ) -> StrategySignal:
         fam = (factor_type or "MOMENTUM").upper()
-        rsi_oversold = float(params.get("oversold_threshold", 32.0))
-        overbought = float(params.get("overbought_threshold", 70.0))
-        atr_period = int(params.get("atr_period", 14))
-        expansion_mult = float(params.get("expansion_multiplier", 1.5))
+        norm = normalize_parameters(params)
+        rsi_oversold = float(norm["oversold_threshold"])
+        overbought = float(norm["overbought_threshold"])
+        atr_period = int(norm["atr_period"])
+        expansion_mult = float(norm["expansion_mult"])
+        rsi_min = float(norm["rsi_min"])
+        rsi_max = float(norm["rsi_max"])
 
         buy_signal = False
         reason = "HOLD"
 
         if fam == "MOMENTUM":
-            buy_signal = fast_ema > slow_ema and 48.0 < rsi < 65.0
+            buy_signal = fast_ema > slow_ema and rsi_min < rsi < rsi_max
             if buy_signal:
                 reason = f"Momentum Golden Cross (EMA {fast_ema:.2f} > {slow_ema:.2f}, RSI={rsi:.1f})"
         elif fam == "MEAN_REVERSION":
@@ -78,12 +159,18 @@ class StrategyContract:
                 reason = f"Mean Reversion Oversold (RSI={rsi:.1f} < {rsi_oversold:.1f})"
         elif fam == "VOLATILITY_BREAKOUT":
             if idx >= 1 and len(highs) > idx and len(lows) > idx:
-                ranges = [highs[k] - lows[k] for k in range(max(0, idx - atr_period), idx)]
-                avg_rng = (sum(ranges) / len(ranges)) if ranges else 0.0
-                curr_rng = highs[idx] - lows[idx]
-                buy_signal = avg_rng > 0 and curr_rng > (expansion_mult * avg_rng) and closes[idx] > highs[idx - 1]
+                atrs = compute_atr_series(highs[: idx + 1], lows[: idx + 1], closes[: idx + 1], period=atr_period)
+                prev_atr = atrs[idx - 1] if idx - 1 < len(atrs) and atrs[idx - 1] > 0 else (
+                    sum(highs[k] - lows[k] for k in range(max(0, idx - atr_period), idx)) / max(1, min(idx, atr_period))
+                )
+                curr_tr = max(
+                    highs[idx] - lows[idx],
+                    abs(highs[idx] - closes[idx - 1]),
+                    abs(lows[idx] - closes[idx - 1]),
+                )
+                buy_signal = prev_atr > 0 and curr_tr > (expansion_mult * prev_atr) and closes[idx] > highs[idx - 1]
                 if buy_signal:
-                    reason = f"Volatility Breakout (Range {curr_rng:.2f} > {expansion_mult}x ATR {avg_rng:.2f})"
+                    reason = f"Volatility Breakout (TR {curr_tr:.2f} > {expansion_mult}x ATR {prev_atr:.2f})"
         elif fam == "REGIME_ALPHA":
             buy_signal = closes[idx] > slow_ema and fast_ema > slow_ema and rsi < overbought
             if buy_signal:
@@ -136,3 +223,18 @@ class StrategyContract:
             fast_ema=fast_ema,
             slow_ema=slow_ema,
         )
+
+    @staticmethod
+    def compute_target_quantity(
+        confidence_score: float,
+        price: float,
+        base_notional: float = 3500.0,
+        allow_fractional: bool = False,
+    ) -> Any:
+        if price <= 0:
+            return 0
+        confidence_ratio = max(0.3, float(confidence_score) / 100.0)
+        target_notional = base_notional * confidence_ratio
+        if allow_fractional:
+            return round(target_notional / price, 6)
+        return max(1, int(target_notional / price))
