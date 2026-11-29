@@ -160,46 +160,129 @@ class ValidationEngine:
         )
 
     @staticmethod
-    def evaluate_cscv_pbo(returns: List[float], n_splits: int = 8) -> Dict[str, Any]:
+    def evaluate_cscv_pbo(
+        strategy_block_matrix: Dict[str, List[List[float]]],
+        n_splits: int = 8,
+    ) -> Dict[str, Any]:
         """
-        Combinatorially Symmetric Cross-Validation (CSCV) estimate of Probability of Backtest Overfitting (PBO).
-        Splits periodic returns into S even blocks and evaluates IS/OOS rank consistency.
+        Combinatorially Symmetric Cross-Validation (CSCV) Probability of Backtest Overfitting (PBO)
+        over a matrix of >=2 candidate strategies evaluated on the same >=8 contiguous data blocks.
         """
-        clean = [float(r) for r in (returns or []) if math.isfinite(float(r))]
-        if len(clean) < max(16, n_splits * 2):
-            return {"status": "INSUFFICIENT_EVIDENCE", "pbo": None, "is_valid": False}
-        block_size = len(clean) // n_splits
-        blocks = [clean[i * block_size : (i + 1) * block_size] for i in range(n_splits)]
-        half = n_splits // 2
+        import hashlib
+        import json
         from itertools import combinations
-        underperform = 0
-        total_combos = 0
-        for is_idx in combinations(range(n_splits), half):
-            oos_idx = [j for j in range(n_splits) if j not in is_idx]
-            is_vals = [x for j in is_idx for x in blocks[j]]
-            oos_vals = [x for j in oos_idx for x in blocks[j]]
-            is_mean = float(np.mean(is_vals))
-            oos_mean = float(np.mean(oos_vals))
-            total_combos += 1
-            if is_mean > 0 and oos_mean <= 0:
-                underperform += 1
-        pbo = round(underperform / max(1, total_combos), 4)
-        return {"status": "EVALUATED", "pbo": pbo, "combinations": total_combos, "is_valid": pbo < 0.50}
 
-    @staticmethod
-    def evaluate_regime_robustness(periodic_returns: List[float]) -> Dict[str, Any]:
-        """Splits periodic returns into calm vs volatile halves to verify regime robustness."""
-        clean = [float(r) for r in (periodic_returns or []) if math.isfinite(float(r))]
-        if len(clean) < 20:
-            return {"status": "INSUFFICIENT_EVIDENCE", "is_valid": False}
-        mid = len(clean) // 2
-        h1, h2 = clean[:mid], clean[mid:]
-        m1, m2 = float(np.mean(h1)), float(np.mean(h2))
+        if not isinstance(strategy_block_matrix, dict) or len(strategy_block_matrix) < 2:
+            return {"status": "INSUFFICIENT_EVIDENCE", "reason": "Requires >= 2 candidate strategies", "pbo": None, "is_valid": False}
+
+        strat_ids = sorted(strategy_block_matrix.keys())
+        block_counts = {len(strategy_block_matrix[sid]) for sid in strat_ids}
+        if len(block_counts) != 1:
+            return {"status": "INSUFFICIENT_EVIDENCE", "reason": "Incomplete candidate-by-block matrix", "pbo": None, "is_valid": False}
+        s_blocks = next(iter(block_counts))
+        if s_blocks < max(8, n_splits) or s_blocks % 2 != 0:
+            return {"status": "INSUFFICIENT_EVIDENCE", "reason": f"Requires even >= 8 contiguous blocks, got {s_blocks}", "pbo": None, "is_valid": False}
+
+        def _sharpe(vals: List[float]) -> float:
+            if len(vals) < 2:
+                return 0.0
+            arr = np.array(vals, dtype=np.float64)
+            sd = float(np.std(arr, ddof=1))
+            return (float(np.mean(arr)) / sd) if sd > 1e-12 else 0.0
+
+        half = s_blocks // 2
+        overfit_count = 0
+        total_combos = 0
+        logits: List[float] = []
+        n_strats = len(strat_ids)
+
+        for is_idx in combinations(range(s_blocks), half):
+            oos_idx = [j for j in range(s_blocks) if j not in is_idx]
+            is_scores = {}
+            oos_scores = {}
+            for sid in strat_ids:
+                is_vals = [x for j in is_idx for x in strategy_block_matrix[sid][j]]
+                oos_vals = [x for j in oos_idx for x in strategy_block_matrix[sid][j]]
+                is_scores[sid] = _sharpe(is_vals)
+                oos_scores[sid] = _sharpe(oos_vals)
+
+            best_is_sid = max(strat_ids, key=lambda s: is_scores[s])
+            # Rank best IS candidate on OOS (1 = worst, N = best)
+            sorted_oos = sorted(strat_ids, key=lambda s: oos_scores[s])
+            rank = sorted_oos.index(best_is_sid) + 1
+            w = rank / (n_strats + 1.0)
+            logit = math.log(w / (1.0 - w))
+            logits.append(round(logit, 4))
+            total_combos += 1
+            if w < 0.5:
+                overfit_count += 1
+
+        pbo = round(overfit_count / max(1, total_combos), 4)
+        matrix_id = hashlib.sha256(json.dumps(strategy_block_matrix, sort_keys=True).encode("utf-8")).hexdigest()[:16]
         return {
             "status": "EVALUATED",
-            "first_half_mean": round(m1, 6),
-            "second_half_mean": round(m2, 6),
-            "is_valid": (m1 > 0 and m2 > 0) or (m1 + m2 > 0 and min(m1, m2) > -0.002),
+            "matrix_id": matrix_id,
+            "candidate_count": n_strats,
+            "block_count": s_blocks,
+            "split_count": total_combos,
+            "pbo": pbo,
+            "median_logit": round(float(np.median(logits)), 4) if logits else 0.0,
+            "is_valid": pbo < 0.50,
+        }
+
+    @staticmethod
+    def evaluate_regime_robustness(
+        periodic_returns: List[float],
+        market_volatility: Optional[List[float]] = None,
+        lookback: int = 10,
+        min_per_regime: int = 3,
+    ) -> Dict[str, Any]:
+        """
+        Classifies each period into calm/normal/volatile using prior-only rolling quantiles of an
+        independent market volatility series. Never infers regimes by splitting strategy returns in half.
+        """
+        if market_volatility is None or len(market_volatility) != len(periodic_returns) or len(periodic_returns) < lookback + (min_per_regime * 3):
+            return {
+                "status": "INSUFFICIENT_EVIDENCE",
+                "reason": "Independent market_volatility series unavailable or insufficient length",
+                "is_valid": False,
+            }
+
+        regimes: Dict[str, List[float]] = {"calm": [], "normal": [], "volatile": []}
+        for t in range(lookback, len(periodic_returns)):
+            prior_vol = [float(v) for v in market_volatility[max(0, t - lookback) : t] if math.isfinite(float(v))]
+            curr_vol = float(market_volatility[t])
+            curr_ret = float(periodic_returns[t])
+            if not prior_vol or not math.isfinite(curr_vol) or not math.isfinite(curr_ret):
+                continue
+            q33 = float(np.quantile(prior_vol, 0.33))
+            q67 = float(np.quantile(prior_vol, 0.67))
+            if curr_vol <= q33:
+                regimes["calm"].append(curr_ret)
+            elif curr_vol >= q67:
+                regimes["volatile"].append(curr_ret)
+            else:
+                regimes["normal"].append(curr_ret)
+
+        counts = {k: len(v) for k, v in regimes.items()}
+        if any(c < min_per_regime for c in counts.values()):
+            return {
+                "status": "INSUFFICIENT_EVIDENCE",
+                "threshold_method": "prior_rolling_terciles",
+                "lookback": lookback,
+                "regime_counts": counts,
+                "is_valid": False,
+            }
+
+        means = {k: round(float(np.mean(v)), 6) for k, v in regimes.items()}
+        valid = all(m > -0.005 for m in means.values())
+        return {
+            "status": "EVALUATED",
+            "threshold_method": "prior_rolling_terciles",
+            "lookback": lookback,
+            "regime_counts": counts,
+            "regime_means": means,
+            "is_valid": valid,
         }
 
 

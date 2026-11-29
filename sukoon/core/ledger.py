@@ -298,8 +298,23 @@ class EventLedger:
                 updated_at_utc TEXT NOT NULL
             )
         """)
+        # Durable Qualification Records (Version 5)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS qualification_records (
+                qualification_id TEXT PRIMARY KEY,
+                strategy_id TEXT NOT NULL,
+                strategy_version TEXT NOT NULL,
+                parameter_hash TEXT NOT NULL,
+                experiment_id TEXT NOT NULL,
+                backtest_config_hash TEXT NOT NULL,
+                code_version TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                evaluated_at_utc TEXT NOT NULL
+            )
+        """)
         now_iso = datetime.now(timezone.utc).isoformat()
-        for ver in (1, 2, 3, 4):
+        for ver in (1, 2, 3, 4, 5):
             conn.execute(
                 "INSERT OR IGNORE INTO schema_migrations (version, applied_at_utc) VALUES (?, ?)",
                 (ver, now_iso),
@@ -307,6 +322,126 @@ class EventLedger:
         conn.commit()
         if self._shared_conn is None:
             conn.close()
+
+    def deploy_strategy_to_paper(
+        self,
+        strategy_id: str,
+        strategy_version: str,
+        parameter_hash: str,
+        experiment_id: str,
+        code_version: str,
+        operator: str,
+        deploy_env: str,
+        readiness_ok: bool,
+        durable_storage_ok: bool,
+    ) -> Dict[str, Any]:
+        """
+        Atomically deploys a qualified strategy to paper execution inside ONE BEGIN IMMEDIATE transaction.
+        Rolls back on any qualification, version, parameter hash, readiness, or storage mismatch.
+        """
+        import uuid
+        if deploy_env != "DEPLOYED_PAPER":
+            raise ValueError(f"Deployment rejected: environment must be DEPLOYED_PAPER, got {deploy_env}")
+        if not durable_storage_ok:
+            raise RuntimeError("Deployment rejected: durable storage is not verified.")
+        if not readiness_ok:
+            raise RuntimeError("Deployment rejected: execution readiness check failed.")
+
+        now_str = datetime.now(timezone.utc).isoformat()
+        dep_id = f"dep-{uuid.uuid4().hex[:12]}"
+
+        with self.begin_immediate() as conn:
+            s_row = conn.execute(
+                "SELECT lifecycle, payload_json FROM strategy_lifecycle_state WHERE strategy_id = ?",
+                (strategy_id,),
+            ).fetchone()
+            if not s_row:
+                raise KeyError(f"Strategy {strategy_id} not found in durable ledger.")
+            strat_payload = json.loads(s_row[1])
+
+            q_row = conn.execute(
+                """
+                SELECT qualification_id, strategy_version, parameter_hash, experiment_id, code_version, decision
+                FROM qualification_records
+                WHERE strategy_id = ?
+                ORDER BY evaluated_at_utc DESC LIMIT 1
+                """,
+                (strategy_id,),
+            ).fetchone()
+            if not q_row:
+                raise ValueError(f"No qualification record found for {strategy_id}.")
+            if q_row[5] != "PASS":
+                raise ValueError(f"Latest qualification for {strategy_id} did not PASS (decision={q_row[5]}).")
+            if q_row[1] != strategy_version:
+                raise ValueError(f"Version mismatch: qualified={q_row[1]} vs requested={strategy_version}.")
+            if q_row[2] != parameter_hash:
+                raise ValueError(f"Parameter hash mismatch: qualified={q_row[2]} vs requested={parameter_hash}.")
+            if q_row[3] != experiment_id:
+                raise ValueError(f"Experiment ID mismatch: qualified={q_row[3]} vs requested={experiment_id}.")
+            if q_row[4] != code_version:
+                raise ValueError(f"Code version mismatch: qualified={q_row[4]} vs requested={code_version}.")
+
+            dep_record = {
+                "deployment_id": dep_id,
+                "strategy_id": strategy_id,
+                "strategy_version": strategy_version,
+                "parameter_hash": parameter_hash,
+                "parameters": strat_payload.get("parameters", {}),
+                "factor_type": strat_payload.get("factor_type", "MOMENTUM"),
+                "universe": strat_payload.get("universe", []),
+                "timeframe": strat_payload.get("timeframe", "1Day"),
+                "qualification_id": q_row[0],
+                "experiment_id": experiment_id,
+                "code_version": code_version,
+                "state": "PAPER_ACTIVE",
+                "deployed_by": operator,
+                "deployed_at_utc": now_str,
+            }
+            conn.execute(
+                """
+                INSERT INTO strategy_deployments (
+                    deployment_id, strategy_id, strategy_version, state, payload_json, deployed_at_utc, updated_at_utc
+                ) VALUES (?, ?, ?, 'PAPER_ACTIVE', ?, ?, ?)
+                """,
+                (dep_id, strategy_id, strategy_version, json.dumps(dep_record, sort_keys=True), now_str, now_str),
+            )
+            strat_payload["lifecycle"] = "PAPER_ACTIVE"
+            strat_payload["last_evaluated_utc"] = now_str
+            conn.execute(
+                """
+                UPDATE strategy_lifecycle_state
+                SET lifecycle = 'PAPER_ACTIVE', payload_json = ?, updated_at_utc = ?
+                WHERE strategy_id = ?
+                """,
+                (json.dumps(strat_payload, sort_keys=True), now_str, strategy_id),
+            )
+        return dep_record
+
+    def get_active_deployments(self) -> List[Dict[str, Any]]:
+        conn = self._get_connection()
+        try:
+            rows = conn.execute(
+                "SELECT payload_json FROM strategy_deployments WHERE state = 'PAPER_ACTIVE' ORDER BY deployed_at_utc DESC"
+            ).fetchall()
+            return [json.loads(r[0]) for r in rows]
+        finally:
+            if self._shared_conn is None:
+                conn.close()
+
+    def deactivate_deployments(self, reason: str, new_state: str = "INACTIVE", strategy_id: Optional[str] = None) -> int:
+        now_str = datetime.now(timezone.utc).isoformat()
+        with self.begin_immediate() as conn:
+            if strategy_id:
+                cur = conn.execute(
+                    "UPDATE strategy_deployments SET state = ?, updated_at_utc = ? WHERE strategy_id = ? AND state = 'PAPER_ACTIVE'",
+                    (new_state, now_str, strategy_id),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE strategy_deployments SET state = ?, updated_at_utc = ? WHERE state = 'PAPER_ACTIVE'",
+                    (new_state, now_str),
+                )
+            return cur.rowcount
 
     def verify_read_write(self) -> bool:
         """Executes a real BEGIN IMMEDIATE write/read/delete/commit check against SQLite."""
@@ -369,10 +504,45 @@ class EventLedger:
                     raw_p = json.load(f)
                 if not isinstance(raw_p, dict):
                     raise ValueError("Portfolio JSON root must be an object")
+                # Validate required & numeric fields before opening write transaction
+                for fld in ("initial_cash", "cash", "start_of_day_equity", "peak_equity", "realized_pnl", "total_fees"):
+                    if fld in raw_p and raw_p[fld] is not None:
+                        _dec_str(raw_p[fld])
+                for sym_k, pos_v in (raw_p.get("positions") or {}).items():
+                    if not str(sym_k).strip():
+                        raise ValueError("Empty symbol in legacy positions")
+                    if Decimal(_dec_str(pos_v)) < Decimal("0"):
+                        raise ValueError(f"Negative position quantity for {sym_k}: {pos_v}")
+                for sym_k, lots_v in (raw_p.get("fifo_lots") or {}).items():
+                    if not str(sym_k).strip():
+                        raise ValueError("Empty symbol in legacy fifo_lots")
+                    for l_item in (lots_v or []):
+                        q_val = Decimal(_dec_str(l_item.get("qty_dec", l_item.get("qty", "0"))))
+                        p_val = Decimal(_dec_str(l_item.get("price_dec", l_item.get("price", "0"))))
+                        if q_val < Decimal("0") or p_val < Decimal("0"):
+                            raise ValueError(f"Negative FIFO lot quantity/price for {sym_k}")
+                valid_states = {"CREATED","VALIDATED","GUARDIAN_APPROVED","SUBMITTED","ACKNOWLEDGED","PARTIALLY_FILLED","FILLED","REJECTED","CANCELED","EXPIRED","UNKNOWN_REQUIRES_RECONCILIATION"}
+                raw_orders = raw_p.get("order_intents") or raw_p.get("orders") or {}
+                o_iter = raw_orders.values() if isinstance(raw_orders, dict) else (raw_orders if isinstance(raw_orders, list) else [])
+                for o_item in o_iter:
+                    if not isinstance(o_item, dict):
+                        raise ValueError("Malformed legacy order entry (not an object)")
+                    if not o_item.get("order_id") or not str(o_item.get("symbol", "")).strip():
+                        raise ValueError(f"Legacy order missing order_id or symbol: {o_item}")
+                    st = str(o_item.get("current_state", "")).upper()
+                    if st not in valid_states:
+                        raise ValueError(f"Invalid OrderState '{st}' in legacy order {o_item.get('order_id')}")
+                    oq = Decimal(_dec_str(o_item.get("quantity", "0")))
+                    ofq = Decimal(_dec_str(o_item.get("filled_quantity", "0")))
+                    if oq <= Decimal("0") or ofq < Decimal("0") or ofq > oq:
+                        raise ValueError(f"Impossible order/fill quantity in legacy order {o_item.get('order_id')}: qty={oq}, filled={ofq}")
+                    if st == "FILLED" and ofq <= Decimal("0"):
+                        raise ValueError(f"FILLED legacy order {o_item.get('order_id')} has non-positive filled_quantity={ofq}")
                 pdata = raw_p
             except Exception as exc:
                 report["failed"]["portfolio"] += 1
                 report["errors"].append(f"portfolio_json_corrupt: {exc}")
+                pdata = None
 
         sdata: Optional[Any] = None
         if strategies_json_path and os.path.exists(strategies_json_path):

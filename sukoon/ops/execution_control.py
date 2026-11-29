@@ -134,14 +134,23 @@ class ExecutionReadinessGate:
             durable_disk_ok = os.getenv("SUKOON_DURABLE_DISK_VERIFIED", "0") == "1"
             ephemeral_allowed = os.getenv("SUKOON_ALLOW_EPHEMERAL_STORAGE", "0") == "1"
             is_ephemeral = (db_path == ":memory:" or (getattr(self.ledger, "backend_type", "sqlite") == "sqlite" and not durable_disk_ok))
-            if is_ephemeral and not ephemeral_allowed:
-                checks["durable_storage"] = "FAIL"
-                reasons.append(
-                    f"Ephemeral local SQLite ({db_path}) is not durable in {deploy_env}; "
-                    "attach a persistent volume (SUKOON_DURABLE_DISK_VERIFIED=1) or configure an external durable database."
-                )
+            if is_ephemeral:
+                if ephemeral_allowed:
+                    checks["durable_storage"] = "DEMO_EPHEMERAL"
+                    reasons.append(f"Ephemeral demo storage active in {deploy_env}: durable paper execution disabled.")
+                else:
+                    checks["durable_storage"] = "FAIL"
+                    reasons.append(
+                        f"Ephemeral local SQLite ({db_path}) is not durable in {deploy_env}; "
+                        "attach a persistent volume (SUKOON_DURABLE_DISK_VERIFIED=1)."
+                    )
             else:
-                checks["durable_storage"] = "PASS" if not is_ephemeral else "EPHEMERAL_ACKNOWLEDGED"
+                checks["durable_storage"] = "PASS"
+        elif deploy_env == "DEMO_EPHEMERAL":
+            checks["operator_auth"] = "PASS" if not is_placeholder_secret(op_key) else "FAIL"
+            checks["guardian_secret"] = "PASS" if not is_placeholder_secret(guard_key) else "FAIL"
+            checks["durable_storage"] = "DEMO_EPHEMERAL"
+            reasons.append("DEMO_EPHEMERAL environment: autonomous/paper order execution disabled (no durable storage).")
         else:
             checks["durable_storage"] = "LOCAL_SQLITE"
 
@@ -277,6 +286,8 @@ class ExecutionControl:
         """Persists pause state atomically before returning and increments generation to invalidate in-flight scans."""
         with self._lock:
             self.state_mgr.pause(reason=reason, authorized_by=actor)
+            if hasattr(self.ledger, "deactivate_deployments"):
+                self.ledger.deactivate_deployments(reason=f"SYSTEM_PAUSED: {reason}", new_state="PAUSED")
             self._generation += 1
             self.ledger.append(EventEnvelope.create(
                 event_type=EventType.SYSTEM_PAUSED,
@@ -385,6 +396,29 @@ class ExecutionControl:
                     replay_res = self.portfolio.rebuild_projections_from_fills()
                     if not replay_res.get("verified"):
                         errors.append(f"INTENT_FILL_REPLAY mismatch: {replay_res}")
+                if hasattr(self.ledger, "get_active_deployments"):
+                    for dep in self.ledger.get_active_deployments():
+                        conn = self.ledger._get_connection()
+                        try:
+                            q_row = conn.execute(
+                                "SELECT strategy_version, parameter_hash, experiment_id, code_version, decision FROM qualification_records WHERE qualification_id = ?",
+                                (dep.get("qualification_id"),),
+                            ).fetchone()
+                        finally:
+                            if self.ledger._shared_conn is None:
+                                conn.close()
+                        if (
+                            not q_row
+                            or q_row[4] != "PASS"
+                            or q_row[0] != dep.get("strategy_version")
+                            or q_row[1] != dep.get("parameter_hash")
+                            or q_row[2] != dep.get("experiment_id")
+                            or q_row[3] != dep.get("code_version")
+                        ):
+                            errors.append(f"Active deployment {dep.get('deployment_id')} inconsistent with qualification record")
+                            self.ledger.deactivate_deployments("Startup qualification mismatch", new_state="REVOKED", strategy_id=dep.get("strategy_id"))
+                            self.state_mgr.engage_safe_mode("Deployment qualification mismatch on startup", triggered_by="STARTUP_RECOVERY")
+                            self.guardian.kill_switch.engage("Deployment qualification mismatch on startup", triggered_by="STARTUP_RECOVERY")
                 if self.portfolio.execution_mode == "BROKER_CONNECTED_PAPER" and hasattr(self.portfolio, "reconcile_pending_intents"):
                     self.portfolio.reconcile_pending_intents()
             except Exception as e:

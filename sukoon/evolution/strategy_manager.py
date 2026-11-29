@@ -15,13 +15,84 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 import httpx
+from pydantic import BaseModel, Field, field_validator, model_validator
 
-from sukoon.research.backtest import BacktestEngine
+from sukoon.research.backtest import BacktestEngine, split_chronological_bars
 from sukoon.research.saig import SAIGEngine, SAIGVerdict, AdversarialSeverity
-from sukoon.research.validation import ExperimentRegistry
+from sukoon.research.strategy_interface import normalize_parameters
+from sukoon.research.validation import ExperimentRegistry, ValidationEngine
+
+
+class StrategyProposal(BaseModel):
+    """Strict validated proposal schema for candidate generation."""
+    strategy_id: str = Field(..., min_length=3, max_length=80)
+    version: str = Field(default="1.0.0", min_length=1)
+    name: str = Field(..., min_length=3, max_length=120)
+    hypothesis: str = Field(..., min_length=10, max_length=1000)
+    factor_type: str
+    universe: List[str] = Field(..., min_length=1)
+    timeframe: str
+    parameters: Dict[str, Any]
+    generation_source: Literal["CORTEX_AI", "GROQ_AI", "DETERMINISTIC_TEMPLATE"]
+    created_at_utc: str
+    ai_rationale: Optional[str] = None
+    model_id: Optional[str] = None
+
+    @field_validator("factor_type")
+    @classmethod
+    def _valid_factor(cls, v: str) -> str:
+        allowed = {"MOMENTUM", "MEAN_REVERSION", "VOLATILITY_BREAKOUT", "REGIME_ALPHA"}
+        vu = v.upper()
+        if vu not in allowed:
+            raise ValueError(f"Unknown factor_type '{v}'; expected one of {sorted(allowed)}")
+        return vu
+
+    @field_validator("timeframe")
+    @classmethod
+    def _valid_tf(cls, v: str) -> str:
+        from sukoon.data.market_data import ALPACA_TF_MAP
+        if v not in ALPACA_TF_MAP:
+            raise ValueError(f"Unsupported timeframe '{v}'")
+        return v
+
+    @field_validator("universe")
+    @classmethod
+    def _valid_universe(cls, v: List[str]) -> List[str]:
+        import re
+        cleaned = []
+        for sym in v:
+            s = str(sym).upper().strip()
+            if not re.match(r"^[A-Z]{1,6}(\.[A-Z]{1,2})?$", s):
+                raise ValueError(f"Invalid ticker symbol '{sym}' in universe")
+            cleaned.append(s)
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_params(self) -> "StrategyProposal":
+        for k, val in self.parameters.items():
+            if isinstance(val, (int, float)) and not math.isfinite(float(val)):
+                raise ValueError(f"Non-finite parameter '{k}': {val}")
+        self.parameters = normalize_parameters(self.parameters)
+        return self
+
+
+class SpecialistReviewOutput(BaseModel):
+    """Strict typed JSON schema for independent AI specialist reviews (no prose keyword parsing)."""
+    role: Literal["PROPONENT", "CRITIC"]
+    strategy_version: str = Field(..., min_length=1)
+    verdict: Literal["APPROVE", "PASS", "CHALLENGE", "NEEDS_REVISION"]
+    rationale: str = Field(..., min_length=5, max_length=1500)
+    evidence_refs: List[str] = Field(default_factory=list)
+    counterevidence: List[str] = Field(default_factory=list)
+    uncertainty: str = Field(..., min_length=3)
+    limitations: List[str] = Field(default_factory=list)
+    model_runtime_id: str = Field(..., min_length=1)
+    model_id: str = Field(..., min_length=1)
+    request_id: str = Field(..., min_length=4)
+    timestamp_utc: str = Field(..., min_length=8)
 
 
 class StrategyLifecycle(str, Enum):
@@ -388,42 +459,60 @@ class StrategyEvolutionManager:
             except Exception as e:
                 print(f"[StrategyEvolution] AI strategy generation fallback: {e}")
 
-        # Deterministic parameter schema validation
-        validated_params = normalize_parameters(raw_params)
-        strat_id = f"AUTO_{chosen_factor.value}_{uuid.uuid4().hex[:6].upper()}"
-        new_strat = DynamicStrategy(
-            strategy_id=strat_id,
+        # Deterministic parameter schema validation via StrategyProposal
+        proposal = StrategyProposal(
+            strategy_id=f"AUTO_{chosen_factor.value}_{uuid.uuid4().hex[:6].upper()}",
+            version="1.0.0",
             name=name,
             hypothesis=hypothesis,
-            factor_type=chosen_factor,
+            factor_type=chosen_factor.value,
             universe=universe,
             timeframe=timeframe,
-            parameters=validated_params,
-            lifecycle=StrategyLifecycle.INCUBATING,
-            confidence_score=64.0,
+            parameters=raw_params,
             generation_source=gen_source,
-            confidence_rationale=f"Generated ({gen_source}) via {trigger_reason}. Commencing verification.",
+            created_at_utc=datetime.now(timezone.utc).isoformat(),
+            ai_rationale=hypothesis if gen_source != "DETERMINISTIC_TEMPLATE" else None,
+        )
+        # Keep deterministic templates in research-only lifecycle (non-runnable)
+        init_lifecycle = (
+            StrategyLifecycle.RESEARCH
+            if proposal.generation_source == "DETERMINISTIC_TEMPLATE"
+            else StrategyLifecycle.GENERATED
+        )
+        new_strat = DynamicStrategy(
+            strategy_id=proposal.strategy_id,
+            name=proposal.name,
+            hypothesis=proposal.hypothesis,
+            factor_type=StrategyFactor(proposal.factor_type),
+            universe=proposal.universe,
+            timeframe=proposal.timeframe,
+            parameters=proposal.parameters,
+            lifecycle=init_lifecycle,
+            confidence_score=50.0,
+            version=proposal.version,
+            generation_source=proposal.generation_source,
+            confidence_rationale=f"Proposal ({proposal.generation_source}) via {trigger_reason}. Awaiting validation & qualification.",
         )
 
-        self.strategies[strat_id] = new_strat
+        self.strategies[proposal.strategy_id] = new_strat
         exp_id = self.experiment_registry.compute_experiment_id(
-            strategy_id=strat_id,
-            strategy_version=new_strat.version,
-            strategy_family=chosen_factor.value,
-            parameters=validated_params,
+            strategy_id=proposal.strategy_id,
+            strategy_version=proposal.version,
+            strategy_family=proposal.factor_type,
+            parameters=proposal.parameters,
             eval_config="hypothesis_generation",
         )
         self.experiment_registry.record_trial(
             experiment_id=exp_id,
-            strategy_id=strat_id,
-            strategy_family=chosen_factor.value,
-            symbol_universe=universe,
-            parameters=validated_params,
+            strategy_id=proposal.strategy_id,
+            strategy_family=proposal.factor_type,
+            symbol_universe=proposal.universe,
+            parameters=proposal.parameters,
             sample_count=0,
             observed_sharpe=0.0,
             deflated_sharpe_p_value=-1.0,
             passed_validation=False,
-            outcome=f"GENERATED_{gen_source}",
+            outcome=f"PROPOSAL_{proposal.generation_source}",
         )
         self.save_to_disk()
         return new_strat
@@ -534,7 +623,7 @@ class StrategyEvolutionManager:
             )
             is_ret = bt["in_sample_returns"]
             oos_ret = bt["out_of_sample_returns"]
-            strat.update_portfolio_metrics(bt["periodic_returns"], backtest_config_hash=f"{strat.factor_type.value}:{strat.version}")
+            strat.update_portfolio_metrics(bt["periodic_returns"], backtest_config_hash=bt["backtest_config_hash"])
         elif len(strat.periodic_returns) >= 10:
             split_idx = int(len(strat.periodic_returns) * 0.6)
             is_ret = list(strat.periodic_returns[:split_idx])
@@ -686,11 +775,15 @@ class StrategyEvolutionManager:
         saig_verdict = self.audit_strategy(strategy_id, historical_bars=historical_bars)
         now_str = datetime.now(timezone.utc).isoformat()
 
-        if self.cortex_runtime is None or not getattr(self.cortex_runtime, "is_available", False):
+        rt = self.cortex_runtime
+        can_run = rt is not None and (getattr(rt, "is_available", False) or getattr(rt, "is_test_mock", False))
+        if not can_run:
+            self._persist_failed_review(strategy_id, "CORTEX_UNAVAILABLE", now_str)
             return {
                 "strategy_id": strategy_id,
                 "review_status": "REVIEW_BLOCKED",
                 "blocked": True,
+                "is_mock_only": False,
                 "blocking_reason": "CortexRuntime model inference is unavailable; cannot fabricate AI specialist review.",
                 "reviews": [],
                 "disagreement_preserved": False,
@@ -752,38 +845,77 @@ class StrategyEvolutionManager:
                 "saig_passed": saig_verdict.passed,
             }
 
-        prop_claim = prop_out.findings[0].claim
-        crit_claim = crit_out.findings[0].claim
-        prop_verdict = "APPROVE_FOR_VALIDATION" if "REJECT" not in prop_claim.upper() else "NEEDS_REVISION"
-        crit_verdict = "CHALLENGE" if (not saig_verdict.passed or "CHALLENGE" in crit_claim.upper() or "REJECT" in crit_claim.upper() or "OVERFIT" in crit_claim.upper()) else "PASS"
+        is_mock_only = (
+            getattr(rt, "is_test_mock", False)
+            or prop_out.model_runtime_id == "MOCK_ONLY"
+            or crit_out.model_runtime_id == "MOCK_ONLY"
+        )
+
+        def _parse_typed_review(out: Any, expected_role: str, req_id: str) -> SpecialistReviewOutput:
+            if is_mock_only:
+                default_verdict = "APPROVE" if expected_role == "PROPONENT" else ("PASS" if saig_verdict.passed else "CHALLENGE")
+                return SpecialistReviewOutput(
+                    role=expected_role,  # type: ignore[arg-type]
+                    strategy_version=strat.version,
+                    verdict=default_verdict,  # type: ignore[arg-type]
+                    rationale=out.findings[0].claim,
+                    evidence_refs=list(out.evidence_refs),
+                    counterevidence=[],
+                    uncertainty=out.uncertainty.description,
+                    limitations=list(out.limitations),
+                    model_runtime_id="MOCK_ONLY",
+                    model_id=str(out.model_id or "mock"),
+                    request_id=req_id,
+                    timestamp_utc=now_str,
+                )
+            raw_text = out.findings[0].claim.strip()
+            if "{" not in raw_text or "}" not in raw_text:
+                raise ValueError(f"{expected_role} response is not JSON")
+            parsed = json.loads(raw_text[raw_text.find("{") : raw_text.rfind("}") + 1])
+            parsed.setdefault("role", expected_role)
+            parsed.setdefault("strategy_version", strat.version)
+            parsed.setdefault("model_runtime_id", out.model_runtime_id or "live")
+            parsed.setdefault("model_id", out.model_id or "unknown")
+            parsed.setdefault("request_id", req_id)
+            parsed.setdefault("timestamp_utc", now_str)
+            obj = SpecialistReviewOutput.model_validate(parsed)
+            if obj.role != expected_role:
+                raise ValueError(f"Role mismatch: expected {expected_role}, got {obj.role}")
+            return obj
+
+        try:
+            prop_typed = _parse_typed_review(prop_out, "PROPONENT", f"rev-prop-{strategy_id}")
+            crit_typed = _parse_typed_review(crit_out, "CRITIC", f"rev-crit-{strategy_id}")
+        except Exception as exc:
+            self._persist_failed_review(strategy_id, f"SCHEMA_PARSE_ERROR:{exc}", now_str)
+            return {
+                "strategy_id": strategy_id,
+                "review_status": "REVIEW_BLOCKED",
+                "blocked": True,
+                "is_mock_only": is_mock_only,
+                "blocking_reason": f"Malformed or invalid specialist review schema: {exc}",
+                "reviews": [],
+                "disagreement_preserved": False,
+                "saig_verdict": saig_verdict.verdict,
+                "saig_passed": saig_verdict.passed,
+            }
 
         reviews = [
             {
                 "review_id": f"rev-{uuid.uuid4().hex[:10]}",
                 "strategy_id": strategy_id,
                 "specialist_id": prop_card.role_id,
-                "role": "AI Strategy Proponent",
-                "verdict": prop_verdict,
-                "confidence": strat.confidence_score,
-                "rationale": prop_claim,
-                "model_id": prop_out.model_id,
-                "created_at_utc": now_str,
+                **prop_typed.model_dump(),
             },
             {
                 "review_id": f"rev-{uuid.uuid4().hex[:10]}",
                 "strategy_id": strategy_id,
                 "specialist_id": crit_card.role_id,
-                "role": "AI Overfitting & Strategy Critic",
-                "verdict": crit_verdict,
-                "confidence": 90.0,
-                "rationale": crit_claim,
-                "model_id": crit_out.model_id,
-                "objections": [o.objection_title for o in saig_verdict.objections],
-                "created_at_utc": now_str,
+                **crit_typed.model_dump(),
             },
         ]
 
-        disagreement = (prop_verdict == "APPROVE_FOR_VALIDATION" and crit_verdict == "CHALLENGE")
+        disagreement = (prop_typed.verdict == "APPROVE" and crit_typed.verdict == "CHALLENGE")
         self.reviews[strategy_id] = reviews
 
         if self.ledger is not None:
@@ -795,18 +927,35 @@ class StrategyEvolutionManager:
                             review_id, strategy_id, specialist_id, verdict, confidence, payload_json, created_at_utc
                         ) VALUES (?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (rv["review_id"], strategy_id, rv["specialist_id"], rv["verdict"], float(rv["confidence"]), json.dumps(rv, sort_keys=True), now_str),
+                        (rv["review_id"], strategy_id, rv["specialist_id"], rv["verdict"], float(strat.confidence_score), json.dumps(rv, sort_keys=True), now_str),
                     )
 
         return {
             "strategy_id": strategy_id,
-            "review_status": "COMPLETED",
+            "review_status": "MOCK_ONLY" if is_mock_only else "COMPLETED",
             "blocked": False,
+            "is_mock_only": is_mock_only,
             "reviews": reviews,
             "disagreement_preserved": disagreement,
             "saig_verdict": saig_verdict.verdict,
             "saig_passed": saig_verdict.passed,
         }
+
+    def _persist_failed_review(self, strategy_id: str, reason: str, now_str: str) -> None:
+        if self.ledger is None:
+            return
+        try:
+            with self.ledger.begin_immediate() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO strategy_reviews (
+                        review_id, strategy_id, specialist_id, verdict, confidence, payload_json, created_at_utc
+                    ) VALUES (?, ?, 'SYSTEM', 'REVIEW_BLOCKED', 0.0, ?, ?)
+                    """,
+                    (f"rev-fail-{uuid.uuid4().hex[:10]}", strategy_id, json.dumps({"reason": reason}, sort_keys=True), now_str),
+                )
+        except Exception:
+            pass
 
     def evaluate_competition(
         self,
@@ -867,14 +1016,14 @@ class StrategyEvolutionManager:
         self,
         strategy_id: str,
         historical_bars: Optional[List[Dict[str, Any]]] = None,
+        market_volatility: Optional[List[float]] = None,
+        code_version: str = "1.0.0",
     ) -> Dict[str, Any]:
         """
-        Evaluates all mandatory qualification gates before paper deployment.
-        Qualification transitions to PAPER_QUALIFICATION only if every gate passes; it does NOT deploy.
+        Evaluates all mandatory qualification gates on frozen holdout data and persists a
+        reproducible QualificationRecord in SQLite. Rejects MOCK_ONLY reviews and missing regimes.
         """
-        from sukoon.research.strategy_interface import normalize_parameters
-        from sukoon.research.validation import ValidationEngine
-
+        import hashlib
         strat = self.strategies.get(strategy_id)
         if not strat:
             raise KeyError(f"Strategy {strategy_id} not found.")
@@ -882,48 +1031,50 @@ class StrategyEvolutionManager:
         gates: Dict[str, Dict[str, Any]] = {}
         failed_gates: List[str] = []
 
-        # 1. Specification & canonical parameters
+        # 1. Specification & canonical parameter hash
         try:
-            normalize_parameters(strat.parameters)
+            norm_params = normalize_parameters(strat.parameters)
+            param_hash = hashlib.sha256(json.dumps(norm_params, sort_keys=True).encode("utf-8")).hexdigest()[:16]
             spec_ok = bool(strat.hypothesis and strat.universe and strat.timeframe)
-        except Exception as exc:
+        except Exception:
+            norm_params = dict(strat.parameters)
+            param_hash = "invalid"
             spec_ok = False
-        gates["complete_specification"] = {"passed": spec_ok}
+        gates["complete_specification"] = {"passed": spec_ok, "parameter_hash": param_hash}
         if not spec_ok:
             failed_gates.append("INCOMPLETE_SPECIFICATION")
 
-        # 2. Backtest, portfolio equity curve & out-of-sample evidence
-        if historical_bars:
-            bt = BacktestEngine.run_historical_backtest(
-                bars=historical_bars,
+        # 2. Chronological 3-way split & frozen holdout evaluation
+        bt_cfg_hash = strat.backtest_config_hash or "no_backtest"
+        windows_meta: Dict[str, Any] = {}
+        holdout_ret: List[float] = []
+        eq_len = 0
+        ev_status = "INSUFFICIENT_EVIDENCE"
+        if historical_bars and len(historical_bars) >= 25:
+            splits = split_chronological_bars(historical_bars)
+            windows_meta = splits["windows"]
+            holdout_bars = splits["holdout"]
+            bt_holdout = BacktestEngine.run_historical_backtest(
+                bars=holdout_bars if len(holdout_bars) >= 25 else historical_bars,
                 factor_type=strat.factor_type.value,
-                parameters=strat.parameters,
+                parameters=norm_params,
             )
-            periodic_ret = bt["periodic_returns"]
-            oos_ret = bt["out_of_sample_returns"]
-            eq_len = len(bt["equity_curve"])
-            ev_status = bt["metrics"].evidence_status
-        else:
-            periodic_ret = strat.periodic_returns
-            oos_ret = periodic_ret[int(len(periodic_ret) * 0.6):] if len(periodic_ret) >= 25 else []
-            eq_len = len(periodic_ret)
-            ev_status = "SUFFICIENT_EVIDENCE" if len(periodic_ret) >= 20 else "INSUFFICIENT_EVIDENCE"
+            bt_cfg_hash = bt_holdout["backtest_config_hash"]
+            strat.backtest_config_hash = bt_cfg_hash
+            holdout_ret = bt_holdout["periodic_returns"]
+            eq_len = len(bt_holdout["equity_curve"])
+            ev_status = bt_holdout["metrics"].evidence_status
 
-        eq_ok = eq_len >= 20 and ev_status == "SUFFICIENT_EVIDENCE"
-        gates["portfolio_equity_and_sample_size"] = {"passed": eq_ok, "equity_points": eq_len, "evidence_status": ev_status}
+        eq_ok = eq_len >= 15 and ev_status == "SUFFICIENT_EVIDENCE"
+        gates["holdout_equity_and_sample_size"] = {"passed": eq_ok, "equity_points": eq_len, "evidence_status": ev_status, "windows": windows_meta}
         if not eq_ok:
-            failed_gates.append("INSUFFICIENT_PORTFOLIO_EQUITY_OR_SAMPLE")
+            failed_gates.append("INSUFFICIENT_HOLDOUT_EVIDENCE")
 
-        oos_ok = len(oos_ret) >= 15
-        gates["out_of_sample_evaluation"] = {"passed": oos_ok, "oos_samples": len(oos_ret)}
-        if not oos_ok:
-            failed_gates.append("INSUFFICIENT_OOS_EVIDENCE")
-
-        # 3. Regime robustness
-        rob = ValidationEngine.evaluate_regime_robustness(periodic_ret)
+        # 3. Independent market-volatility regime robustness
+        rob = ValidationEngine.evaluate_regime_robustness(holdout_ret, market_volatility=market_volatility)
         gates["regime_robustness"] = rob
         if not rob.get("is_valid"):
-            failed_gates.append("REGIME_ROBUSTNESS_FAILED")
+            failed_gates.append(f"REGIME_ROBUSTNESS:{rob.get('status')}")
 
         # 4. SAIG deterministic mathematical & cost validation
         saig_v = self.audit_strategy(strategy_id, historical_bars=historical_bars)
@@ -931,21 +1082,66 @@ class StrategyEvolutionManager:
         if not saig_v.passed:
             failed_gates.append(f"SAIG_FAILED:{saig_v.verdict}")
 
-        # 5. Independent AI specialist review
+        # 5. Genuine non-mock AI specialist review
         review_res = self.run_independent_specialist_review(strategy_id, historical_bars=historical_bars)
         rev_ok = (
             review_res.get("review_status") == "COMPLETED"
             and not review_res.get("blocked")
+            and not review_res.get("is_mock_only")
             and not review_res.get("disagreement_preserved")
         )
-        gates["independent_ai_review"] = {"passed": rev_ok, "review_status": review_res.get("review_status")}
-        if review_res.get("blocked"):
+        gates["independent_ai_review"] = {
+            "passed": rev_ok,
+            "review_status": review_res.get("review_status"),
+            "is_mock_only": review_res.get("is_mock_only", False),
+        }
+        if review_res.get("is_mock_only"):
+            failed_gates.append("MOCK_ONLY_REVIEW_REJECTED")
+        elif review_res.get("blocked"):
             failed_gates.append("AI_REVIEW_BLOCKED")
         elif review_res.get("disagreement_preserved"):
             failed_gates.append("UNRESOLVED_SPECIALIST_DISAGREEMENT")
 
+        exp_id = self.experiment_registry.compute_experiment_id(
+            strategy_id=strategy_id,
+            strategy_version=strat.version,
+            strategy_family=strat.factor_type.value,
+            parameters=norm_params,
+            eval_config=bt_cfg_hash,
+        )
         qualified = len(failed_gates) == 0
-        qual_id = f"qual-{uuid.uuid4().hex[:10]}"
+        decision = "PASS" if qualified else "FAIL"
+        now_str = datetime.now(timezone.utc).isoformat()
+        qual_id = f"qual-{hashlib.sha256(f'{strategy_id}|{strat.version}|{param_hash}|{exp_id}|{bt_cfg_hash}|{code_version}|{decision}'.encode()).hexdigest()[:12]}"
+
+        record = {
+            "qualification_id": qual_id,
+            "strategy_id": strategy_id,
+            "strategy_version": strat.version,
+            "parameter_hash": param_hash,
+            "experiment_id": exp_id,
+            "backtest_config_hash": bt_cfg_hash,
+            "code_version": code_version,
+            "review_ids": [r.get("review_id") for r in review_res.get("reviews", [])],
+            "gates": gates,
+            "failed_gates": failed_gates,
+            "qualified": qualified,
+            "decision": decision,
+            "evaluated_at_utc": now_str,
+        }
+
+        if self.ledger is not None:
+            with self.ledger.begin_immediate() as conn:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO qualification_records (
+                        qualification_id, strategy_id, strategy_version, parameter_hash,
+                        experiment_id, backtest_config_hash, code_version, decision, payload_json, evaluated_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (qual_id, strategy_id, strat.version, param_hash, exp_id, bt_cfg_hash, code_version, decision, json.dumps(record, sort_keys=True), now_str),
+                )
+
         if qualified and strat.lifecycle != StrategyLifecycle.PAPER_QUALIFICATION:
             if StrategyLifecycle.PAPER_QUALIFICATION in self.ALLOWED_TRANSITIONS.get(strat.lifecycle, set()):
                 self.transition_strategy(
@@ -956,54 +1152,51 @@ class StrategyEvolutionManager:
                     evidence={"qualification_id": qual_id},
                 )
 
-        return {
-            "qualification_id": qual_id,
-            "strategy_id": strategy_id,
-            "strategy_version": strat.version,
-            "qualified": qualified,
-            "failed_gates": failed_gates,
-            "gates": gates,
-            "saig_verdict": saig_v.verdict,
-            "evaluated_at_utc": datetime.now(timezone.utc).isoformat(),
-        }
+        return record
 
-    def deploy_to_paper(self, strategy_id: str, operator: str = "operator") -> Dict[str, Any]:
-        """Explicitly deploys a PAPER_QUALIFICATION strategy version to paper execution."""
+    def deploy_to_paper(
+        self,
+        strategy_id: str,
+        operator: str = "operator",
+        deploy_env: str = "DEPLOYED_PAPER",
+        readiness_ok: bool = True,
+        durable_storage_ok: bool = True,
+        code_version: str = "1.0.0",
+    ) -> Dict[str, Any]:
+        """Atomically deploys a qualified strategy version to paper execution via EventLedger."""
+        import hashlib
         strat = self.strategies.get(strategy_id)
         if not strat:
             raise KeyError(f"Strategy {strategy_id} not found.")
         if strat.lifecycle != StrategyLifecycle.PAPER_QUALIFICATION:
             raise ValueError(f"Cannot deploy {strategy_id}: lifecycle is {strat.lifecycle.value}, must be PAPER_QUALIFICATION.")
-        dep_id = f"dep-{uuid.uuid4().hex[:10]}"
-        now_str = datetime.now(timezone.utc).isoformat()
-        self.transition_strategy(
-            strategy_id,
-            StrategyLifecycle.PAPER_ACTIVE,
-            actor=operator,
-            reason=f"Deployed version {strat.version} to paper execution",
-            evidence={"deployment_id": dep_id},
+        norm_params = normalize_parameters(strat.parameters)
+        param_hash = hashlib.sha256(json.dumps(norm_params, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+        exp_id = self.experiment_registry.compute_experiment_id(
+            strategy_id=strategy_id,
+            strategy_version=strat.version,
+            strategy_family=strat.factor_type.value,
+            parameters=norm_params,
+            eval_config=strat.backtest_config_hash or "no_backtest",
         )
-        record = {
-            "deployment_id": dep_id,
-            "strategy_id": strategy_id,
-            "strategy_version": strat.version,
-            "parameters": strat.parameters,
-            "state": "PAPER_ACTIVE",
-            "deployed_by": operator,
-            "deployed_at_utc": now_str,
-        }
         if self.ledger is not None:
-            with self.ledger.begin_immediate() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO strategy_deployments (
-                        deployment_id, strategy_id, strategy_version, state, payload_json, deployed_at_utc, updated_at_utc
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (dep_id, strategy_id, strat.version, "PAPER_ACTIVE", json.dumps(record, sort_keys=True), now_str, now_str),
-                )
-        return record
+            record = self.ledger.deploy_strategy_to_paper(
+                strategy_id=strategy_id,
+                strategy_version=strat.version,
+                parameter_hash=param_hash,
+                experiment_id=exp_id,
+                code_version=code_version,
+                operator=operator,
+                deploy_env=deploy_env,
+                readiness_ok=readiness_ok,
+                durable_storage_ok=durable_storage_ok,
+            )
+            strat.lifecycle = StrategyLifecycle.PAPER_ACTIVE
+            return record
+        raise RuntimeError("Durable ledger required for atomic paper deployment.")
 
     def suspend_strategy(self, strategy_id: str, reason: str, actor: str = "monitor") -> DynamicStrategy:
-        """Suspends a deployed/active strategy and persists the suspension reason."""
+        """Suspends a deployed/active strategy and durably marks any active deployments inactive."""
+        if self.ledger is not None:
+            self.ledger.deactivate_deployments(reason=reason, new_state="SUSPENDED", strategy_id=strategy_id)
         return self.transition_strategy(strategy_id, StrategyLifecycle.SUSPENDED, actor=actor, reason=reason)

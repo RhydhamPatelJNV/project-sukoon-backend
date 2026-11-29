@@ -367,11 +367,12 @@ class TestEndToEndV1Repairs(unittest.TestCase):
         self.assertEqual(rev_blocked["review_status"], "REVIEW_BLOCKED")
         self.assertTrue(rev_blocked["blocked"])
 
-        # 9b. With CortexRuntime(mock_mode=True), Proponent & Critic run independently
+        # 9b. With CortexRuntime(mock_mode=True), Proponent & Critic run independently and tag MOCK_ONLY
         cortex = CortexRuntime(mock_mode=True)
         mgr = StrategyEvolutionManager(persistence_path=None, ledger=self.ledger, cortex_runtime=cortex)
         rev = mgr.run_independent_specialist_review("AUTO_EMA_TREND_MOMENTUM", historical_bars=bars)
-        self.assertEqual(rev["review_status"], "COMPLETED")
+        self.assertEqual(rev["review_status"], "MOCK_ONLY")
+        self.assertTrue(rev["is_mock_only"])
         self.assertEqual(len(rev["reviews"]), 2)
         self.assertIn("disagreement_preserved", rev)
 

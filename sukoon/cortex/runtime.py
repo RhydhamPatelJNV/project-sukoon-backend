@@ -50,9 +50,18 @@ class CortexRuntime:
         self._inference_lock = threading.Lock()  # Strictly enforces concurrency=1
 
     @property
+    def is_test_mock(self) -> bool:
+        return bool(self.mock_mode)
+
+    @property
     def is_available(self) -> bool:
+        """True ONLY when genuine non-mock model inference is configured (mock mode does NOT count)."""
         import os
-        return bool(self.mock_mode or (self.groq_api_key and not self.groq_api_key.startswith("change-me")) or os.getenv("LLAMA_CPP_ENDPOINT"))
+        if self.mock_mode:
+            return False
+        has_groq = bool(self.groq_api_key and not self.groq_api_key.startswith("change-me"))
+        has_llama = bool(os.getenv("LLAMA_CPP_ENDPOINT", "").strip())
+        return has_groq or has_llama
 
     def execute_specialist_task(
         self,
@@ -127,7 +136,7 @@ class CortexRuntime:
                     ),
                     metrics={"latency_ms": latency_ms, "tokens_used": 128},
                     errors=[],
-                    model_runtime_id="llama.cpp-local-1",
+                    model_runtime_id="MOCK_ONLY",
                     model_id=self.model_id
                 )
             else:

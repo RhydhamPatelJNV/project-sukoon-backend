@@ -262,8 +262,27 @@ class AutonomousTrader:
             )
             return
 
-        # 1. Retrieve runnable strategies
-        active_strats = self.evolution_mgr.get_runnable_strategies()
+        # 1. Retrieve runnable strategies: prefer frozen active deployment snapshots from durable ledger
+        active_strats: List[Any] = []
+        if hasattr(self.ledger, "get_active_deployments"):
+            from sukoon.evolution.strategy_manager import DynamicStrategy, StrategyFactor
+            for dep in self.ledger.get_active_deployments():
+                active_strats.append(
+                    DynamicStrategy(
+                        strategy_id=dep["strategy_id"],
+                        name=f"{dep['strategy_id']} (Deployed v{dep['strategy_version']})",
+                        hypothesis="Frozen deployed paper strategy snapshot",
+                        factor_type=StrategyFactor(dep.get("factor_type", "MOMENTUM")),
+                        universe=list(dep.get("universe", [])),
+                        timeframe=dep.get("timeframe", "1Day"),
+                        parameters=dict(dep.get("parameters", {})),
+                        lifecycle=StrategyLifecycle.PAPER_ACTIVE,
+                        confidence_score=75.0,
+                        version=dep["strategy_version"],
+                    )
+                )
+        if not active_strats:
+            active_strats = self.evolution_mgr.get_runnable_strategies()
 
         # If pool has dropped too many low-confidence strategies, autonomously discover/synthesize new ones!
         if len(active_strats) < 2:

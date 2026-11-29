@@ -34,3 +34,8 @@ jobs:
       - name: Run full unit & integration test suite
         run: |
           python -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Static safety checks (live lock & mock-review rejection)
+        run: |
+          python -c "from sukoon.guardian.models import GuardianPolicy; p = GuardianPolicy(); assert p.live_risk_budget == 0.0, 'Live risk budget must default to 0.0'"
+          python -c "from sukoon.cortex.runtime import CortexRuntime; rt = CortexRuntime(mock_mode=True); assert not rt.is_available and rt.is_test_mock, 'Mock runtime must not count as is_available'"

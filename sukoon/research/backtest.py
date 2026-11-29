@@ -79,6 +79,55 @@ def _compute_ema_series(closes: List[float], period: int) -> List[float]:
     return compute_ema_series(closes, period=period)
 
 
+def split_chronological_bars(bars: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    Deterministically splits timestamped bars into three non-overlapping chronological windows:
+    - train: first 60%
+    - validation: next 20%
+    - holdout: final 20%
+    Rejects unordered or duplicate timestamps.
+    """
+    if not bars:
+        raise ValueError("Cannot split empty bar series.")
+    prev_ts: Optional[datetime] = None
+    for idx, b in enumerate(bars):
+        raw_ts = b.get("timestamp_utc", "")
+        if not raw_ts:
+            raise ValueError(f"Bar at index {idx} missing timestamp_utc.")
+        dt = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+        if prev_ts is not None:
+            if dt == prev_ts:
+                raise ValueError(f"Duplicate bar timestamp detected: {raw_ts}")
+            if dt < prev_ts:
+                raise ValueError(f"Unordered bar timestamp detected at index {idx}: {raw_ts} < {prev_ts.isoformat()}")
+        prev_ts = dt
+
+    n = len(bars)
+    i1 = int(n * 0.60)
+    i2 = int(n * 0.80)
+    train = bars[:i1]
+    val = bars[i1:i2]
+    holdout = bars[i2:]
+
+    def _win(seq: List[Dict[str, Any]]) -> Dict[str, Any]:
+        return {
+            "count": len(seq),
+            "start_utc": seq[0].get("timestamp_utc", "") if seq else "",
+            "end_utc": seq[-1].get("timestamp_utc", "") if seq else "",
+        }
+
+    return {
+        "train": train,
+        "validation": val,
+        "holdout": holdout,
+        "windows": {
+            "train": _win(train),
+            "validation": _win(val),
+            "holdout": _win(holdout),
+        },
+    }
+
+
 class BacktestEngine:
     """Calculates backtest performance metrics deterministically and executes leak-free backtests."""
 
@@ -392,8 +441,23 @@ class BacktestEngine:
                     elapsed_years = dy
             except Exception:
                 elapsed_years = None
+        import hashlib
+        import json
+        bt_cfg = {
+            "factor_type": fam,
+            "parameters": params,
+            "slippage_bps": slippage_bps,
+            "commission_per_share": commission_per_share,
+            "position_allocation_pct": position_allocation_pct,
+            "initial_capital": initial_capital,
+            "annualization_factor": annualization_factor,
+            "fill_assumption": "next_bar_open_with_adverse_slippage",
+        }
+        bt_cfg_hash = hashlib.sha256(json.dumps(bt_cfg, sort_keys=True).encode("utf-8")).hexdigest()[:16]
         return {
             "factor_type": fam,
+            "backtest_config": bt_cfg,
+            "backtest_config_hash": bt_cfg_hash,
             "trade_returns": trade_returns,
             "periodic_returns": periodic_returns,
             "equity_curve": equity_curve,

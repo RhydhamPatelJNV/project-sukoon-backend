@@ -13,7 +13,7 @@ services:
       - key: SUKOON_ENV
         value: PAPER
       - key: SUKOON_DEPLOY_ENV
-        value: DEPLOYED_PAPER
+        value: DEMO_EPHEMERAL
       - key: SUKOON_DATA_DIR
         value: ./data
       - key: SUKOON_DATABASE_URL
