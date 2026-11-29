@@ -130,22 +130,30 @@ class ExecutionReadinessGate:
             reasons.append(f"Storage verification error: {e}")
 
         if deploy_env in ("DEPLOYED_PAPER", "LIVE"):
-            db_path = getattr(self.ledger, "db_path", ":memory:")
-            durable_disk_ok = os.getenv("SUKOON_DURABLE_DISK_VERIFIED", "0") == "1"
-            ephemeral_allowed = os.getenv("SUKOON_ALLOW_EPHEMERAL_STORAGE", "0") == "1"
-            is_ephemeral = (db_path == ":memory:" or (getattr(self.ledger, "backend_type", "sqlite") == "sqlite" and not durable_disk_ok))
-            if is_ephemeral:
-                if ephemeral_allowed:
-                    checks["durable_storage"] = "DEMO_EPHEMERAL"
-                    reasons.append(f"Ephemeral demo storage active in {deploy_env}: durable paper execution disabled.")
+            backend_type = getattr(self.ledger, "backend_type", "sqlite")
+            if backend_type == "convex":
+                if checks.get("storage_verification") == "PASS":
+                    checks["durable_storage"] = "PASS"
                 else:
                     checks["durable_storage"] = "FAIL"
-                    reasons.append(
-                        f"Ephemeral local SQLite ({db_path}) is not durable in {deploy_env}; "
-                        "attach a persistent volume (SUKOON_DURABLE_DISK_VERIFIED=1)."
-                    )
+                    reasons.append("Convex durable storage check failed in DEPLOYED_PAPER.")
             else:
-                checks["durable_storage"] = "PASS"
+                db_path = getattr(self.ledger, "db_path", ":memory:")
+                durable_disk_ok = os.getenv("SUKOON_DURABLE_DISK_VERIFIED", "0") == "1"
+                ephemeral_allowed = os.getenv("SUKOON_ALLOW_EPHEMERAL_STORAGE", "0") == "1"
+                is_ephemeral = (db_path == ":memory:" or (backend_type == "sqlite" and not durable_disk_ok))
+                if is_ephemeral:
+                    if ephemeral_allowed:
+                        checks["durable_storage"] = "DEMO_EPHEMERAL"
+                        reasons.append(f"Ephemeral demo storage active in {deploy_env}: durable paper execution disabled.")
+                    else:
+                        checks["durable_storage"] = "FAIL"
+                        reasons.append(
+                            f"Ephemeral local SQLite ({db_path}) is not durable in {deploy_env}; "
+                            "configure Convex (SUKOON_STORAGE_BACKEND=convex, CONVEX_URL, CONVEX_DEPLOY_KEY) or attach a persistent volume."
+                        )
+                else:
+                    checks["durable_storage"] = "PASS"
         elif deploy_env == "DEMO_EPHEMERAL":
             checks["operator_auth"] = "PASS" if not is_placeholder_secret(op_key) else "FAIL"
             checks["guardian_secret"] = "PASS" if not is_placeholder_secret(guard_key) else "FAIL"
@@ -336,6 +344,67 @@ class ExecutionControl:
             ))
             return True, "SYSTEM_RESUMED"
 
+    def request_kill_switch_recovery(self, actor: str, authorization_key: str) -> Tuple[bool, str, Dict[str, Any]]:
+        """
+        Guarded, auditable kill-switch recovery: preserves incident history and only clears
+        safe_mode + kill_switch after durable storage, ledger integrity, broker paper identity,
+        and fresh broker reconciliation all succeed.
+        """
+        with self._lock:
+            if not authorization_key or len(authorization_key.strip()) < 16:
+                r = self.readiness_gate.evaluate(ignore_pause=True)
+                return False, "Invalid or short authorization key (minimum 16 characters required).", r.to_dict()
+
+            if self.portfolio.execution_mode == "BROKER_CONNECTED_PAPER":
+                broker = self.portfolio.alpaca_broker
+                if not broker or not broker.is_paper_endpoint:
+                    r = self.readiness_gate.evaluate(ignore_pause=True)
+                    return False, "Broker endpoint is not Alpaca Paper API.", r.to_dict()
+                acc_res = broker.fetch_account_checked()
+                if not acc_res.success:
+                    r = self.readiness_gate.evaluate(ignore_pause=True)
+                    return False, f"Broker account verification failed: {acc_res.error_code} {acc_res.error_message}", r.to_dict()
+                self.portfolio.poll_active_orders()
+                rec = self.portfolio.reconcile_with_broker()
+                if not rec.is_synchronized:
+                    r = self.readiness_gate.evaluate(ignore_pause=True)
+                    return False, f"Broker reconciliation failed: {rec.position_mismatches}", r.to_dict()
+
+            # Verify durable storage and ledger integrity, then mark startup recovery completed
+            pre_check = self.readiness_gate.evaluate(ignore_pause=True)
+            if pre_check.checks.get("durable_storage") not in ("PASS", "LOCAL_SQLITE") or pre_check.checks.get("ledger_recovery") != "PASS":
+                return False, f"Durable storage or ledger integrity not healthy: {pre_check.checks}", pre_check.to_dict()
+
+            self.readiness_gate.startup_recovery_completed = True
+            pre = self.readiness_gate.evaluate(ignore_pause=True)
+            non_ks_blockers = [
+                reason for reason in pre.blocking_reasons
+                if not reason.startswith("Guardian kill-switch active:")
+                and "SAFE_MODE" not in reason
+            ]
+            if non_ks_blockers:
+                return False, f"Recovery blocked by readiness checks: {'; '.join(non_ks_blockers)}", pre.to_dict()
+
+            if not self.guardian.kill_switch.disengage(authorization_key.strip(), actor):
+                return False, "Kill switch disengage rejected.", pre.to_dict()
+            self.state_mgr.clear_safe_mode()
+            self._generation += 1
+            if hasattr(self.ledger, "record_kill_switch_incident"):
+                self.ledger.record_kill_switch_incident(
+                    event="KILL_SWITCH_RECOVERED",
+                    reason="Guarded recovery completed after storage, integrity, and broker reconciliation verification",
+                    triggered_by=actor,
+                    status="NORMAL_OPERATIONS_RESTORED",
+                )
+            self.ledger.append(EventEnvelope.create(
+                event_type=EventType.SYSTEM_STARTED,
+                source="execution_control",
+                environment=self.state_mgr.environment,
+                payload={"actor": actor, "action": "KILL_SWITCH_RECOVERED", "generation": self._generation},
+            ))
+            post = self.readiness_gate.evaluate()
+            return True, "KILL_SWITCH_RECOVERED", post.to_dict()
+
     def can_submit_order(self, expected_generation: Optional[int] = None) -> Tuple[bool, str]:
         with self._lock:
             if expected_generation is not None and expected_generation != self._generation:
@@ -484,6 +553,11 @@ class ExecutionControl:
                 if errors:
                     self.state_mgr.engage_safe_mode("Startup broker connection verification failed", triggered_by="STARTUP_RECOVERY")
                     self.guardian.kill_switch.engage("Startup broker connection verification failed", triggered_by="STARTUP_RECOVERY")
+                    if hasattr(self.ledger, "record_kill_switch_incident"):
+                        try:
+                            self.ledger.record_kill_switch_incident("KILL_SWITCH_ENGAGED", "Startup broker connection verification failed", "STARTUP_RECOVERY", "ENTRIES_HALTED")
+                        except Exception:
+                            pass
                     res = StartupRecoveryResult(
                         stage_reached="BROKER_CONNECTION_VERIFICATION",
                         final_state="EXECUTION_DISABLED",
@@ -505,6 +579,11 @@ class ExecutionControl:
                 if errors:
                     self.state_mgr.engage_safe_mode("Startup broker reconciliation failed", triggered_by="STARTUP_RECOVERY")
                     self.guardian.kill_switch.engage("Startup broker reconciliation failed", triggered_by="STARTUP_RECOVERY")
+                    if hasattr(self.ledger, "record_kill_switch_incident"):
+                        try:
+                            self.ledger.record_kill_switch_incident("KILL_SWITCH_ENGAGED", "Startup broker reconciliation failed", "STARTUP_RECOVERY", "ENTRIES_HALTED")
+                        except Exception:
+                            pass
                     res = StartupRecoveryResult(
                         stage_reached="BROKER_RECONCILIATION",
                         final_state="EXECUTION_DISABLED",

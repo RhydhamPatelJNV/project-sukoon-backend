@@ -83,6 +83,8 @@ class TelegramAlertDispatcher:
 
     def _load_outbox(self) -> None:
         if self.ledger is not None:
+            if getattr(self.ledger, "backend_type", "sqlite") == "convex":
+                return
             try:
                 conn = self.ledger._get_connection()
                 rows = conn.execute(
@@ -127,6 +129,8 @@ class TelegramAlertDispatcher:
 
     def _save_outbox(self) -> None:
         if self.ledger is not None:
+            if getattr(self.ledger, "backend_type", "sqlite") == "convex":
+                return
             try:
                 with self.ledger.begin_immediate() as conn:
                     now_str = datetime.now(timezone.utc).isoformat()

@@ -7,17 +7,18 @@ services:
     buildCommand: "pip install -r requirements.txt"
     startCommand: "uvicorn sukoon.api.main:app --host 0.0.0.0 --port $PORT --workers 1"
     # NOTE: Render 'plan: free' web services have ephemeral local filesystems and do NOT support persistent disks.
-    # For durable DEPLOYED_PAPER persistence, upgrade to a paid plan with a persistent disk (and set
-    # SUKOON_DURABLE_DISK_VERIFIED=1) or configure an external durable database via SUKOON_DATABASE_URL.
+    # Durable trading state uses Convex (SUKOON_STORAGE_BACKEND=convex) via CONVEX_URL and CONVEX_DEPLOY_KEY.
     envVars:
       - key: SUKOON_ENV
         value: PAPER
       - key: SUKOON_DEPLOY_ENV
-        value: DEMO_EPHEMERAL
-      - key: SUKOON_DATA_DIR
-        value: ./data
-      - key: SUKOON_DATABASE_URL
-        value: sqlite:///data/sukoon_ledger.db
+        value: DEPLOYED_PAPER
+      - key: SUKOON_STORAGE_BACKEND
+        value: convex
+      - key: CONVEX_URL
+        sync: false
+      - key: CONVEX_DEPLOY_KEY
+        sync: false
       - key: SUKOON_RAM_CEILING_MB
         value: "512"
       - key: SUKOON_LOG_LEVEL

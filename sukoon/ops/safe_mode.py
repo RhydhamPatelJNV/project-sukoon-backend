@@ -101,6 +101,16 @@ class SystemStateManager:
     def _load_from_db(self) -> None:
         if not self.ledger:
             return
+        if getattr(self.ledger, "backend_type", "sqlite") == "convex" and getattr(self.ledger, "convex", None) is not None:
+            row = self.ledger.convex.query("sukoon:getSystemControlState", {})
+            if row:
+                self._state["is_paused"] = bool(row.get("is_paused", False))
+                self._state["pause_reason"] = row.get("pause_reason") or None
+                self._state["safe_mode"] = bool(row.get("safe_mode", False))
+                self._state["safe_mode_reason"] = row.get("safe_mode_reason") or None
+                self._state["environment"] = row.get("environment") or self._state["environment"]
+                self._state["boot_time_utc"] = datetime.now(timezone.utc).isoformat()
+            return
         conn = self.ledger._get_connection()
         try:
             row = conn.execute(
@@ -129,8 +139,22 @@ class SystemStateManager:
 
     def _save_to_disk(self) -> None:
         if self.ledger is not None:
+            now_str = datetime.now(timezone.utc).isoformat()
+            if getattr(self.ledger, "backend_type", "sqlite") == "convex" and getattr(self.ledger, "convex", None) is not None:
+                self.ledger.convex.mutation(
+                    "sukoon:saveSystemControlState",
+                    {
+                        "is_paused": bool(self._state.get("is_paused", False)),
+                        "pause_reason": str(self._state.get("pause_reason") or ""),
+                        "safe_mode": bool(self._state.get("safe_mode", False)),
+                        "safe_mode_reason": str(self._state.get("safe_mode_reason") or ""),
+                        "environment": str(self._state.get("environment") or "PAPER"),
+                        "updated_at_utc": now_str,
+                        "updated_by": str(self._state.get("safe_mode_triggered_by") or self._state.get("paused_by") or "system"),
+                    },
+                )
+                return
             try:
-                now_str = datetime.now(timezone.utc).isoformat()
                 with self.ledger.begin_immediate() as conn:
                     conn.execute(
                         """

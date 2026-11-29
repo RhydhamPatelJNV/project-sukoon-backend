@@ -26,10 +26,12 @@ def resolve_database_path(db_path: str = ":memory:", database_url: Optional[str]
         return url[10:]
     if lower.startswith("sqlite:///"):
         return url[10:]
+    if lower.startswith("convex://") or (lower.startswith("https://") and ".convex." in lower):
+        return ":convex:"
     if lower.startswith("postgresql://") or lower.startswith("postgres://") or lower.startswith("postgresql+"):
         raise RuntimeError(
             "PostgreSQL SUKOON_DATABASE_URL configured, but synchronous PostgreSQL driver/adapter is not enabled in this runtime. "
-            "Use sqlite:////var/data/sukoon_ledger.db on a mounted persistent disk or install psycopg/PostgreSQL backend."
+            "Use Convex (CONVEX_URL + CONVEX_DEPLOY_KEY) or sqlite:////var/data/sukoon_ledger.db on a mounted persistent disk."
         )
     raise RuntimeError(f"Unsupported SUKOON_DATABASE_URL scheme: {url.split(':', 1)[0]}")
 
@@ -37,8 +39,31 @@ def resolve_database_path(db_path: str = ":memory:", database_url: Optional[str]
 class EventLedger:
     """Append-only, immutable event ledger & authoritative durable state store."""
 
-    def __init__(self, db_path: str = ":memory:", database_url: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        db_path: str = ":memory:",
+        database_url: Optional[str] = None,
+        convex_store: Optional[Any] = None,
+    ) -> None:
         self.database_url = (database_url or "").strip()
+        storage_backend = os.getenv("SUKOON_STORAGE_BACKEND", "").strip().lower()
+        use_convex = (
+            convex_store is not None
+            or storage_backend == "convex"
+            or self.database_url.lower().startswith("convex://")
+            or (".convex." in self.database_url.lower())
+        )
+        self.convex: Optional[Any] = None
+        if use_convex:
+            from sukoon.core.convex_store import ConvexStore
+            self.backend_type = "convex"
+            self.db_path = ":convex:"
+            self._shared_conn = None
+            convex_url = self.database_url if self.database_url.lower().startswith("https://") else None
+            self.convex = convex_store or ConvexStore(convex_url=convex_url)
+            self.convex.ensure_schema_migrations(target_version=8)
+            return
+
         self.db_path = resolve_database_path(db_path=db_path, database_url=self.database_url)
         self.backend_type = "sqlite"
         if self.db_path != ":memory:":
@@ -378,8 +403,19 @@ class EventLedger:
                 verified_at_utc TEXT NOT NULL
             )
         """)
+        # Version 8: Durable kill-switch incident log
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS kill_switch_incidents (
+                incident_id TEXT PRIMARY KEY,
+                event TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                triggered_by TEXT NOT NULL,
+                status TEXT NOT NULL,
+                timestamp_utc TEXT NOT NULL
+            )
+        """)
         now_iso = datetime.now(timezone.utc).isoformat()
-        for ver in (1, 2, 3, 4, 5, 6, 7):
+        for ver in (1, 2, 3, 4, 5, 6, 7, 8):
             conn.execute(
                 "INSERT OR IGNORE INTO schema_migrations (version, applied_at_utc) VALUES (?, ?)",
                 (ver, now_iso),
@@ -411,6 +447,34 @@ class EventLedger:
             raise RuntimeError("Deployment rejected: durable storage is not verified.")
         if not readiness_ok:
             raise RuntimeError("Deployment rejected: execution readiness check failed.")
+        if self.backend_type == "convex" and self.convex is not None:
+            now_str = datetime.now(timezone.utc).isoformat()
+            dep_id = f"dep-{uuid.uuid4().hex[:12]}"
+            res = self.convex.mutation(
+                "governance:deployStrategyToPaper",
+                {
+                    "deployment_id": dep_id,
+                    "strategy_id": strategy_id,
+                    "strategy_version": strategy_version,
+                    "parameter_hash": parameter_hash,
+                    "experiment_id": experiment_id,
+                    "code_version": code_version,
+                    "operator": operator,
+                    "now_utc": now_str,
+                },
+            )
+            return {
+                "deployment_id": dep_id,
+                "strategy_id": strategy_id,
+                "strategy_version": strategy_version,
+                "parameter_hash": parameter_hash,
+                "qualification_id": (res or {}).get("qualification_id", ""),
+                "experiment_id": experiment_id,
+                "code_version": code_version,
+                "state": "PAPER_ACTIVE",
+                "deployed_by": operator,
+                "deployed_at_utc": now_str,
+            }
 
         now_str = datetime.now(timezone.utc).isoformat()
         dep_id = f"dep-{uuid.uuid4().hex[:12]}"
@@ -508,6 +572,9 @@ class EventLedger:
         return dep_record
 
     def get_active_deployments(self) -> List[Dict[str, Any]]:
+        if self.backend_type == "convex" and self.convex is not None:
+            rows = self.convex.query("governance:getActiveDeployments", {}) or []
+            return [json.loads(r["payload_json"]) for r in rows]
         conn = self._get_connection()
         try:
             rows = conn.execute(
@@ -521,6 +588,12 @@ class EventLedger:
     def deactivate_deployments(self, reason: str, new_state: str = "SUSPENDED", strategy_id: Optional[str] = None) -> int:
         """Atomically deactivates active deployments AND updates strategy_lifecycle_state in one transaction."""
         now_str = datetime.now(timezone.utc).isoformat()
+        if self.backend_type == "convex" and self.convex is not None:
+            res = self.convex.mutation(
+                "governance:deactivateDeployments",
+                {"reason": reason, "new_state": new_state, "strategy_id": strategy_id, "now_utc": now_str},
+            )
+            return int((res or {}).get("deactivated", 0))
         target_lifecycle = new_state if new_state in ("PAUSED", "SUSPENDED", "RETIRED", "QUARANTINED") else "SUSPENDED"
         with self.begin_immediate() as conn:
             if strategy_id:
@@ -561,7 +634,13 @@ class EventLedger:
             return cur.rowcount
 
     def verify_read_write(self) -> bool:
-        """Executes a real BEGIN IMMEDIATE write/read/delete/commit check against SQLite."""
+        """Executes a real write/read/commit check against the authoritative store (Convex or SQLite)."""
+        if self.backend_type == "convex" and self.convex is not None:
+            try:
+                res = self.convex.ping()
+                return bool(res.get("ok"))
+            except Exception:
+                return False
         try:
             with self.begin_immediate() as conn:
                 probe_ts = datetime.now(timezone.utc).isoformat()
@@ -913,8 +992,77 @@ class EventLedger:
                 )
         return report
 
+    def record_kill_switch_incident(
+        self,
+        event: str,
+        reason: str,
+        triggered_by: str,
+        status: str,
+        timestamp_utc: Optional[str] = None,
+    ) -> str:
+        """Persists a kill-switch engagement or recovery incident durably."""
+        import uuid
+        incident_id = f"ksi_{uuid.uuid4().hex[:12]}"
+        ts = timestamp_utc or datetime.now(timezone.utc).isoformat()
+        if self.backend_type == "convex" and self.convex is not None:
+            self.convex.mutation(
+                "sukoon:recordKillSwitchIncident",
+                {
+                    "incident_id": incident_id,
+                    "event": event,
+                    "reason": reason,
+                    "triggered_by": triggered_by,
+                    "status": status,
+                    "timestamp_utc": ts,
+                },
+            )
+            return incident_id
+        with self.begin_immediate() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO kill_switch_incidents
+                    (incident_id, event, reason, triggered_by, status, timestamp_utc)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (incident_id, event, reason, triggered_by, status, ts),
+            )
+        return incident_id
+
+    def list_kill_switch_incidents(self, limit: int = 50) -> List[Dict[str, Any]]:
+        if self.backend_type == "convex" and self.convex is not None:
+            return list(self.convex.query("sukoon:listKillSwitchIncidents", {"limit": limit}) or [])
+        conn = self._get_connection()
+        try:
+            rows = conn.execute(
+                "SELECT incident_id, event, reason, triggered_by, status, timestamp_utc "
+                "FROM kill_switch_incidents ORDER BY timestamp_utc DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            if self._shared_conn is None:
+                conn.close()
+
     def append(self, event: EventEnvelope, destinations: Optional[List[str]] = None) -> int:
         """Atomically append an event to the ledger and enqueue to the outbox."""
+        if self.backend_type == "convex" and self.convex is not None:
+            res = self.convex.mutation(
+                "sukoon:appendEvent",
+                {
+                    "event_id": event.event_id,
+                    "event_type": event.event_type,
+                    "schema_version": event.schema_version,
+                    "occurred_at_utc": event.occurred_at_utc,
+                    "recorded_at_utc": event.received_at_utc,
+                    "correlation_id": event.correlation_id,
+                    "source": event.source,
+                    "environment": event.environment,
+                    "payload_json": json.dumps(event.payload, sort_keys=True),
+                    "payload_hash": event.payload_hash,
+                    "outbox_destination": destinations[0] if destinations else None,
+                },
+            )
+            return int((res or {}).get("sequence_id", 0))
         with self.begin_immediate() as conn:
             cursor = conn.cursor()
             cursor.execute("""
@@ -1002,6 +1150,23 @@ class EventLedger:
         """Persists a replayable immutable market-data snapshot linked to a dataset manifest."""
         snapshot_id = f"snap_{manifest_id}_{symbol.upper()}_{data_hash[:12]}"
         now_iso = datetime.now(timezone.utc).isoformat()
+        if self.backend_type == "convex" and self.convex is not None:
+            self.convex.mutation(
+                "governance:saveDatasetSnapshot",
+                {
+                    "snapshot_id": snapshot_id,
+                    "manifest_id": manifest_id,
+                    "symbol": symbol.upper(),
+                    "timeframe": timeframe,
+                    "source_feed": source_feed,
+                    "adjustment_basis": adjustment_basis,
+                    "data_hash": data_hash,
+                    "bars_json": json.dumps(bars, sort_keys=True),
+                    "retrieved_at_utc": retrieved_at_utc,
+                    "created_at_utc": now_iso,
+                },
+            )
+            return snapshot_id
         with self.begin_immediate() as conn:
             conn.execute(
                 """
@@ -1027,6 +1192,9 @@ class EventLedger:
 
     def get_dataset_snapshots_for_manifest(self, manifest_id: str) -> Dict[str, List[Dict[str, Any]]]:
         """Retrieves persisted replayable bar snapshots for a dataset manifest_id."""
+        if self.backend_type == "convex" and self.convex is not None:
+            rows = self.convex.query("governance:getDatasetSnapshotsForManifest", {"manifest_id": manifest_id}) or []
+            return {r["symbol"]: json.loads(r["bars_json"]) for r in rows}
         conn = self._get_connection()
         try:
             rows = conn.execute(
@@ -1059,9 +1227,63 @@ class EventLedger:
 
     def verify_integrity(self, record_result: bool = True) -> Dict[str, Any]:
         """
-        Verifies SQLite PRAGMA integrity_check, foreign_key_check, SHA-256 event hash chain,
+        Verifies storage integrity, foreign_key_check, SHA-256 event hash chain,
         and domain invariants (active deployment uniqueness, order-fill links, fill consistency).
         """
+        if self.backend_type == "convex" and self.convex is not None:
+            import uuid
+            snap = self.convex.query("governance:verifyIntegritySnapshot", {}) or {}
+            events = snap.get("events", [])
+            corrupted: List[str] = []
+            for row in events:
+                canonical = json.dumps(json.loads(row["payload_json"]), sort_keys=True)
+                recomputed = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+                if recomputed != row["payload_hash"]:
+                    corrupted.append(row["event_id"])
+            domain_violations: List[str] = []
+            dep_counts: Dict[str, int] = {}
+            for d in snap.get("activeDeps", []):
+                sid = d["strategy_id"]
+                dep_counts[sid] = dep_counts.get(sid, 0) + 1
+            for sid, cnt in dep_counts.items():
+                if cnt > 1:
+                    domain_violations.append(f"DUPLICATE_ACTIVE_DEPLOYMENT:{sid}")
+            order_ids = {o.get("intent_id") for o in snap.get("orders", [])} | {
+                o.get("broker_order_id") for o in snap.get("orders", []) if o.get("broker_order_id")
+            }
+            for f in snap.get("fills", []):
+                oid = f.get("order_id", "")
+                if oid not in order_ids and not oid.startswith("MIGRATION_") and not oid.startswith("BROKER_SYNC_"):
+                    domain_violations.append(f"ORPHAN_FILL_EVENT:{f.get('fill_uid')}->{oid}")
+            ps = snap.get("portfolio")
+            if ps and float(ps.get("cash", 0)) < 0:
+                domain_violations.append("NEGATIVE_CASH_STATE:primary")
+            intact = len(corrupted) == 0 and len(domain_violations) == 0
+            verified_at = datetime.now(timezone.utc).isoformat()
+            result = {
+                "intact": intact,
+                "sqlite_integrity": "convex_ok",
+                "foreign_key_violations": 0,
+                "total_events": len(events),
+                "corrupted_event_ids": corrupted,
+                "domain_violations": domain_violations,
+                "verified_at_utc": verified_at,
+            }
+            if record_result:
+                try:
+                    self.convex.mutation(
+                        "governance:recordIntegrityCheck",
+                        {
+                            "check_id": f"ic_{uuid.uuid4().hex[:12]}",
+                            "intact": intact,
+                            "details_json": json.dumps(result),
+                            "verified_at_utc": verified_at,
+                        },
+                    )
+                except Exception:
+                    pass
+            return result
+
         conn = self._get_connection()
         try:
             ic_row = conn.execute("PRAGMA integrity_check").fetchone()

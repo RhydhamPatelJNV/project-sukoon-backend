@@ -302,6 +302,15 @@ def get_system_readiness() -> Dict[str, Any]:
         "groq_cloud_runtime": "CONFIGURED" if groq_ready else "OFFLINE",
         "symbol_master": f"READY ({len(active_syms)} symbols)" if active_syms else "EMPTY",
         "guardian_engine": "OPERATIONAL" if not guardian.kill_switch.is_active else "KILL_SWITCH_ENGAGED",
+        "kill_switch_active": guardian.kill_switch.is_active,
+        "kill_switch_reason": guardian.kill_switch.trigger_reason,
+        "recovery_requirements": readiness_gate.evaluate(ignore_pause=True).blocking_reasons,
+        "kill_switch_incidents": ledger.list_kill_switch_incidents(limit=10) if hasattr(ledger, "list_kill_switch_incidents") else [],
+        "durable_backend": getattr(ledger, "backend_type", "sqlite"),
+        "recovery_requirements": [
+            r for r in res.get("blocking_reasons", [])
+            if not r.startswith("Guardian kill-switch active:") and not r.startswith("System is in SAFE_MODE")
+        ],
         "autonomous_trader": "ACTIVE" if autonomous_trader.is_running else "PAUSED",
         "startup_recovery": readiness_gate.last_recovery_result.to_dict() if readiness_gate.last_recovery_result else None,
         "telegram_outbox": telegram_dispatcher.outbox_summary() if hasattr(telegram_dispatcher, "outbox_summary") else {},
@@ -457,6 +466,9 @@ def get_guardian_status(_auth: str = Depends(require_operator_auth)) -> Dict[str
         "conflict_flags": list(guardian.policy.conflict_flags),
         "kill_switch_active": guardian.kill_switch.is_active,
         "kill_switch_reason": guardian.kill_switch.trigger_reason,
+        "recovery_requirements": readiness_gate.evaluate(ignore_pause=True).blocking_reasons,
+        "kill_switch_incidents": ledger.list_kill_switch_incidents(limit=10) if hasattr(ledger, "list_kill_switch_incidents") else [],
+        "durable_backend": getattr(ledger, "backend_type", "sqlite"),
         "cash_only_enforced": guardian.policy.cash_only_enforced,
         "daily_loss_limit_pct": guardian.policy.daily_loss_limit_pct,
         "max_drawdown_limit_pct": guardian.policy.max_drawdown_pct,
@@ -473,12 +485,29 @@ def trigger_safe_mode(req: SafeModeRequest, _auth: str = Depends(require_operato
     try:
         state_mgr.engage_safe_mode(reason=req.reason, triggered_by=req.triggered_by)
         ledger.deactivate_deployments(reason=f"SAFE_MODE: {req.reason}", new_state="SUSPENDED")
+        if hasattr(ledger, "record_kill_switch_incident"):
+            ledger.record_kill_switch_incident("KILL_SWITCH_ENGAGED", req.reason, req.triggered_by, "ENTRIES_HALTED")
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=f"In-memory kill switch engaged, but durable safe-mode/deployment persistence failed: {exc}",
         )
     return {"status": "SAFE_MODE_INVOKED", "reason": req.reason}
+
+@app.post("/api/v1/system/recover")
+def recover_kill_switch(request: Request, _auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
+    """
+    Guarded, auditable kill-switch recovery: clears safe mode & kill switch ONLY after
+    durable storage, ledger integrity, Alpaca Paper identity, and fresh reconciliation succeed.
+    """
+    auth_key = os.getenv("SUKOON_OPERATOR_API_KEY", "").strip() or (request.headers.get("X-Sukoon-Operator-Key") or "").strip() or "local_dev_operator_auth_key_16"
+    ok, msg, readiness_payload = execution_control.request_kill_switch_recovery(actor=_auth, authorization_key=auth_key)
+    if not ok:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"message": msg, "readiness": readiness_payload},
+        )
+    return {"status": "KILL_SWITCH_RECOVERED", "message": msg, "readiness": readiness_payload}
 
 @app.post("/api/v1/system/pause")
 def pause_system(req: SystemPauseRequest, _auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:

@@ -194,6 +194,50 @@ class PaperPortfolio:
         """Restores authoritative portfolio state, FIFO lots, idempotency keys, processed fills, and order intents from SQLite."""
         if not self.ledger:
             return
+        if getattr(self.ledger, "backend_type", "sqlite") == "convex" and getattr(self.ledger, "convex", None) is not None:
+            snap = self.ledger.convex.query("sukoon:getPortfolioSnapshot", {}) or {}
+            row = snap.get("portfolio")
+            if row:
+                self.initial_cash = float(Decimal(str(row["initial_cash"])))
+                self.cash = float(Decimal(str(row["cash"])))
+                self.start_of_day_equity = float(Decimal(str(row["start_of_day_equity"])))
+                self.peak_equity = float(Decimal(str(row["peak_equity"])))
+                self.realized_pnl = Decimal(str(row["realized_pnl"]))
+                self.total_fees = Decimal(str(row["total_fees"]))
+            self.fifo_lots = {}
+            self.positions = {}
+            self.cost_basis = {}
+            for lr in snap.get("lots", []):
+                sym = lr["symbol"]
+                rem_q = Decimal(str(lr["remaining_qty"]))
+                unit_c = Decimal(str(lr["unit_cost"]))
+                if rem_q <= Decimal("0"):
+                    continue
+                self.fifo_lots.setdefault(sym, []).append({
+                    "lot_id": lr["lot_id"],
+                    "qty": float(rem_q),
+                    "unit_cost": float(unit_c),
+                    "qty_dec": rem_q,
+                    "unit_cost_dec": unit_c,
+                    "acquired_at_utc": lr["acquired_at_utc"],
+                    "order_id": lr["order_id"],
+                })
+            for sym, lots in self.fifo_lots.items():
+                tot_q = sum((l["qty_dec"] for l in lots), Decimal("0"))
+                tot_c = sum((l["qty_dec"] * l["unit_cost_dec"] for l in lots), Decimal("0"))
+                if tot_q > Decimal("0"):
+                    self.positions[sym] = int(tot_q) if tot_q == tot_q.to_integral_value() else float(tot_q)
+                    self.cost_basis[sym] = float((tot_c / tot_q).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
+            self.orders = {}
+            for orow in snap.get("orders", []):
+                try:
+                    ord_obj = self._deserialize_order(json.loads(orow["payload_json"]))
+                    self.orders[ord_obj.order_id] = ord_obj
+                except Exception:
+                    pass
+            self._processed_fill_ids = {p["fill_uid"] for p in snap.get("processed", [])}
+            self.idempotency_keys = {k["idempotency_key"]: k["order_id"] for k in snap.get("idempotency", [])}
+            return
         conn = self.ledger._get_connection()
         try:
             row = conn.execute(
@@ -365,6 +409,34 @@ class PaperPortfolio:
         """Transactionally persists order intent & idempotency key into SQLite using BEGIN IMMEDIATE (fail-closed)."""
         if not self.ledger:
             return
+        if getattr(self.ledger, "backend_type", "sqlite") == "convex" and getattr(self.ledger, "convex", None) is not None:
+            now_str = datetime.now(timezone.utc).isoformat()
+            action_val = order.action.value if hasattr(order.action, "value") else str(order.action)
+            state_val = order.current_state.value if hasattr(order.current_state, "value") else str(order.current_state)
+            type_val = order.order_type.value if hasattr(order.order_type, "value") else str(order.order_type)
+            self.ledger.convex.mutation(
+                "sukoon:upsertOrderIntent",
+                {
+                    "intent_id": order.order_id,
+                    "client_order_id": order.client_order_id,
+                    "idempotency_key": idempotency_key,
+                    "broker_order_id": order.order_id,
+                    "strategy_id": order.strategy_id,
+                    "symbol": order.symbol,
+                    "action": action_val,
+                    "quantity": str(order.quantity),
+                    "filled_quantity": str(order.filled_quantity),
+                    "filled_avg_price": str(order.filled_avg_price),
+                    "order_type": type_val,
+                    "limit_price": str(order.limit_price) if order.limit_price is not None else None,
+                    "environment": order.environment,
+                    "lifecycle_state": state_val,
+                    "payload_json": json.dumps(self._serialize_order(order), sort_keys=True),
+                    "created_at_utc": order.created_at_utc or now_str,
+                    "updated_at_utc": now_str,
+                },
+            )
+            return
         try:
             with self.ledger.begin_immediate() as conn:
                 now_str = datetime.now(timezone.utc).isoformat()
@@ -469,6 +541,53 @@ class PaperPortfolio:
         try:
             self._update_position(fill)
             if self.ledger is not None:
+                if getattr(self.ledger, "backend_type", "sqlite") == "convex" and getattr(self.ledger, "convex", None) is not None:
+                    now_str = datetime.now(timezone.utc).isoformat()
+                    action_val = fill.action.value if hasattr(fill.action, "value") else str(fill.action)
+                    sym = fill.symbol.upper()
+                    lots_payload = [
+                        {
+                            "lot_id": l["lot_id"],
+                            "symbol": sym,
+                            "remaining_qty": str(l.get("qty_dec") if l.get("qty_dec") is not None else l.get("qty", "0")),
+                            "unit_cost": str(l.get("unit_cost_dec") if l.get("unit_cost_dec") is not None else l.get("unit_cost", "0")),
+                            "acquired_at_utc": l["acquired_at_utc"],
+                            "order_id": l["order_id"],
+                        }
+                        for l in self.fifo_lots.get(sym, [])
+                    ]
+                    res = self.ledger.convex.mutation(
+                        "sukoon:applyFillTransactionally",
+                        {
+                            "fill_uid": fill_uid,
+                            "order_id": fill.order_id,
+                            "symbol": sym,
+                            "action": action_val,
+                            "delta_qty": str(fill.filled_qty),
+                            "fill_price": str(fill.fill_price),
+                            "commission": str(fill.commission),
+                            "timestamp_utc": fill.timestamp_utc,
+                            "fill_payload_json": json.dumps({
+                                "cumulative_qty": str(ord_obj.filled_quantity),
+                                "cumulative_avg_price": str(ord_obj.filled_avg_price),
+                            }),
+                            "portfolio": {
+                                "initial_cash": str(self.initial_cash),
+                                "cash": str(self.cash),
+                                "start_of_day_equity": str(self.start_of_day_equity),
+                                "peak_equity": str(self.peak_equity),
+                                "realized_pnl": str(self.realized_pnl),
+                                "total_fees": str(self.total_fees),
+                                "updated_at_utc": now_str,
+                            },
+                            "lots_for_symbol": lots_payload,
+                        },
+                    )
+                    if res and res.get("duplicate"):
+                        raise _DuplicateFillNoOp()
+                    self._persist_order_intent_db(ord_obj, ord_obj.client_order_id)
+                    self._processed_fill_ids.add(fill_uid)
+                    return True
                 with self.ledger.begin_immediate() as conn:
                     dup = conn.execute(
                         "SELECT 1 FROM processed_fills WHERE fill_uid = ?",
@@ -588,6 +707,34 @@ class PaperPortfolio:
     def _persist_fill_event_db(self, fill_uid: str, fill: FillResult, ord_obj: Order) -> None:
         """Persists a verified fill delta into SQLite fill_events when ledger is attached."""
         if not self.ledger:
+            return
+        if getattr(self.ledger, "backend_type", "sqlite") == "convex" and getattr(self.ledger, "convex", None) is not None:
+            now_str = datetime.now(timezone.utc).isoformat()
+            action_val = order.action.value if hasattr(order.action, "value") else str(order.action)
+            state_val = order.current_state.value if hasattr(order.current_state, "value") else str(order.current_state)
+            type_val = order.order_type.value if hasattr(order.order_type, "value") else str(order.order_type)
+            self.ledger.convex.mutation(
+                "sukoon:upsertOrderIntent",
+                {
+                    "intent_id": order.order_id,
+                    "client_order_id": order.client_order_id,
+                    "idempotency_key": idempotency_key,
+                    "broker_order_id": order.order_id,
+                    "strategy_id": order.strategy_id,
+                    "symbol": order.symbol,
+                    "action": action_val,
+                    "quantity": str(order.quantity),
+                    "filled_quantity": str(order.filled_quantity),
+                    "filled_avg_price": str(order.filled_avg_price),
+                    "order_type": type_val,
+                    "limit_price": str(order.limit_price) if order.limit_price is not None else None,
+                    "environment": order.environment,
+                    "lifecycle_state": state_val,
+                    "payload_json": json.dumps(self._serialize_order(order), sort_keys=True),
+                    "created_at_utc": order.created_at_utc or now_str,
+                    "updated_at_utc": now_str,
+                },
+            )
             return
         try:
             conn = self.ledger._get_connection()
@@ -912,7 +1059,7 @@ class PaperPortfolio:
                 oid for oid, ord_obj in self.orders.items()
                 if ord_obj.current_state in (
                     OrderState.SUBMITTED,
-                    OrderState.VALIDATING,
+                    OrderState.VALIDATED,
                     OrderState.UNKNOWN_REQUIRES_RECONCILIATION,
                 )
             ]
