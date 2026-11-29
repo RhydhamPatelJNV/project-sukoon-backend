@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 
+from sukoon.research.backtest import BacktestEngine
 from sukoon.research.saig import SAIGEngine, SAIGVerdict, AdversarialSeverity
 
 
@@ -63,11 +64,15 @@ class DynamicStrategy:
     created_at_utc: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     last_evaluated_utc: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     is_user_overridden: bool = False
+    trade_returns: List[float] = field(default_factory=list)
 
     def update_metrics(self, trade_pnl: float, trade_return: float) -> None:
-        """Updates strategy trade distribution and re-computes statistics."""
+        """Updates strategy trade distribution and computes genuine statistical metrics."""
         self.total_trades += 1
         self.total_pnl += trade_pnl
+        self.trade_returns.append(round(float(trade_return), 6))
+        if len(self.trade_returns) > 500:
+            self.trade_returns.pop(0)
 
         if trade_pnl > 0:
             self.winning_trades += 1
@@ -78,16 +83,15 @@ class DynamicStrategy:
 
         self.win_rate = round((self.winning_trades / self.total_trades) * 100.0, 1)
 
-        # Update drawdown
-        if trade_pnl < 0:
+        if len(self.trade_returns) >= 2:
+            bm = BacktestEngine.calculate_metrics(self.trade_returns)
+            self.sharpe_ratio = round(bm.sharpe_ratio, 2)
+            self.profit_factor = round(bm.profit_factor, 2)
+            self.max_drawdown_pct = round(bm.max_drawdown_pct * 100.0, 2)
+        elif trade_pnl < 0:
             loss_pct = abs(trade_return) * 100.0
             if loss_pct > self.max_drawdown_pct:
                 self.max_drawdown_pct = round(loss_pct, 2)
-
-        # Simplified rolling Sharpe
-        if self.total_trades >= 3:
-            avg_return = self.total_pnl / self.total_trades
-            self.sharpe_ratio = round(max(0.0, (self.win_rate / 100.0 * 2.5) - (self.consecutive_losses * 0.3)), 2)
 
         self.last_evaluated_utc = datetime.now(timezone.utc).isoformat()
 
@@ -140,7 +144,8 @@ class StrategyEvolutionManager:
                     consecutive_losses=item.get("consecutive_losses", 0),
                     created_at_utc=item.get("created_at_utc", ""),
                     last_evaluated_utc=item.get("last_evaluated_utc", ""),
-                    is_user_overridden=item.get("is_user_overridden", False)
+                    is_user_overridden=item.get("is_user_overridden", False),
+                    trade_returns=[float(x) for x in item.get("trade_returns", [])]
                 )
                 self.strategies[strat.strategy_id] = strat
         except Exception as e:
@@ -275,13 +280,22 @@ class StrategyEvolutionManager:
         return new_strat
 
     def evaluate_strategy_confidence(self, strat: DynamicStrategy) -> None:
-        """Continuously re-calculates statistical confidence with 7-day incubation warmup protection."""
+        """Continuously re-calculates statistical confidence enforcing BOTH 7-day AND 20-trade incubation."""
         if strat.is_user_overridden:
             # Respect manual operator override
             return
 
         min_required_trades = 20
-        is_warmup = strat.total_trades < min_required_trades
+        min_required_days = 7.0
+        elapsed_days = 0.0
+        if strat.created_at_utc:
+            try:
+                created_dt = datetime.fromisoformat(strat.created_at_utc.replace("Z", "+00:00"))
+                elapsed_days = max(0.0, (datetime.now(timezone.utc) - created_dt).total_seconds() / 86400.0)
+            except Exception:
+                elapsed_days = 0.0
+
+        is_warmup = (strat.total_trades < min_required_trades) or (elapsed_days < min_required_days)
 
         # Bayesian Laplace prior smoothing (prior: 5.5 wins out of 10 pseudo-trials = 55% prior)
         prior_wins = 5.5
@@ -300,39 +314,33 @@ class StrategyEvolutionManager:
         final_score = round(max(15.0, min(95.0, score)), 1)
         strat.confidence_score = final_score
 
-        # Check SAIG adversarial audit before promoting to CONFIDENT_ACTIVE
+        # Check SAIG adversarial audit
         saig_verdict = self.audit_strategy(strat.strategy_id)
 
         if is_warmup:
-            # CANNOT DROP DURING WARMUP! Protects against premature rejection on short-term noise.
-            if final_score >= self.confidence_threshold_high and saig_verdict.critical_objections_count == 0:
-                strat.lifecycle = StrategyLifecycle.CONFIDENT_ACTIVE
-                strat.confidence_rationale = (
-                    f"INCUBATION WARMUP: Sample size ({strat.total_trades}/{min_required_trades} trades). "
-                    f"Cleared SAIG critical audit ({saig_verdict.verdict}). Confidence: {final_score}%."
-                )
-            elif final_score >= self.confidence_threshold_high and saig_verdict.critical_objections_count > 0:
+            # Section 14: Must satisfy BOTH >= 7 elapsed days AND >= 20 trades before exiting incubation
+            strat.lifecycle = StrategyLifecycle.INCUBATING
+            if saig_verdict.critical_objections_count > 0:
                 crit_reasons = [o.objection_title for o in saig_verdict.objections if o.severity == AdversarialSeverity.P0_CRITICAL]
-                strat.lifecycle = StrategyLifecycle.INCUBATING
                 strat.confidence_rationale = (
-                    f"SAIG BLOCKED: Promotion held in incubation due to critical objections: {', '.join(crit_reasons[:2])}. "
-                    f"Sample size ({strat.total_trades}/{min_required_trades} trades)."
+                    f"SAIG INCUBATION HOLD: Critical objections ({', '.join(crit_reasons[:2])}). "
+                    f"Trades: {strat.total_trades}/{min_required_trades}, Days: {elapsed_days:.1f}/{min_required_days:.0f}."
                 )
             else:
-                strat.lifecycle = StrategyLifecycle.INCUBATING
                 strat.confidence_rationale = (
-                    f"INCUBATION WARMUP: Sample size ({strat.total_trades}/{min_required_trades} trades). "
-                    f"Protected by 7-day minimum statistical observation window. Smoothed Win Rate: {smoothed_win_rate:.1f}%. "
-                    f"Confidence: {final_score}%."
+                    f"INCUBATION WARMUP: Trades ({strat.total_trades}/{min_required_trades}), "
+                    f"Days ({elapsed_days:.1f}/{min_required_days:.0f}). "
+                    f"Smoothed Win Rate: {smoothed_win_rate:.1f}%. Confidence: {final_score}%."
                 )
         else:
-            # Full statistical evaluation after minimum trades achieved
+            # Full statistical evaluation after BOTH minimum trades and 7-day duration achieved
             if final_score >= self.confidence_threshold_high:
                 if saig_verdict.critical_objections_count == 0:
                     strat.lifecycle = StrategyLifecycle.CONFIDENT_ACTIVE
                     strat.confidence_rationale = (
-                        f"UPHELD FOR REAL MONEY: Confidence {final_score}% statistically verified over {strat.total_trades} trades. "
-                        f"Win rate {strat.win_rate}%, Sharpe {strat.sharpe_ratio:.2f}. Cleared all 15 SAIG attacks ({saig_verdict.verdict})."
+                        f"UPHELD FOR REAL MONEY: Confidence {final_score}% statistically verified over {strat.total_trades} trades "
+                        f"and {elapsed_days:.1f} days. Win rate {strat.win_rate}%, Sharpe {strat.sharpe_ratio:.2f}. "
+                        f"Cleared SAIG ({saig_verdict.verdict})."
                     )
                 else:
                     crit_reasons = [o.objection_title for o in saig_verdict.objections if o.severity == AdversarialSeverity.P0_CRITICAL]
@@ -344,37 +352,47 @@ class StrategyEvolutionManager:
             elif final_score < self.confidence_threshold_drop:
                 strat.lifecycle = StrategyLifecycle.DROPPED
                 strat.confidence_rationale = (
-                    f"DROPPED AFTER 7-DAY EVALUATION: Statistically significant alpha decay detected over {strat.total_trades} trades. "
-                    f"Confidence {final_score}% fell below {self.confidence_threshold_drop}%. Strategy retired."
+                    f"DROPPED AFTER 7-DAY EVALUATION: Statistically significant alpha decay detected over {strat.total_trades} trades "
+                    f"({elapsed_days:.1f} days). Confidence {final_score}% fell below {self.confidence_threshold_drop}%. Strategy retired."
                 )
             else:
                 strat.lifecycle = StrategyLifecycle.PROBATION if final_score < 60.0 else StrategyLifecycle.INCUBATING
                 strat.confidence_rationale = (
-                    f"MONITORING: Confidence {final_score}% in active evaluation band. Position sizing calibrated."
+                    f"MONITORING: Confidence {final_score}% in active evaluation band ({strat.total_trades} trades, {elapsed_days:.1f} days)."
                 )
 
         strat.last_evaluated_utc = datetime.now(timezone.utc).isoformat()
         self.save_to_disk()
 
-    def audit_strategy(self, strategy_id: str) -> SAIGVerdict:
-        """Runs the 15 concrete adversarial stress-tests of SAIG (Group 15) against the strategy."""
+    def audit_strategy(self, strategy_id: str, historical_bars: Optional[List[Dict[str, Any]]] = None) -> SAIGVerdict:
+        """
+        Runs the 15 concrete adversarial stress-tests of SAIG (Group 15) against genuine empirical
+        trade returns or leak-free historical bar backtests. Never synthesizes artificial return arrays.
+        """
         strat = self.strategies.get(strategy_id)
         if not strat:
             raise KeyError(f"Strategy {strategy_id} not found.")
 
-        win_p = max(0.2, min(0.8, (strat.win_rate / 100.0) if strat.total_trades > 0 else 0.55))
-        tp = strat.parameters.get("take_profit_pct", 2.0) / 100.0
-        sl = strat.parameters.get("stop_loss_pct", 1.2) / 100.0
+        is_ret: List[float] = []
+        oos_ret: List[float] = []
 
-        n_samples = max(20, strat.total_trades)
-        is_ret = []
-        oos_ret = []
-        for i in range(n_samples):
-            r = tp if (i % 10) < int(win_p * 10) else -sl
-            if i < n_samples // 2:
-                is_ret.append(r)
-            else:
-                oos_ret.append(r)
+        if len(strat.trade_returns) >= 10:
+            split_idx = int(len(strat.trade_returns) * 0.6)
+            is_ret = list(strat.trade_returns[:split_idx])
+            oos_ret = list(strat.trade_returns[split_idx:])
+        elif historical_bars:
+            params = strat.parameters
+            bt = BacktestEngine.run_historical_backtest(
+                bars=historical_bars,
+                fast_period=int(params.get("fast_period", 9)),
+                slow_period=int(params.get("slow_period", 21)),
+                rsi_period=int(params.get("rsi_period", 14)),
+                rsi_oversold=float(params.get("oversold_threshold", params.get("rsi_threshold", 32.0))),
+                take_profit_pct=float(params.get("take_profit_pct", 2.2)),
+                stop_loss_pct=float(params.get("stop_loss_pct", 1.2)),
+            )
+            is_ret = bt["in_sample_returns"]
+            oos_ret = bt["out_of_sample_returns"]
 
         return self.saig_engine.evaluate_strategy_candidate(
             strategy_spec=asdict(strat),

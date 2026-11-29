@@ -4,8 +4,11 @@ Supports local SQLite for testing and PostgreSQL for production.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import sqlite3
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 from sukoon.core.events import EventEnvelope
 
@@ -149,6 +152,52 @@ class EventLedger:
         if self._shared_conn is None:
             conn.close()
         return count
+
+    def verify_integrity(self) -> Dict[str, Any]:
+        """Verifies SHA-256 payload hashes and sequence continuity across all ledger events (Section 18.1)."""
+        conn = self._get_connection()
+        rows = conn.execute("SELECT sequence_id, event_id, payload_hash, payload_json FROM event_ledger ORDER BY sequence_id ASC").fetchall()
+        corrupted: List[str] = []
+        for row in rows:
+            canonical = json.dumps(json.loads(row["payload_json"]), sort_keys=True)
+            recomputed = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            if recomputed != row["payload_hash"]:
+                corrupted.append(row["event_id"])
+        if self._shared_conn is None:
+            conn.close()
+        return {
+            "intact": len(corrupted) == 0,
+            "total_events": len(rows),
+            "corrupted_event_ids": corrupted,
+            "verified_at_utc": datetime.now(timezone.utc).isoformat()
+        }
+
+    def create_backup(self, backup_path: str) -> Dict[str, Any]:
+        """Creates an atomic SQLite online backup and verifies its integrity (Section 18.2)."""
+        os.makedirs(os.path.dirname(os.path.abspath(backup_path)), exist_ok=True)
+        src_conn = self._get_connection()
+        dst_conn = sqlite3.connect(backup_path)
+        try:
+            src_conn.backup(dst_conn)
+        finally:
+            dst_conn.close()
+            if self._shared_conn is None:
+                src_conn.close()
+        verify_res = self.verify_backup(backup_path)
+        return {
+            "backup_path": backup_path,
+            "size_bytes": os.path.getsize(backup_path) if os.path.exists(backup_path) else 0,
+            "integrity": verify_res,
+            "created_at_utc": datetime.now(timezone.utc).isoformat()
+        }
+
+    @staticmethod
+    def verify_backup(backup_path: str) -> Dict[str, Any]:
+        """Opens a backup database in an isolated instance and verifies event ledger integrity."""
+        if not os.path.exists(backup_path):
+            return {"intact": False, "total_events": 0, "corrupted_event_ids": [], "error": "Backup file missing"}
+        restored = EventLedger(db_path=backup_path)
+        return restored.verify_integrity()
 
     @staticmethod
     def _row_to_envelope(row: sqlite3.Row) -> EventEnvelope:

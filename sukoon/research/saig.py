@@ -99,16 +99,16 @@ class SAIGEngine:
             ))
 
         # 3. G15-R03: Data Leakage Investigator
-        # Check chronological separation
-        if n_is > 0 and n_oos > 0 and n_is + n_oos < 30:
+        # Check chronological separation and empirical sample presence
+        if n_is == 0 or n_oos == 0 or (n_is + n_oos < 30):
             objections.append(SAIGObjection(
                 specialist_id="G15-R03",
                 role_name="Data Leakage Investigator",
                 severity=AdversarialSeverity.P1_HIGH,
                 objection_title="Insufficient Sample Segregation",
-                failure_mode="Combined IS and OOS sample length is too small (<30 bars) to guarantee leakage absence.",
-                evidence={"total_bars": n_is + n_oos},
-                required_remediation="Expand evaluation history to at least 90 historical daily bars."
+                failure_mode="Missing or insufficient IS/OOS empirical return samples (<30 bars) to verify leakage absence.",
+                evidence={"in_sample_samples": n_is, "out_of_sample_samples": n_oos},
+                required_remediation="Run historical bar backtest (>= 90 bars) or accumulate >= 30 paper trades."
             ))
 
         # 4. G15-R04: Regime Failure Investigator

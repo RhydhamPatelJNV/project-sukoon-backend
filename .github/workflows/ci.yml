@@ -1,0 +1,36 @@
+name: Project Sukoon V1 CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test-and-verify:
+    runs-on: ubuntu-latest
+    env:
+      SUKOON_ENV: PAPER
+      SUKOON_TESTING: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Compile-check all Python sources
+        run: |
+          python -m compileall -q sukoon tests
+
+      - name: Run full unit & integration test suite
+        run: |
+          python -m unittest discover -s tests -p "test_*.py" -v

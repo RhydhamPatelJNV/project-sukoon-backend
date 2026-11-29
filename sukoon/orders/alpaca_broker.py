@@ -132,9 +132,29 @@ class AlpacaPaperBroker:
                 err_msg = resp.text
                 print(f"[AlpacaBroker] Order submission rejected by Alpaca ({resp.status_code}): {err_msg}")
                 raise RuntimeError(f"Alpaca API rejected order ({resp.status_code}): {err_msg}")
+        except httpx.TimeoutException as e:
+            # Section 10: Query broker using client_order_id before assuming order was not received
+            if client_order_id:
+                existing = self.get_order_by_client_id(client_order_id)
+                if existing:
+                    return existing
+            raise RuntimeError(f"Alpaca submission timeout (order state unknown, reconciliation required): {str(e)}")
         except httpx.HTTPError as e:
             print(f"[AlpacaBroker] HTTP error communicating with Alpaca: {e}")
             raise RuntimeError(f"Alpaca connection error: {str(e)}")
+
+    def get_order_by_client_id(self, client_order_id: str) -> Optional[Dict[str, Any]]:
+        """Queries Alpaca for an existing order by its deterministic client_order_id."""
+        if not self.is_configured or not client_order_id:
+            return None
+        url = f"{self.base_url}/v2/orders:by_client_order_id?client_order_id={client_order_id}"
+        try:
+            resp = httpx.get(url, headers=self.headers, timeout=8.0)
+            if resp.status_code == 200:
+                return resp.json()
+        except Exception as e:
+            print(f"[AlpacaBroker] get_order_by_client_id error: {e}")
+        return None
 
     def cancel_order(self, order_id: str) -> bool:
         """Cancels an open or queued order on Alpaca."""
@@ -162,8 +182,8 @@ class AlpacaPaperBroker:
 
     def get_latest_quote(self, symbol: str) -> Optional[Dict[str, Any]]:
         """
-        Fetches genuine live market quote from Alpaca Data API (Section 6 & 28.1).
-        Does NOT invent synthetic prices.
+        Fetches genuine live market quote from Alpaca Data API (Section 4.3 & 4.4).
+        Never synthesizes missing bid/ask prices.
         """
         if not self.is_configured:
             return None
@@ -174,66 +194,86 @@ class AlpacaPaperBroker:
                 raw = resp.json().get("quote", {})
                 bp = float(raw.get("bp", 0.0))
                 ap = float(raw.get("ap", 0.0))
-                if ap <= 0:
-                    ap = bp * 1.0005 if bp > 0 else 0.0
-                if bp <= 0:
-                    bp = ap * 0.9995 if ap > 0 else 0.0
-                mid = round((bp + ap) / 2.0, 2) if (bp > 0 and ap > 0) else bp or ap
-                
-                # Parse timestamp
+                bs = int(raw.get("bs", 0))
+                as_size = int(raw.get("as", 0))
+                mid = round((bp + ap) / 2.0, 2) if (bp > 0 and ap > 0) else 0.0
+
                 ts_str = raw.get("t", "")
                 epoch = 0.0
                 if ts_str:
                     try:
-                        from datetime import datetime, timezone
-                        # handle nanoseconds by truncating
+                        from datetime import datetime
                         clean_ts = ts_str.split(".")[0] + "Z" if "." in ts_str else ts_str
                         dt = datetime.fromisoformat(clean_ts.replace("Z", "+00:00"))
                         epoch = dt.timestamp()
                     except Exception:
-                        import time
-                        epoch = time.time()
-                
+                        epoch = 0.0
+
                 return {
                     "symbol": symbol.upper(),
                     "bid": bp,
                     "ask": ap,
+                    "bid_size": bs,
+                    "ask_size": as_size,
                     "mid": mid,
                     "timestamp_utc": ts_str,
                     "timestamp_epoch": epoch,
-                    "feed": "iex"
+                    "feed": "iex",
+                    "provider": "alpaca"
                 }
         except Exception as e:
             print(f"[AlpacaBroker] get_latest_quote error for {symbol}: {e}")
         return None
 
-    def get_latest_bars(self, symbol: str, days: int = 30) -> List[Dict[str, Any]]:
+    def get_latest_bars(
+        self,
+        symbol: str,
+        days: int = 30,
+        timeframe: str = "1Day",
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
         """
-        Fetches genuine historical daily bars from Alpaca Data API (Section 6 & 28.1).
+        Fetches genuine historical bars from Alpaca Data API with pagination support (Section 4.1 & 4.2).
         """
         if not self.is_configured:
             return []
         import datetime
         now = datetime.datetime.now(datetime.timezone.utc)
-        start_dt = now - datetime.timedelta(days=max(days + 20, 45))
+        start_dt = now - datetime.timedelta(days=max(days, 7))
         start_str = start_dt.strftime("%Y-%m-%dT00:00:00Z")
-        url = f"https://data.alpaca.markets/v2/stocks/{symbol.upper()}/bars?timeframe=1Day&start={start_str}&feed=iex"
+        base_url = (
+            f"https://data.alpaca.markets/v2/stocks/{symbol.upper()}/bars"
+            f"?timeframe={timeframe}&start={start_str}&limit={min(limit, 1000)}&adjustment=split&feed=iex"
+        )
+        bars: List[Dict[str, Any]] = []
+        page_token: Optional[str] = None
+        pages = 0
         try:
-            resp = httpx.get(url, headers=self.headers, timeout=8.0)
-            if resp.status_code == 200:
-                raw_bars = resp.json().get("bars", [])
-                return [
-                    {
+            while pages < 5:
+                url = f"{base_url}&page_token={page_token}" if page_token else base_url
+                resp = httpx.get(url, headers=self.headers, timeout=10.0)
+                if resp.status_code != 200:
+                    break
+                body = resp.json()
+                raw_bars = body.get("bars") or []
+                for b in raw_bars:
+                    bars.append({
                         "open": float(b.get("o", 0.0)),
                         "high": float(b.get("h", 0.0)),
                         "low": float(b.get("l", 0.0)),
                         "close": float(b.get("c", 0.0)),
                         "volume": int(b.get("v", 0)),
                         "vwap": float(b.get("vw", 0.0)),
-                        "timestamp_utc": b.get("t", "")
-                    }
-                    for b in raw_bars
-                ]
+                        "timestamp_utc": b.get("t", ""),
+                        "timeframe": timeframe,
+                        "provider": "alpaca",
+                        "feed": "iex",
+                        "adjustment": "split",
+                    })
+                page_token = body.get("next_page_token")
+                pages += 1
+                if not page_token:
+                    break
         except Exception as e:
             print(f"[AlpacaBroker] get_latest_bars error for {symbol}: {e}")
-        return []
+        return bars

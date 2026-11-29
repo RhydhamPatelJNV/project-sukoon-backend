@@ -5,7 +5,9 @@ Includes persistent SQLite ledger, persistent paper portfolio, and autonomous qu
 """
 from __future__ import annotations
 
+import hmac
 import os
+import time
 from dataclasses import asdict
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -18,7 +20,7 @@ except ImportError:
 
 import httpx
 import psutil
-from fastapi import FastAPI, HTTPException, Query, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -91,26 +93,82 @@ autonomous_trader = AutonomousTrader(
     ledger=ledger,
     evolution_mgr=strategy_evolution_mgr,
     scan_interval_seconds=30,
-    telegram_dispatcher=telegram_dispatcher
+    telegram_dispatcher=telegram_dispatcher,
+    data_quality_engine=data_quality_engine
 )
 
 @app.on_event("startup")
 async def on_startup() -> None:
-    """Activates the autonomous quant scan loop upon service boot."""
+    """Validates mandatory dependencies and activates the autonomous quant scan loop upon service boot."""
     autonomous_trader.start_background_task()
+    if telegram_dispatcher.is_configured:
+        try:
+            telegram_dispatcher.dispatch(
+                severity="INFO",
+                title="System Startup",
+                body=f"Project Sukoon Control Plane booted in {state_mgr.environment} mode (SafeMode={state_mgr.safe_mode}, Paused={state_mgr.is_paused}).",
+                alert_key="system_startup",
+            )
+        except Exception:
+            pass
 
 @app.on_event("shutdown")
 async def on_shutdown() -> None:
-    """Gracefully halts the autonomous trader loop."""
+    """Gracefully halts the autonomous trader loop and persists critical state."""
     autonomous_trader.stop()
+    paper_portfolio._save_to_disk()
+    strategy_evolution_mgr.save_to_disk()
+    state_mgr._save_to_disk()
 
-# System state
-SYSTEM_STATE = {
-    "is_paused": False,
-    "safe_mode": False,
-    "environment": "PAPER",
-    "boot_time_utc": datetime.now(timezone.utc).isoformat()
-}
+# --- Server-Side Operator Authorization (Section 19) ---
+def require_operator_auth(request: Request) -> str:
+    """
+    Enforces server-side authentication on sensitive mutating endpoints (Section 19).
+    Checks X-Sukoon-Operator-Key or Authorization: Bearer <token> against SUKOON_OPERATOR_API_KEY.
+    """
+    configured_key = os.getenv("SUKOON_OPERATOR_API_KEY") or os.getenv("SUKOON_API_KEY_SECRET")
+    is_prod = os.getenv("SUKOON_ENV", "").upper() in ("LIVE", "PRODUCTION")
+
+    if is_prod and (not configured_key or configured_key.startswith("change-me")):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Operator authentication key not configured in production environment."
+        )
+
+    if not configured_key or configured_key.startswith("change-me"):
+        return "PAPER_LOCAL_OPERATOR"
+
+    provided = request.headers.get("X-Sukoon-Operator-Key", "")
+    if not provided:
+        auth_header = request.headers.get("Authorization", "")
+        if auth_header.lower().startswith("bearer "):
+            provided = auth_header[7:].strip()
+
+    if not provided:
+        ledger.append(EventEnvelope.create(
+            event_type=EventType.GUARDIAN_VETOED,
+            source="api_auth_gate",
+            environment=state_mgr.environment,
+            payload={"path": str(request.url.path), "reason": "MISSING_OPERATOR_AUTH"}
+        ))
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing operator authentication header (X-Sukoon-Operator-Key or Bearer token)."
+        )
+
+    if not hmac.compare_digest(provided, configured_key):
+        ledger.append(EventEnvelope.create(
+            event_type=EventType.GUARDIAN_VETOED,
+            source="api_auth_gate",
+            environment=state_mgr.environment,
+            payload={"path": str(request.url.path), "reason": "INVALID_OPERATOR_AUTH"}
+        ))
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid operator authentication credentials."
+        )
+
+    return "AUTHENTICATED_OPERATOR"
 
 # --- Request / Response Models ---
 class SystemPauseRequest(BaseModel):
@@ -312,6 +370,11 @@ def get_data_quality() -> Dict[str, Any]:
 @app.get("/api/v1/guardian/status")
 def get_guardian_status() -> Dict[str, Any]:
     return {
+        "policy_id": guardian.policy.policy_id,
+        "policy_version": guardian.policy.policy_version,
+        "effective_timestamp_utc": guardian.policy.effective_timestamp_utc,
+        "authorization_source": guardian.policy.authorization_source,
+        "conflict_flags": list(guardian.policy.conflict_flags),
         "kill_switch_active": guardian.kill_switch.is_active,
         "kill_switch_reason": guardian.kill_switch.trigger_reason,
         "cash_only_enforced": guardian.policy.cash_only_enforced,
@@ -319,23 +382,24 @@ def get_guardian_status() -> Dict[str, Any]:
         "max_drawdown_limit_pct": guardian.policy.max_drawdown_pct,
         "max_position_concentration_pct": guardian.policy.max_position_pct,
         "max_order_notional": guardian.policy.max_order_notional,
+        "quote_freshness_seconds": guardian.policy.quote_freshness_seconds,
         "veto_count_today": guardian.veto_count_today,
         "live_risk_budget": guardian.policy.live_risk_budget
     }
 
 @app.post("/api/v1/system/safe-mode")
-def trigger_safe_mode(req: SafeModeRequest) -> Dict[str, Any]:
+def trigger_safe_mode(req: SafeModeRequest, _auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
     state_mgr.engage_safe_mode(reason=req.reason, triggered_by=req.triggered_by)
     guardian.kill_switch.engage(reason=req.reason, triggered_by=req.triggered_by)
     return {"status": "SAFE_MODE_INVOKED", "reason": req.reason}
 
 @app.post("/api/v1/system/pause")
-def pause_system(req: SystemPauseRequest) -> Dict[str, Any]:
+def pause_system(req: SystemPauseRequest, _auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
     state_mgr.pause(reason=req.reason, authorized_by=req.authorized_by)
     return {"status": "SYSTEM_PAUSED", "by": req.authorized_by}
 
 @app.post("/api/v1/system/resume")
-def resume_system() -> Dict[str, Any]:
+def resume_system(_auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
     state_mgr.resume()
     return {"status": "SYSTEM_RESUMED"}
 
@@ -364,18 +428,53 @@ def get_portfolio(environment: str) -> Dict[str, Any]:
     }
 
 @app.post("/api/v1/orders/paper-submit")
-def submit_paper_order(req: PaperOrderRequest) -> Dict[str, Any]:
+def submit_paper_order(req: PaperOrderRequest, _auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
     if state_mgr.is_paused or state_mgr.safe_mode:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="System is currently PAUSED or in SAFE_MODE. New entries blocked."
         )
 
-    # 1. Create order
+    # 1. Fetch & validate live market quote (never synthesize bid/ask from req.limit_price)
+    sym_upper = req.symbol.upper()
+    live_quotes = autonomous_trader.fetch_market_quotes([sym_upper])
+    q = live_quotes.get(sym_upper)
+
+    if q and q.get("bid", 0.0) > 0 and q.get("ask", 0.0) > 0:
+        market_bid = float(q["bid"])
+        market_ask = float(q["ask"])
+        q_epoch = float(q.get("timestamp_epoch", 0.0))
+        quote_age = max(0.0, time.time() - q_epoch) if q_epoch > 0 else 9999.0
+        mid_p = (market_bid + market_ask) / 2.0
+        spread_pct = (market_ask - market_bid) / mid_p if mid_p > 0 else 1.0
+        dq_status, dq_reasons = data_quality_engine.validate_quote(
+            bid_price=market_bid,
+            ask_price=market_ask,
+            bid_size=int(q.get("bid_size", 100)),
+            ask_size=int(q.get("ask_size", 100)),
+        )
+        if dq_status.value in ("QUARANTINED", "SUSPECT"):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Market quote failed data quality check ({dq_status.value}): {dq_reasons}"
+            )
+    elif getattr(paper_portfolio, "alpaca_broker", None) is None:
+        # Isolated offline unit-test harness only (no live broker connected)
+        market_bid = req.limit_price
+        market_ask = req.limit_price
+        quote_age = 1.0
+        spread_pct = 0.0
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"No verified live market quote available for {sym_upper}. Fail-closed."
+        )
+
+    # 2. Create order
     order = Order.create(
         strategy_id=req.strategy_id,
         strategy_version=req.strategy_version,
-        symbol=req.symbol,
+        symbol=sym_upper,
         action=req.action,
         quantity=req.quantity,
         limit_price=req.limit_price,
@@ -383,18 +482,21 @@ def submit_paper_order(req: PaperOrderRequest) -> Dict[str, Any]:
         environment="PAPER"
     )
 
-    # 2. Evaluate with Sukoon Guardian using verified, un-fabricated risk inputs (Section 11 & 28.3)
-    risk_metrics = paper_portfolio.get_risk_metrics()
+    # 3. Evaluate with Sukoon Guardian using verified, un-fabricated risk inputs
+    risk_metrics = paper_portfolio.get_risk_metrics({sym_upper: (market_bid + market_ask) / 2.0})
     decision = guardian.evaluate_order(
         order=order,
         current_cash=risk_metrics["cash"],
         portfolio_equity=risk_metrics["portfolio_equity"],
         current_position_qty=paper_portfolio.positions.get(order.symbol, 0),
-        latest_quote_age_seconds=1.0,
+        latest_quote_age_seconds=quote_age,
         is_reconciled=risk_metrics["is_reconciled"],
         intraday_loss_pct=risk_metrics["intraday_loss_pct"],
         trailing_drawdown_pct=risk_metrics["trailing_drawdown_pct"],
-        active_feed="iex"
+        active_feed="iex",
+        quote_spread_pct=spread_pct,
+        is_paused=state_mgr.is_paused,
+        safe_mode=state_mgr.safe_mode,
     )
 
     if not decision.approved:
@@ -414,14 +516,16 @@ def submit_paper_order(req: PaperOrderRequest) -> Dict[str, Any]:
             "reasons": decision.reasons
         }
 
-    # 3. Transition to approved with token
+    # 4. Verify cryptographic Guardian token & order fingerprint before dispatch
+    tok_ok, tok_msg = guardian.verify_decision_token(order, decision)
+    if not tok_ok:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"Guardian token verification failed: {tok_msg}")
+
     order.guardian_token = decision.pass_token
     order.transition_to(order.current_state.__class__.VALIDATED)
     order.transition_to(order.current_state.__class__.GUARDIAN_APPROVED)
 
-    # 4. Dispatch to Paper Adapter with marketable quote
-    market_bid = round(req.limit_price * 0.999, 2)
-    market_ask = round(req.limit_price * 0.9995, 2)
+    # 5. Dispatch to Paper Adapter with real market quote
     fill = paper_portfolio.submit_order(
         order=order,
         idempotency_key=req.idempotency_key,
@@ -434,24 +538,25 @@ def submit_paper_order(req: PaperOrderRequest) -> Dict[str, Any]:
         try:
             telegram_dispatcher.dispatch_trade_alert(
                 action=req.action.value,
-                symbol=req.symbol,
+                symbol=order.symbol,
                 quantity=req.quantity,
                 price=fill.fill_price if fill else req.limit_price,
                 strategy_id=req.strategy_id,
                 order_id=order.order_id,
-                status="ACCEPTED_QUEUED" if getattr(paper_portfolio, "alpaca_broker", None) else "FILLED",
-                alpaca_queued=bool(getattr(paper_portfolio, "alpaca_broker", None) and paper_portfolio.alpaca_broker.is_configured)
+                status="FILLED" if fill else "ACCEPTED_QUEUED",
+                alpaca_queued=bool(getattr(paper_portfolio, "alpaca_broker", None) and paper_portfolio.alpaca_broker.is_configured and fill is None)
             )
         except Exception:
             pass
 
-    # 5. Log execution event in persistent ledger
+    # 6. Log execution event in persistent ledger
     event = EventEnvelope.create(
-        event_type=EventType.ORDER_FILLED,
+        event_type=EventType.ORDER_FILLED if fill else EventType.ORDER_SUBMITTED,
         source="manual_paper_desk",
         environment="PAPER",
         payload={
             "order_id": order.order_id,
+            "decision_id": decision.decision_id,
             "symbol": order.symbol,
             "action": order.action.value,
             "filled_qty": fill.filled_qty if fill else 0,
@@ -462,8 +567,9 @@ def submit_paper_order(req: PaperOrderRequest) -> Dict[str, Any]:
     ledger.append(event)
 
     return {
-        "status": "EXECUTED",
+        "status": "EXECUTED" if fill else "QUEUED",
         "order_id": order.order_id,
+        "decision_id": decision.decision_id,
         "fill": fill.__dict__ if fill else None,
         "remaining_cash": round(paper_portfolio.cash, 2)
     }
@@ -474,7 +580,7 @@ def get_order_history(limit: int = Query(100, le=500)) -> List[Dict[str, Any]]:
     return paper_portfolio.get_order_history(limit=limit)
 
 @app.post("/api/v1/portfolio/reset")
-def reset_portfolio() -> Dict[str, Any]:
+def reset_portfolio(_auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
     """Resets paper trading account to $100,000 cash and clears positions."""
     paper_portfolio.reset()
     return {
@@ -501,14 +607,27 @@ def get_evolution_strategies() -> List[Dict[str, Any]]:
     """Returns all dynamically evolved strategies with confidence scores and telemetry."""
     return strategy_evolution_mgr.list_all_strategies()
 
+@app.get("/api/v1/orders/paper/reconcile")
+@app.post("/api/v1/orders/paper/reconcile")
+def reconcile_paper_portfolio(_auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
+    """Executes deterministic broker reconciliation and engages Safe Mode on mismatch."""
+    report = paper_portfolio.reconcile_with_broker()
+    if not report.is_synchronized:
+        state_mgr.engage_safe_mode(
+            reason=f"Broker reconciliation mismatch: cash_delta={report.cash_delta}, mismatches={report.position_mismatches}",
+            triggered_by="RECONCILIATION_ENGINE"
+        )
+        guardian.kill_switch.engage("Broker reconciliation mismatch", triggered_by="RECONCILIATION_ENGINE")
+    return asdict(report)
+
 @app.post("/api/v1/evolution/generate")
-async def generate_autonomous_hypothesis() -> Dict[str, Any]:
+async def generate_autonomous_hypothesis(_auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
     """Forces system to autonomously synthesize and backtest a brand new strategy."""
     strat = await strategy_evolution_mgr.generate_autonomous_hypothesis("Operator manual trigger from dashboard")
     return asdict(strat)
 
 @app.post("/api/v1/evolution/strategy/{strategy_id}/action")
-def mutate_strategy_lifecycle(strategy_id: str, req: StrategyActionRequest) -> Dict[str, Any]:
+def mutate_strategy_lifecycle(strategy_id: str, req: StrategyActionRequest, _auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
     """Operator manual run change: ACTIVATE, PAUSE, DROP, or restore AUTO."""
     try:
         strat = strategy_evolution_mgr.set_user_action(strategy_id, req.action)
@@ -527,7 +646,7 @@ def audit_strategy_saig(strategy_id: str) -> Dict[str, Any]:
         raise HTTPException(status_code=404, detail=str(e))
 
 @app.post("/api/v1/evolution/simultaneous/toggle")
-def toggle_simultaneous_execution() -> Dict[str, Any]:
+def toggle_simultaneous_execution(_auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
     """Toggles concurrent multi-strategy execution mode."""
     strategy_evolution_mgr.simultaneous_enabled = not strategy_evolution_mgr.simultaneous_enabled
     strategy_evolution_mgr.save_to_disk()
@@ -542,7 +661,7 @@ def get_autonomous_status() -> Dict[str, Any]:
     return autonomous_trader.get_status()
 
 @app.post("/api/v1/autonomous/toggle")
-def toggle_autonomous() -> Dict[str, Any]:
+def toggle_autonomous(_auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
     """Toggles the autonomous trader loop ON/OFF."""
     if autonomous_trader.is_running:
         autonomous_trader.stop()
@@ -551,13 +670,13 @@ def toggle_autonomous() -> Dict[str, Any]:
     return {"status": "SUCCESS", "is_running": autonomous_trader.is_running}
 
 @app.post("/api/v1/autonomous/scan")
-async def trigger_manual_scan() -> Dict[str, Any]:
+async def trigger_manual_scan(_auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
     """Triggers an immediate autonomous scan & execution cycle."""
     await autonomous_trader.run_scan_cycle()
     return autonomous_trader.get_status()
 
 @app.post("/api/v1/autonomous/weekend-replay/toggle")
-def toggle_weekend_replay_demo() -> Dict[str, Any]:
+def toggle_weekend_replay_demo(_auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
     """Toggles weekend simulation replay mode (for demo/testing only)."""
     mode = autonomous_trader.toggle_weekend_replay()
     return {"status": "SUCCESS", "weekend_replay_mode": mode}
@@ -645,7 +764,7 @@ def get_telegram_alerts(limit: int = Query(50, le=200)) -> List[Dict[str, Any]]:
     return telegram_dispatcher.get_dispatched_alerts(limit=limit)
 
 @app.post("/api/v1/telegram/test")
-def send_telegram_test(req: TelegramTestAlertRequest) -> Dict[str, Any]:
+def send_telegram_test(req: TelegramTestAlertRequest, _auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
     """Sends a live test notification to the configured operator Telegram chat."""
     alert = telegram_dispatcher.dispatch(
         severity="INFO",

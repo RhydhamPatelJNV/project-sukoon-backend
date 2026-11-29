@@ -1,6 +1,8 @@
 import os
 import sys
+import time
 import unittest
+from unittest.mock import patch
 from starlette.testclient import TestClient
 
 backend_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -64,7 +66,11 @@ class TestFastApiEndpoints(unittest.TestCase):
             "order_type": "LIMIT",
             "idempotency_key": "api-test-key-101"
         }
-        res = self.client.post("/api/v1/orders/paper-submit", json=order_payload)
+        op_key = os.getenv("SUKOON_OPERATOR_API_KEY") or os.getenv("SUKOON_API_KEY_SECRET", "")
+        headers = {"X-Sukoon-Operator-Key": op_key} if op_key else {}
+        mock_quote = {"SPY": {"bid": 499.9, "ask": 500.0, "mid": 499.95, "bid_size": 100, "ask_size": 100, "timestamp_epoch": time.time(), "feed": "iex"}}
+        with patch("sukoon.api.main.autonomous_trader.fetch_market_quotes", return_value=mock_quote):
+            res = self.client.post("/api/v1/orders/paper-submit", json=order_payload, headers=headers)
         self.assertEqual(res.status_code, 200)
         data = res.json()
         self.assertEqual(data["status"], "EXECUTED")

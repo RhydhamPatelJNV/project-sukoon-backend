@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import collections
 import os
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Deque, Dict, List, Optional
@@ -63,6 +64,21 @@ class TelegramAlertDispatcher:
         self.chat_id = chat_id or os.getenv("TELEGRAM_CHAT_ID", "")
         self._sent_alerts: List[AlertMessage] = []
         self._offline_queue: Deque[AlertMessage] = collections.deque(maxlen=100)
+        self._last_alert_by_key: Dict[str, float] = {}
+        self.delivered_count: int = 0
+        self.failed_count: int = 0
+        self.suppressed_count: int = 0
+
+    def validate_startup_config(self) -> Dict[str, Any]:
+        """Validates mandatory Telegram notification readiness (Section 20)."""
+        return {
+            "configured": self.is_configured,
+            "has_token": bool(self.bot_token and not self.bot_token.startswith("change-me")),
+            "has_chat_id": bool(self.chat_id and not self.chat_id.startswith("change-me")),
+            "delivered_count": self.delivered_count,
+            "failed_count": self.failed_count,
+            "suppressed_count": self.suppressed_count,
+        }
 
     @property
     def is_configured(self) -> bool:
@@ -70,13 +86,33 @@ class TelegramAlertDispatcher:
             return True
         return bool(self.bot_token and self.chat_id and not self.bot_token.startswith("change-me"))
 
-    def dispatch(self, severity: str, title: str, body: str) -> AlertMessage:
-        """Dispatches real alert message via Telegram Bot API."""
+    def dispatch(
+        self,
+        severity: str,
+        title: str,
+        body: str,
+        alert_key: Optional[str] = None,
+        cooldown_seconds: float = 60.0,
+    ) -> AlertMessage:
+        """Dispatches real alert message via Telegram Bot API with duplicate storm suppression."""
         now_str = datetime.now(timezone.utc).isoformat()
-        dispatched = False
-
-        # Format emoji icons based on severity
+        now_epoch = time.time()
         severity_clean = severity.upper()
+
+        if alert_key:
+            last_t = self._last_alert_by_key.get(alert_key, 0.0)
+            if (now_epoch - last_t) < cooldown_seconds:
+                self.suppressed_count += 1
+                return AlertMessage(
+                    severity=severity_clean,
+                    title=title,
+                    body=body,
+                    timestamp_utc=now_str,
+                    telegram_dispatched=False,
+                )
+            self._last_alert_by_key[alert_key] = now_epoch
+
+        dispatched = False
         emoji = "ℹ️"
         if "CRITICAL" in severity_clean or "P0" in severity_clean:
             emoji = "🚨"
@@ -110,6 +146,11 @@ class TelegramAlertDispatcher:
                 print(f"[TelegramDispatcher] Notice: Live Telegram dispatch error: {e}")
         elif self.mock_mode:
             dispatched = True
+
+        if dispatched:
+            self.delivered_count += 1
+        else:
+            self.failed_count += 1
 
         msg = AlertMessage(
             severity=severity_clean,

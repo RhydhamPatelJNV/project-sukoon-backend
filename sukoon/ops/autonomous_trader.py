@@ -18,6 +18,9 @@ import httpx
 from sukoon.core.clock import USMarketCalendar
 from sukoon.core.events import EventEnvelope, EventType
 from sukoon.core.ledger import EventLedger
+from sukoon.data.market_data import TimeframeBarPipeline
+from sukoon.data.quality import DataQualityEngine, DataQualityStatus
+from sukoon.data.symbols import SymbolMaster
 from sukoon.evolution.strategy_manager import StrategyEvolutionManager, StrategyLifecycle
 from sukoon.guardian.engine import SukoonGuardianEngine
 from sukoon.orders.models import Order, OrderAction, OrderState, OrderType
@@ -34,7 +37,8 @@ class AutonomousTrader:
         ledger: EventLedger,
         evolution_mgr: StrategyEvolutionManager,
         scan_interval_seconds: int = 30,
-        telegram_dispatcher: Optional[Any] = None
+        telegram_dispatcher: Optional[Any] = None,
+        data_quality_engine: Optional[DataQualityEngine] = None,
     ) -> None:
         self.portfolio = portfolio
         self.guardian = guardian
@@ -42,7 +46,10 @@ class AutonomousTrader:
         self.evolution_mgr = evolution_mgr
         self.scan_interval_seconds = scan_interval_seconds
         self.telegram_dispatcher = telegram_dispatcher
-        
+        self.data_quality_engine = data_quality_engine or DataQualityEngine()
+        self.bar_pipeline = TimeframeBarPipeline(quality_engine=self.data_quality_engine)
+        self.symbol_master = getattr(guardian, "symbol_master", SymbolMaster())
+
         self.is_running = True
         self.weekend_replay_mode = False  # Strict real-world US market calendar enforcement by default
         self.total_scans = 0
@@ -52,20 +59,8 @@ class AutonomousTrader:
         self.recent_logs: List[Dict[str, Any]] = []
         self._task: Optional[asyncio.Task] = None
 
-        # Base market tracking prices (seeded with real NYSE/NASDAQ reference closes)
-        self._price_state: Dict[str, float] = {
-            "SPY": 591.40,
-            "QQQ": 512.20,
-            "AAPL": 228.80,
-            "MSFT": 423.50,
-            "NVDA": 141.60
-        }
-        # Price history for technical indicators (symbol -> list of close prices)
-        self._price_history: Dict[str, List[float]] = {
-            sym: [price for _ in range(30)]
-            for sym, price in self._price_state.items()
-        }
-        self._history_initialized = False
+        # Track latest verified market prices (no synthetic history fabrication)
+        self._price_state: Dict[str, float] = {}
 
     def log(self, level: str, message: str, details: Optional[Dict[str, Any]] = None) -> None:
         """Appends to rolling telemetry logs."""
@@ -79,78 +74,76 @@ class AutonomousTrader:
         if len(self.recent_logs) > 100:
             self.recent_logs.pop(0)
 
-    def init_real_price_history(self) -> None:
-        """Loads genuine historical daily bars from Alpaca Data API (Section 6 & 28.1)."""
-        broker = getattr(self.portfolio, "alpaca_broker", None)
-        if not broker or not getattr(broker, "is_configured", False):
-            return
-        for sym in list(self._price_state.keys()):
-            try:
-                bars = broker.get_latest_bars(sym, days=30)
-                if bars and len(bars) >= 15:
-                    closes = [b["close"] for b in bars]
-                    self._price_history[sym] = closes
-                    self._price_state[sym] = closes[-1]
-            except Exception as e:
-                self.log("WARNING", f"Could not load historical bars for {sym}: {e}")
-        self._history_initialized = True
-
     def fetch_market_quotes(self, symbols: Optional[List[str]] = None) -> Dict[str, Dict[str, Any]]:
         """
-        Fetches genuine, un-fabricated market quotes from Alpaca Market Data or Finnhub (Section 6 & 28.1).
-        Synthetic data is NEVER used in production decision paths.
+        Fetches genuine, un-fabricated market quotes from Alpaca Market Data or Finnhub (Section 4.3 & 4.4).
+        Validates every quote through DataQualityEngine. Synthetic data is NEVER used in production.
         """
-        if not self._history_initialized:
-            self.init_real_price_history()
-
-        syms = symbols or list(self._price_state.keys())
+        if symbols is not None:
+            syms = [s.upper() for s in symbols]
+        else:
+            syms = [s["symbol"] for s in self.symbol_master.list_active_symbols()]
         quotes: Dict[str, Dict[str, Any]] = {}
         broker = getattr(self.portfolio, "alpaca_broker", None)
 
         for sym in syms:
             q = None
-            # 1. Fetch live quote from Alpaca Data API
+            t0 = time.time()
+            # 1. Fetch live quote from Alpaca Data API (IEX NBBO)
             if broker and getattr(broker, "is_configured", False):
                 try:
                     q = broker.get_latest_quote(sym)
                 except Exception:
                     q = None
 
-            # 2. Finnhub quote fallback
-            if not q or q.get("mid", 0) <= 0:
-                finnhub_key = os.getenv("FINNHUB_API_KEY", "")
-                if finnhub_key and not finnhub_key.startswith("change-me"):
-                    try:
-                        url = f"https://finnhub.io/api/v1/quote?symbol={sym}&token={finnhub_key}"
-                        with httpx.Client(timeout=4.0) as client:
-                            resp = client.get(url)
-                            if resp.status_code == 200:
-                                d = resp.json()
-                                c = float(d.get("c", 0.0))
-                                if c > 0:
-                                    q = {
-                                        "symbol": sym,
-                                        "bid": round(c * 0.9998, 2),
-                                        "ask": round(c * 1.0002, 2),
-                                        "mid": c,
-                                        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-                                        "timestamp_epoch": time.time(),
-                                        "feed": "finnhub"
-                                    }
-                    except Exception:
-                        pass
-
-            if q and q.get("mid", 0) > 0:
-                quotes[sym] = q
-                self._price_state[sym] = q["mid"]
-                if sym not in self._price_history:
-                    self._price_history[sym] = [q["mid"]]
+            if q and q.get("bid", 0.0) > 0 and q.get("ask", 0.0) > 0:
+                self.data_quality_engine.record_latency((time.time() - t0) * 1000.0)
+                dq_status, dq_reasons = self.data_quality_engine.validate_quote(
+                    bid_price=float(q["bid"]),
+                    ask_price=float(q["ask"]),
+                    bid_size=int(q.get("bid_size", 0)),
+                    ask_size=int(q.get("ask_size", 0)),
+                    prev_close=self._price_state.get(sym),
+                )
+                q["quality_status"] = dq_status.value
+                q["quality_reasons"] = dq_reasons
+                if dq_status == DataQualityStatus.VALIDATED:
+                    quotes[sym] = q
+                    self._price_state[sym] = q["mid"]
                 else:
-                    self._price_history[sym].append(q["mid"])
-                    if len(self._price_history[sym]) > 60:
-                        self._price_history[sym].pop(0)
-            elif self.weekend_replay_mode:
-                # Explicit operator demo replay mode only
+                    self.log("WARNING", f"Quote for {sym} failed quality gate ({dq_status.value}): {dq_reasons}")
+                continue
+
+            # 2. Finnhub last-trade fallback (for valuation/research only — no fabricated bid/ask)
+            finnhub_key = os.getenv("FINNHUB_API_KEY", "")
+            if finnhub_key and not finnhub_key.startswith("change-me"):
+                try:
+                    url = f"https://finnhub.io/api/v1/quote?symbol={sym}&token={finnhub_key}"
+                    with httpx.Client(timeout=4.0) as client:
+                        resp = client.get(url)
+                        if resp.status_code == 200:
+                            d = resp.json()
+                            c = float(d.get("c", 0.0))
+                            t_epoch = float(d.get("t", 0.0))
+                            if c > 0 and t_epoch > 0:
+                                q = {
+                                    "symbol": sym,
+                                    "bid": 0.0,
+                                    "ask": 0.0,
+                                    "mid": c,
+                                    "timestamp_utc": datetime.fromtimestamp(t_epoch, tz=timezone.utc).isoformat(),
+                                    "timestamp_epoch": t_epoch,
+                                    "feed": "finnhub_last_only",
+                                    "provider": "finnhub",
+                                    "quality_status": DataQualityStatus.VALIDATED.value,
+                                }
+                                quotes[sym] = q
+                                self._price_state[sym] = c
+                                continue
+                except Exception:
+                    pass
+
+            if self.weekend_replay_mode:
                 base = self._price_state.get(sym, 100.0)
                 quotes[sym] = {
                     "symbol": sym,
@@ -159,7 +152,8 @@ class AutonomousTrader:
                     "mid": base,
                     "timestamp_utc": datetime.now(timezone.utc).isoformat(),
                     "timestamp_epoch": time.time(),
-                    "feed": "REPLAY_DEMO"
+                    "feed": "REPLAY_DEMO",
+                    "quality_status": DataQualityStatus.VALIDATED.value,
                 }
             else:
                 self.log("WARNING", f"No verified market data for {sym}. Fail-closed: excluded from cycle.")
@@ -241,17 +235,16 @@ class AutonomousTrader:
         self.last_scan_utc = now_str
         quotes = self.fetch_market_quotes()
 
-        # Check market calendar status
+        # Check market calendar status (Section 5: separate research availability from order eligibility)
         mkt_status = USMarketCalendar.current_status()
         is_rth = mkt_status.get("is_regular_market_open", False)
         market_phase = mkt_status.get("market_phase", "WEEKEND_CLOSED")
         ist_time = mkt_status.get("indian_standard_time", "")
         us_time = mkt_status.get("us_eastern_time", "")
+        research_allowed = market_phase in ("REGULAR_MARKET_OPEN", "PRE_MARKET", "AFTER_HOURS") or self.weekend_replay_mode
+        order_submission_allowed = is_rth or self.weekend_replay_mode
 
-        # STRICT US MARKET CALENDAR GATE:
-        # On weekends (Saturday/Sunday) and outside RTH, US Equities are CLOSED!
-        # Do NOT execute market trades on a closed market unless operator explicitly enabled weekend replay demo.
-        if not is_rth and not self.weekend_replay_mode:
+        if not research_allowed:
             self.last_signal = {
                 "symbol": "MARKET_CLOSED",
                 "action": "WEEKEND_STANDBY",
@@ -259,14 +252,14 @@ class AutonomousTrader:
                 "strategy_name": "Weekend Statistical Research & Replay Incubator",
                 "price": 0.0,
                 "quantity": 0,
-                "reason": f"US Markets Closed ({market_phase}). NYSE/NASDAQ reopens Monday 09:30 ET ({mkt_status.get('regular_hours_ist')}). Zero live orders executed on weekends.",
+                "reason": f"US Markets Closed ({market_phase}). NYSE/NASDAQ reopens Monday 09:30 ET ({mkt_status.get('regular_hours_ist')}). Zero live orders executed when closed.",
                 "rsi": 50.0,
                 "confidence_score": 100.0,
                 "timestamp_utc": now_str
             }
             self.log(
                 "INFO",
-                f"WEEKEND MARKET STANDBY: US Markets closed ({market_phase}). Zero live orders permitted. Running weekend incubation research. Next session: Monday 09:30 ET.",
+                f"MARKET STANDBY: US Markets closed ({market_phase}). Zero live orders permitted. Next session: Monday 09:30 ET.",
                 {"market_phase": market_phase, "us_time": us_time, "ist_time": ist_time}
             )
             return
@@ -283,11 +276,12 @@ class AutonomousTrader:
         self.log(
             "INFO",
             f"Scanning universe {list(quotes.keys())} across {len(active_strats)} active strategies "
-            f"(Simultaneous: {self.evolution_mgr.simultaneous_enabled}) - Phase: {mkt_status.get('trading_phase', 'UNKNOWN')}",
+            f"(Simultaneous: {self.evolution_mgr.simultaneous_enabled}, Phase: {market_phase}, OrderExec: {order_submission_allowed})",
             {"total_scans": self.total_scans, "active_strategies": [s.strategy_id for s in active_strats]}
         )
 
         executed_this_cycle = 0
+        broker = getattr(self.portfolio, "alpaca_broker", None)
 
         # 2. Evaluate each strategy simultaneously
         for strat in active_strats:
@@ -306,7 +300,14 @@ class AutonomousTrader:
                     continue
 
                 q = quotes[sym]
-                history = self._price_history.get(sym, [])
+                # Fetch genuine completed candles matching strategy timeframe (Section 4.1)
+                bars = self.bar_pipeline.get_completed_bars(
+                    broker=broker,
+                    symbol=sym,
+                    timeframe=strat.timeframe,
+                    days=30,
+                )
+                history = [b["close"] for b in bars]
                 if len(history) < 15:
                     continue
 
@@ -375,6 +376,21 @@ class AutonomousTrader:
                     "timestamp_utc": now_str
                 }
 
+                if not order_submission_allowed:
+                    self.log(
+                        "INFO",
+                        f"EXTENDED-HOURS RESEARCH SIGNAL: {action.value} {qty} {sym} @ ${current_price:.2f} [{strat.name}] - Order execution deferred to Regular Trading Hours.",
+                        {"strategy_id": strat.strategy_id, "phase": market_phase}
+                    )
+                    continue
+
+                if q.get("bid", 0.0) <= 0 or q.get("ask", 0.0) <= 0:
+                    self.log(
+                        "WARNING",
+                        f"Skipping order submission for {sym}: NBBO bid/ask unavailable (feed={q.get('feed')}).",
+                    )
+                    continue
+
                 # AI quantitative rationale
                 ai_rationale = await self._query_groq_rationale(
                     sym, action.value, current_price, rsi, reason, strat.name, strat.confidence_score
@@ -393,10 +409,11 @@ class AutonomousTrader:
                     environment="PAPER"
                 )
 
-                # Guardian Risk Clearance with Real, Verified Risk Inputs (Section 11 & 28.3)
+                # Guardian Risk Clearance with Real, Verified Risk Inputs
                 risk_metrics = self.portfolio.get_risk_metrics({s: q_item["mid"] for s, q_item in quotes.items()})
-                q_epoch = q.get("timestamp_epoch", 0.0)
-                quote_age = max(0.1, time.time() - q_epoch) if q_epoch > 0 else 1.0
+                q_epoch = float(q.get("timestamp_epoch", 0.0))
+                quote_age = max(0.0, time.time() - q_epoch) if q_epoch > 0 else 9999.0
+                spread_pct = (q["ask"] - q["bid"]) / q["mid"] if q["mid"] > 0 else 1.0
 
                 decision = self.guardian.evaluate_order(
                     order=order,
@@ -407,7 +424,8 @@ class AutonomousTrader:
                     is_reconciled=risk_metrics["is_reconciled"],
                     intraday_loss_pct=risk_metrics["intraday_loss_pct"],
                     trailing_drawdown_pct=risk_metrics["trailing_drawdown_pct"],
-                    active_feed="iex"
+                    active_feed="iex",
+                    quote_spread_pct=spread_pct,
                 )
 
                 if not decision.approved:
@@ -428,11 +446,17 @@ class AutonomousTrader:
                             pass
                     continue
 
+                tok_ok, tok_msg = self.guardian.verify_decision_token(order, decision)
+                if not tok_ok:
+                    self.log("ERROR", f"Guardian token verification failed for {sym}: {tok_msg}")
+                    continue
+
                 order.guardian_token = decision.pass_token
                 order.transition_to(OrderState.VALIDATED, "Pre-trade risk approved")
                 order.transition_to(OrderState.GUARDIAN_APPROVED, f"Guardian Token: {decision.pass_token[:8]}")
 
-                idempotency_key = f"auto-{order.order_id}-{int(time.time())}"
+                # Deterministic order-intent idempotency key per 60s scan bucket
+                idempotency_key = f"auto-{strat.strategy_id}-{sym}-{action.value}-{int(time.time() // 60)}"
                 fill = self.portfolio.submit_order(
                     order=order,
                     idempotency_key=idempotency_key,
