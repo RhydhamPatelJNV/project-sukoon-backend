@@ -1,0 +1,11 @@
+{
+  "name": "project-sukoon-backend",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "convex:deploy": "convex deploy --prod"
+  },
+  "devDependencies": {
+    "convex": "^1.51.0"
+  }
+}

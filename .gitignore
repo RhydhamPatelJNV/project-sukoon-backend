@@ -26,3 +26,8 @@ __pycache__/
 htmlcov/
 venv/
 .venv/
+
+# Node / Convex
+node_modules/
+package-lock.json
+convex/_generated/
