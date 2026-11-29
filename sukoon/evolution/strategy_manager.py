@@ -294,6 +294,20 @@ class StrategyEvolutionManager:
     def _load_from_db(self) -> None:
         if not self.ledger:
             return
+        # Convex backend: load strategy lifecycle state from durable Convex store.
+        if getattr(self.ledger, "backend_type", "sqlite") == "convex" and self.ledger.convex is not None:
+            try:
+                rows = self.ledger.convex.list_strategy_lifecycles()
+                for row in rows:
+                    try:
+                        payload = json.loads(row["payload_json"])
+                        self.strategies[payload["strategy_id"]] = self._deserialize_strategy(payload)
+                    except Exception:
+                        pass
+            except Exception as e:
+                print(f"[StrategyEvolution] Warning: Convex _load_from_db failed: {e}")
+            return
+        # SQLite backend.
         conn = self.ledger._get_connection()
         try:
             rows = conn.execute("SELECT payload_json FROM strategy_lifecycle_state").fetchall()
@@ -320,25 +334,38 @@ class StrategyEvolutionManager:
 
     def save_to_disk(self) -> None:
         if self.ledger is not None:
-            try:
-                now_str = datetime.now(timezone.utc).isoformat()
-                with self.ledger.begin_immediate() as conn:
-                    for s in self.strategies.values():
-                        conn.execute(
-                            """
-                            INSERT INTO strategy_lifecycle_state (
-                                strategy_id, lifecycle, confidence_score, payload_json, updated_at_utc
-                            ) VALUES (?, ?, ?, ?, ?)
-                            ON CONFLICT(strategy_id) DO UPDATE SET
-                                lifecycle = excluded.lifecycle,
-                                confidence_score = excluded.confidence_score,
-                                payload_json = excluded.payload_json,
-                                updated_at_utc = excluded.updated_at_utc
-                            """,
-                            (s.strategy_id, s.lifecycle.value, float(s.confidence_score), json.dumps(asdict(s), sort_keys=True), now_str),
+            now_str = datetime.now(timezone.utc).isoformat()
+            # Convex backend: upsert each strategy lifecycle record.
+            if getattr(self.ledger, "backend_type", "sqlite") == "convex" and self.ledger.convex is not None:
+                for s in self.strategies.values():
+                    try:
+                        self.ledger.convex.upsert_strategy_lifecycle(
+                            strategy_id=s.strategy_id,
+                            lifecycle=s.lifecycle.value,
+                            payload_json=json.dumps(asdict(s), sort_keys=True),
+                            updated_at_utc=now_str,
                         )
-            except Exception as e:
-                print(f"[StrategyEvolution] Warning: failed to persist strategies to DB: {e}")
+                    except Exception as e:
+                        print(f"[StrategyEvolution] Warning: Convex upsert lifecycle failed for {s.strategy_id}: {e}")
+            else:
+                try:
+                    with self.ledger.begin_immediate() as conn:
+                        for s in self.strategies.values():
+                            conn.execute(
+                                """
+                                INSERT INTO strategy_lifecycle_state (
+                                    strategy_id, lifecycle, confidence_score, payload_json, updated_at_utc
+                                ) VALUES (?, ?, ?, ?, ?)
+                                ON CONFLICT(strategy_id) DO UPDATE SET
+                                    lifecycle = excluded.lifecycle,
+                                    confidence_score = excluded.confidence_score,
+                                    payload_json = excluded.payload_json,
+                                    updated_at_utc = excluded.updated_at_utc
+                                """,
+                                (s.strategy_id, s.lifecycle.value, float(s.confidence_score), json.dumps(asdict(s), sort_keys=True), now_str),
+                            )
+                except Exception as e:
+                    print(f"[StrategyEvolution] Warning: failed to persist strategies to DB: {e}")
         if not self.persistence_path:
             return
         try:
@@ -941,16 +968,31 @@ class StrategyEvolutionManager:
         self.reviews[strategy_id] = reviews
 
         if self.ledger is not None:
-            with self.ledger.begin_immediate() as conn:
-                for rv in reviews:
-                    conn.execute(
-                        """
-                        INSERT INTO strategy_reviews (
-                            review_id, strategy_id, specialist_id, verdict, confidence, payload_json, created_at_utc
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (rv["review_id"], strategy_id, rv["specialist_id"], rv["verdict"], float(strat.confidence_score), json.dumps(rv, sort_keys=True), now_str),
-                    )
+            # Convex backend.
+            if getattr(self.ledger, "backend_type", "sqlite") == "convex" and self.ledger.convex is not None:
+                try:
+                    self.ledger.convex.save_strategy_reviews([{
+                        "review_id": rv["review_id"],
+                        "strategy_id": strategy_id,
+                        "specialist_id": rv["specialist_id"],
+                        "verdict": rv["verdict"],
+                        "confidence": float(strat.confidence_score),
+                        "payload_json": json.dumps(rv, sort_keys=True),
+                        "created_at_utc": now_str,
+                    } for rv in reviews])
+                except Exception as e:
+                    print(f"[StrategyEvolution] Warning: Convex save_strategy_reviews failed: {e}")
+            else:
+                with self.ledger.begin_immediate() as conn:
+                    for rv in reviews:
+                        conn.execute(
+                            """
+                            INSERT INTO strategy_reviews (
+                                review_id, strategy_id, specialist_id, verdict, confidence, payload_json, created_at_utc
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (rv["review_id"], strategy_id, rv["specialist_id"], rv["verdict"], float(strat.confidence_score), json.dumps(rv, sort_keys=True), now_str),
+                        )
 
         return {
             "strategy_id": strategy_id,
@@ -966,6 +1008,24 @@ class StrategyEvolutionManager:
     def _persist_failed_review(self, strategy_id: str, reason: str, now_str: str) -> None:
         if self.ledger is None:
             return
+        review_id = f"rev-fail-{uuid.uuid4().hex[:10]}"
+        payload = json.dumps({"reason": reason}, sort_keys=True)
+        # Convex backend.
+        if getattr(self.ledger, "backend_type", "sqlite") == "convex" and self.ledger.convex is not None:
+            try:
+                self.ledger.convex.save_strategy_reviews([{
+                    "review_id": review_id,
+                    "strategy_id": strategy_id,
+                    "specialist_id": "SYSTEM",
+                    "verdict": "REVIEW_BLOCKED",
+                    "confidence": 0.0,
+                    "payload_json": payload,
+                    "created_at_utc": now_str,
+                }])
+            except Exception:
+                pass
+            return
+        # SQLite backend.
         try:
             with self.ledger.begin_immediate() as conn:
                 conn.execute(
@@ -974,7 +1034,7 @@ class StrategyEvolutionManager:
                         review_id, strategy_id, specialist_id, verdict, confidence, payload_json, created_at_utc
                     ) VALUES (?, ?, 'SYSTEM', 'REVIEW_BLOCKED', 0.0, ?, ?)
                     """,
-                    (f"rev-fail-{uuid.uuid4().hex[:10]}", strategy_id, json.dumps({"reason": reason}, sort_keys=True), now_str),
+                    (review_id, strategy_id, payload, now_str),
                 )
         except Exception:
             pass
@@ -1025,11 +1085,12 @@ class StrategyEvolutionManager:
         self.competitions.append(comp)
         if self.ledger is not None:
             try:
-                with self.ledger.begin_immediate() as conn:
-                    conn.execute(
-                        "INSERT INTO strategy_competitions (competition_id, payload_json, created_at_utc) VALUES (?, ?, ?)",
-                        (comp["competition_id"], json.dumps(comp, sort_keys=True), comp["evaluated_at_utc"]),
-                    )
+                if getattr(self.ledger, "backend_type", "sqlite") != "convex":
+                    with self.ledger.begin_immediate() as conn:
+                        conn.execute(
+                            "INSERT INTO strategy_competitions (competition_id, payload_json, created_at_utc) VALUES (?, ?, ?)",
+                            (comp["competition_id"], json.dumps(comp, sort_keys=True), comp["evaluated_at_utc"]),
+                        )
             except Exception:
                 pass
         return comp
@@ -1294,45 +1355,73 @@ class StrategyEvolutionManager:
 
         if self.ledger is not None:
             holdout_key = f"{strategy_id}:{holdout_win.get('start_utc', '')}:{holdout_win.get('end_utc', '')}"
-            with self.ledger.begin_immediate() as conn:
-                if holdout_win.get("start_utc") and holdout_win.get("end_utc"):
-                    ch_row = conn.execute(
-                        "SELECT parameter_hash, strategy_version FROM consumed_holdouts WHERE holdout_key = ?",
-                        (holdout_key,),
-                    ).fetchone()
-                    if ch_row is not None:
+            # Convex backend: atomic holdout check + qualification persist via governance mutation.
+            if getattr(self.ledger, "backend_type", "sqlite") == "convex" and self.ledger.convex is not None:
+                try:
+                    result = self.ledger.convex.save_qualification_and_consume_holdout(
+                        qualification_id=qual_id,
+                        strategy_id=strategy_id,
+                        strategy_version=strat.version,
+                        parameter_hash=param_hash,
+                        experiment_id=exp_id,
+                        backtest_config_hash=bt_cfg_hash,
+                        code_version=code_version,
+                        decision=decision,
+                        payload_json=json.dumps(record, sort_keys=True),
+                        evaluated_at_utc=now_str,
+                        attempt_id=f"att-{uuid.uuid4().hex[:12]}",
+                        holdout_key=holdout_key if (holdout_win.get("start_utc") and holdout_win.get("end_utc")) else None,
+                    )
+                    if result.get("holdout_conflict"):
                         failed_gates.append("HOLDOUT_ALREADY_CONSUMED")
                         qualified = False
                         decision = "FAIL"
                         record["qualified"] = False
                         record["decision"] = "FAIL"
                         record["failed_gates"] = failed_gates
-                    else:
-                        conn.execute(
-                            """
-                            INSERT OR IGNORE INTO consumed_holdouts (holdout_key, strategy_id, strategy_version, parameter_hash, consumed_at_utc)
-                            VALUES (?, ?, ?, ?, ?)
-                            """,
-                            (holdout_key, strategy_id, strat.version, param_hash, now_str),
-                        )
+                except Exception as e:
+                    print(f"[StrategyEvolution] Warning: Convex qualification persist failed: {e}")
+            else:
+                # SQLite backend.
+                with self.ledger.begin_immediate() as conn:
+                    if holdout_win.get("start_utc") and holdout_win.get("end_utc"):
+                        ch_row = conn.execute(
+                            "SELECT parameter_hash, strategy_version FROM consumed_holdouts WHERE holdout_key = ?",
+                            (holdout_key,),
+                        ).fetchone()
+                        if ch_row is not None:
+                            failed_gates.append("HOLDOUT_ALREADY_CONSUMED")
+                            qualified = False
+                            decision = "FAIL"
+                            record["qualified"] = False
+                            record["decision"] = "FAIL"
+                            record["failed_gates"] = failed_gates
+                        else:
+                            conn.execute(
+                                """
+                                INSERT OR IGNORE INTO consumed_holdouts (holdout_key, strategy_id, strategy_version, parameter_hash, consumed_at_utc)
+                                VALUES (?, ?, ?, ?, ?)
+                                """,
+                                (holdout_key, strategy_id, strat.version, param_hash, now_str),
+                            )
 
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO qualification_records (
-                        qualification_id, strategy_id, strategy_version, parameter_hash,
-                        experiment_id, backtest_config_hash, code_version, decision, payload_json, evaluated_at_utc
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (qual_id, strategy_id, strat.version, param_hash, exp_id, bt_cfg_hash, code_version, decision, json.dumps(record, sort_keys=True), now_str),
-                )
-                conn.execute(
-                    """
-                    INSERT INTO evaluation_attempts (
-                        attempt_id, experiment_id, strategy_id, strategy_version, outcome, payload_json, created_at_utc
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (f"att-{uuid.uuid4().hex[:12]}", exp_id, strategy_id, strat.version, decision, json.dumps(record, sort_keys=True), now_str),
-                )
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO qualification_records (
+                            qualification_id, strategy_id, strategy_version, parameter_hash,
+                            experiment_id, backtest_config_hash, code_version, decision, payload_json, evaluated_at_utc
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (qual_id, strategy_id, strat.version, param_hash, exp_id, bt_cfg_hash, code_version, decision, json.dumps(record, sort_keys=True), now_str),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO evaluation_attempts (
+                            attempt_id, experiment_id, strategy_id, strategy_version, outcome, payload_json, created_at_utc
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (f"att-{uuid.uuid4().hex[:12]}", exp_id, strategy_id, strat.version, decision, json.dumps(record, sort_keys=True), now_str),
+                    )
 
         if qualified and strat.lifecycle != StrategyLifecycle.PAPER_QUALIFICATION:
             if StrategyLifecycle.PAPER_QUALIFICATION in self.ALLOWED_TRANSITIONS.get(strat.lifecycle, set()):
@@ -1367,19 +1456,33 @@ class StrategyEvolutionManager:
         param_hash = hashlib.sha256(json.dumps(norm_params, sort_keys=True).encode("utf-8")).hexdigest()[:16]
         manifest_id = ""
         if self.ledger is not None:
-            conn = self.ledger._get_connection()
-            try:
-                q_row = conn.execute(
-                    "SELECT payload_json FROM qualification_records "
-                    "WHERE strategy_id = ? AND strategy_version = ? AND parameter_hash = ? AND decision = 'PASS' "
-                    "ORDER BY evaluated_at_utc DESC LIMIT 1",
-                    (strategy_id, strat.version, param_hash),
-                ).fetchone()
-                if q_row:
-                    manifest_id = json.loads(q_row[0]).get("dataset_manifest_id", "")
-            finally:
-                if getattr(self.ledger, "_shared_conn", None) is None:
-                    conn.close()
+            # Convex backend: fetch qualification record via governance query.
+            if getattr(self.ledger, "backend_type", "sqlite") == "convex" and self.ledger.convex is not None:
+                try:
+                    q_row = self.ledger.convex.get_qualification_for_deploy(
+                        strategy_id=strategy_id,
+                        strategy_version=strat.version,
+                        parameter_hash=param_hash,
+                    )
+                    if q_row:
+                        manifest_id = json.loads(q_row.get("payload_json", "{}")).get("dataset_manifest_id", "")
+                except Exception as e:
+                    print(f"[StrategyEvolution] Warning: Convex get_qualification_for_deploy failed: {e}")
+            else:
+                # SQLite backend.
+                conn = self.ledger._get_connection()
+                try:
+                    q_row = conn.execute(
+                        "SELECT payload_json FROM qualification_records "
+                        "WHERE strategy_id = ? AND strategy_version = ? AND parameter_hash = ? AND decision = 'PASS' "
+                        "ORDER BY evaluated_at_utc DESC LIMIT 1",
+                        (strategy_id, strat.version, param_hash),
+                    ).fetchone()
+                    if q_row:
+                        manifest_id = json.loads(q_row[0]).get("dataset_manifest_id", "")
+                finally:
+                    if getattr(self.ledger, "_shared_conn", None) is None:
+                        conn.close()
         exp_id = self.experiment_registry.compute_experiment_id(
             strategy_id=strategy_id,
             strategy_version=strat.version,

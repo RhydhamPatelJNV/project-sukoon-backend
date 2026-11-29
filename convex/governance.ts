@@ -295,3 +295,74 @@ export const verifyIntegritySnapshot = query({
     return { events, activeDeps, fills, orders, portfolio };
   },
 });
+
+// Save one or more strategy specialist reviews (append-only).
+export const saveStrategyReviews = mutation({
+  args: {
+    reviews: v.array(
+      v.object({
+        review_id: v.string(),
+        strategy_id: v.string(),
+        specialist_id: v.string(),
+        verdict: v.string(),
+        confidence: v.number(),
+        payload_json: v.string(),
+        created_at_utc: v.string(),
+      })
+    ),
+  },
+  handler: async (ctx, args) => {
+    for (const rv of args.reviews) {
+      const existing = await ctx.db
+        .query("strategy_reviews")
+        .withIndex("by_review_id", (q) => q.eq("review_id", rv.review_id))
+        .first();
+      if (!existing) {
+        await ctx.db.insert("strategy_reviews", rv);
+      }
+    }
+    return { ok: true, saved: args.reviews.length };
+  },
+});
+
+// Fetch the latest PASS qualification for a strategy/version/param_hash triple (for deploy verification).
+export const getQualificationForDeploy = query({
+  args: {
+    strategy_id: v.string(),
+    strategy_version: v.string(),
+    parameter_hash: v.string(),
+  },
+  handler: async (ctx, args) => {
+    const rows = await ctx.db
+      .query("qualification_records")
+      .withIndex("by_strategy_id", (q) => q.eq("strategy_id", args.strategy_id))
+      .collect();
+    const passing = rows
+      .filter(
+        (r) =>
+          r.decision === "PASS" &&
+          r.strategy_version === args.strategy_version &&
+          r.parameter_hash === args.parameter_hash
+      )
+      .sort((a, b) => b.evaluated_at_utc.localeCompare(a.evaluated_at_utc));
+    return passing[0] ?? null;
+  },
+});
+
+export const getQualificationAndLifecycle = query({
+  args: {
+    qualification_id: v.string(),
+    strategy_id: v.string(),
+  },
+  handler: async (ctx, args) => {
+    const qual = await ctx.db
+      .query("qualification_records")
+      .withIndex("by_qualification_id", (q) => q.eq("qualification_id", args.qualification_id))
+      .first();
+    const lifecycle = await ctx.db
+      .query("strategy_lifecycle_state")
+      .withIndex("by_strategy_id", (q) => q.eq("strategy_id", args.strategy_id))
+      .first();
+    return { qual: qual ?? null, lifecycle: lifecycle ?? null };
+  },
+});

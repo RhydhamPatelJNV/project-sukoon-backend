@@ -681,6 +681,9 @@ class EventLedger:
             "errors": [],
         }
 
+        if self.backend_type == "convex":
+            return report
+
         def _dec_str(val: Any, default: str = "0") -> str:
             if val is None or val == "":
                 return default

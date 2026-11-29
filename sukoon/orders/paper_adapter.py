@@ -662,17 +662,34 @@ class PaperPortfolio:
             raise
 
     def rebuild_projections_from_fills(self) -> Dict[str, Any]:
-        """Replays append-only fill_events from SQLite to verify portfolio_state & positions consistency."""
+        """Replays append-only fill_events from durable storage to verify portfolio_state & positions consistency."""
         if not self.ledger:
             return {"verified": True, "replayed_fills": 0, "cash_delta": 0.0, "position_mismatches": []}
-        conn = self.ledger._get_connection()
-        try:
-            rows = conn.execute(
-                "SELECT fill_uid, order_id, symbol, action, delta_qty, incremental_price, fee, processed_at_utc FROM fill_events ORDER BY rowid ASC"
-            ).fetchall()
-        finally:
-            if self.ledger._shared_conn is None:
-                conn.close()
+        if getattr(self.ledger, "backend_type", "sqlite") == "convex" and self.ledger.convex is not None:
+            snap = self.ledger.convex.query("sukoon:getPortfolioSnapshot", {}) or {}
+            fills_raw = sorted(snap.get("fills") or [], key=lambda f: f.get("_creationTime", 0))
+            rows = [
+                (
+                    f.get("fill_uid", ""),
+                    f.get("order_id", ""),
+                    f.get("symbol", ""),
+                    f.get("action", "BUY"),
+                    f.get("delta_qty", "0"),
+                    f.get("incremental_price", "0"),
+                    f.get("fee", "0"),
+                    f.get("processed_at_utc", ""),
+                )
+                for f in fills_raw
+            ]
+        else:
+            conn = self.ledger._get_connection()
+            try:
+                rows = conn.execute(
+                    "SELECT fill_uid, order_id, symbol, action, delta_qty, incremental_price, fee, processed_at_utc FROM fill_events ORDER BY rowid ASC"
+                ).fetchall()
+            finally:
+                if self.ledger._shared_conn is None:
+                    conn.close()
 
         replay = PaperPortfolio(initial_cash=self.initial_cash, persistence_path=None, offline_mode=True, ledger=None)
         for r in rows:
@@ -709,32 +726,7 @@ class PaperPortfolio:
         if not self.ledger:
             return
         if getattr(self.ledger, "backend_type", "sqlite") == "convex" and getattr(self.ledger, "convex", None) is not None:
-            now_str = datetime.now(timezone.utc).isoformat()
-            action_val = order.action.value if hasattr(order.action, "value") else str(order.action)
-            state_val = order.current_state.value if hasattr(order.current_state, "value") else str(order.current_state)
-            type_val = order.order_type.value if hasattr(order.order_type, "value") else str(order.order_type)
-            self.ledger.convex.mutation(
-                "sukoon:upsertOrderIntent",
-                {
-                    "intent_id": order.order_id,
-                    "client_order_id": order.client_order_id,
-                    "idempotency_key": idempotency_key,
-                    "broker_order_id": order.order_id,
-                    "strategy_id": order.strategy_id,
-                    "symbol": order.symbol,
-                    "action": action_val,
-                    "quantity": str(order.quantity),
-                    "filled_quantity": str(order.filled_quantity),
-                    "filled_avg_price": str(order.filled_avg_price),
-                    "order_type": type_val,
-                    "limit_price": str(order.limit_price) if order.limit_price is not None else None,
-                    "environment": order.environment,
-                    "lifecycle_state": state_val,
-                    "payload_json": json.dumps(self._serialize_order(order), sort_keys=True),
-                    "created_at_utc": order.created_at_utc or now_str,
-                    "updated_at_utc": now_str,
-                },
-            )
+            # Convex persists fill_events atomically inside _apply_fill_transactionally -> sukoon:applyFillTransactionally.
             return
         try:
             conn = self.ledger._get_connection()

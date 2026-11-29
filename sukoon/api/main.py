@@ -1007,16 +1007,32 @@ def qualify_strategy_for_paper(strategy_id: str, _auth: str = Depends(require_op
         "data_hash": data_hash,
         "benchmark_hash": bench_hash,
     }
-    with ledger.begin_immediate() as conn:
-        conn.execute(
-            """
-            INSERT INTO dataset_manifests (
-                manifest_id, strategy_id, timeframe, source_feed, adjustment,
-                data_hash, benchmark_hash, payload_json, created_at_utc
-            ) VALUES (?, ?, ?, 'iex', 'split', ?, ?, ?, ?)
-            """,
-            (manifest_id, strategy_id, strat.timeframe, data_hash, bench_hash, _json.dumps(manifest_payload, sort_keys=True), now_str),
+    if getattr(ledger, "backend_type", "sqlite") == "convex" and ledger.convex is not None:
+        ledger.convex.mutation(
+            "governance:saveDatasetManifest",
+            {
+                "manifest_id": manifest_id,
+                "strategy_id": strategy_id,
+                "timeframe": strat.timeframe,
+                "source_feed": "iex",
+                "adjustment": "split",
+                "data_hash": data_hash,
+                "benchmark_hash": bench_hash,
+                "payload_json": _json.dumps(manifest_payload, sort_keys=True),
+                "created_at_utc": now_str,
+            },
         )
+    else:
+        with ledger.begin_immediate() as conn:
+            conn.execute(
+                """
+                INSERT INTO dataset_manifests (
+                    manifest_id, strategy_id, timeframe, source_feed, adjustment,
+                    data_hash, benchmark_hash, payload_json, created_at_utc
+                ) VALUES (?, ?, ?, 'iex', 'split', ?, ?, ?, ?)
+                """,
+                (manifest_id, strategy_id, strat.timeframe, data_hash, bench_hash, _json.dumps(manifest_payload, sort_keys=True), now_str),
+            )
     for sym, snap in snapshots_by_sym.items():
         ledger.save_dataset_snapshot(
             manifest_id=manifest_id,

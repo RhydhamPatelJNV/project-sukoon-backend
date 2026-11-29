@@ -266,15 +266,33 @@ class AutonomousTrader:
             return []
         verified: List[DeployedStrategy] = []
         for dep in self.ledger.get_active_deployments():
-            conn = self.ledger._get_connection()
-            try:
-                q_row = conn.execute(
-                    "SELECT strategy_version, parameter_hash, experiment_id, code_version, decision FROM qualification_records WHERE qualification_id = ?",
-                    (dep.get("qualification_id"),),
-                ).fetchone()
-            finally:
-                if getattr(self.ledger, "_shared_conn", None) is None:
-                    conn.close()
+            if getattr(self.ledger, "backend_type", "sqlite") == "convex" and self.ledger.convex is not None:
+                ql = self.ledger.convex.get_qualification_and_lifecycle(
+                    qualification_id=str(dep.get("qualification_id", "")),
+                    strategy_id=str(dep.get("strategy_id", "")),
+                )
+                q_doc = ql.get("qual")
+                q_row = (
+                    (
+                        q_doc.get("strategy_version"),
+                        q_doc.get("parameter_hash"),
+                        q_doc.get("experiment_id"),
+                        q_doc.get("code_version"),
+                        q_doc.get("decision"),
+                    )
+                    if q_doc
+                    else None
+                )
+            else:
+                conn = self.ledger._get_connection()
+                try:
+                    q_row = conn.execute(
+                        "SELECT strategy_version, parameter_hash, experiment_id, code_version, decision FROM qualification_records WHERE qualification_id = ?",
+                        (dep.get("qualification_id"),),
+                    ).fetchone()
+                finally:
+                    if getattr(self.ledger, "_shared_conn", None) is None:
+                        conn.close()
             if (
                 not q_row
                 or q_row[4] != "PASS"

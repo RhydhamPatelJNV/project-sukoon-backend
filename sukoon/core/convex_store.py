@@ -92,6 +92,97 @@ class ConvexStore:
             self.mutation("sukoon:ensureSchemaVersion", {"version": ver, "applied_at_utc": now_iso})
         return target_version
 
+    # ── Strategy lifecycle ────────────────────────────────────────────────
+
+    def upsert_strategy_lifecycle(
+        self,
+        strategy_id: str,
+        lifecycle: str,
+        payload_json: str,
+        updated_at_utc: str,
+    ) -> None:
+        self.mutation(
+            "governance:upsertStrategyLifecycle",
+            {
+                "strategy_id": strategy_id,
+                "lifecycle": lifecycle,
+                "payload_json": payload_json,
+                "updated_at_utc": updated_at_utc,
+            },
+        )
+
+    def list_strategy_lifecycles(self) -> list:
+        result = self.query("governance:listStrategyLifecycles", {})
+        return result if isinstance(result, list) else []
+
+    def save_strategy_reviews(self, reviews: list) -> None:
+        """Persist specialist reviews (append-only, idempotent by review_id)."""
+        if not reviews:
+            return
+        self.mutation("governance:saveStrategyReviews", {"reviews": reviews})
+
+    def get_qualification_for_deploy(
+        self,
+        strategy_id: str,
+        strategy_version: str,
+        parameter_hash: str,
+    ) -> Optional[Dict[str, Any]]:
+        result = self.query(
+            "governance:getQualificationForDeploy",
+            {
+                "strategy_id": strategy_id,
+                "strategy_version": strategy_version,
+                "parameter_hash": parameter_hash,
+            },
+        )
+        return result if isinstance(result, dict) else None
+
+    def get_qualification_and_lifecycle(
+        self,
+        qualification_id: str,
+        strategy_id: str,
+    ) -> Dict[str, Any]:
+        result = self.query(
+            "governance:getQualificationAndLifecycle",
+            {"qualification_id": qualification_id, "strategy_id": strategy_id},
+        )
+        return result if isinstance(result, dict) else {"qual": None, "lifecycle": None}
+
+    def save_qualification_and_consume_holdout(
+        self,
+        qualification_id: str,
+        strategy_id: str,
+        strategy_version: str,
+        parameter_hash: str,
+        experiment_id: str,
+        backtest_config_hash: str,
+        code_version: str,
+        decision: str,
+        payload_json: str,
+        evaluated_at_utc: str,
+        attempt_id: str,
+        holdout_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        args: Dict[str, Any] = {
+            "qualification_id": qualification_id,
+            "strategy_id": strategy_id,
+            "strategy_version": strategy_version,
+            "parameter_hash": parameter_hash,
+            "experiment_id": experiment_id,
+            "backtest_config_hash": backtest_config_hash,
+            "code_version": code_version,
+            "decision": decision,
+            "payload_json": payload_json,
+            "evaluated_at_utc": evaluated_at_utc,
+            "attempt_id": attempt_id,
+        }
+        if holdout_key is not None:
+            args["holdout_key"] = holdout_key
+        result = self.mutation("governance:saveQualificationAndConsumeHoldout", args)
+        return result if isinstance(result, dict) else {"ok": True, "holdout_conflict": False}
+
+    # ── Housekeeping ──────────────────────────────────────────────────────
+
     def close(self) -> None:
         if self._owns_client:
             self._client.close()
