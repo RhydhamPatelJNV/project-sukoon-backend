@@ -9,7 +9,7 @@ backend_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if backend_root not in sys.path:
     sys.path.insert(0, backend_root)
 
-from sukoon.api.main import app, paper_portfolio, state_mgr
+from sukoon.api.main import app, execution_control, paper_portfolio, state_mgr
 
 class TestFastApiEndpoints(unittest.TestCase):
     def setUp(self):
@@ -19,6 +19,7 @@ class TestFastApiEndpoints(unittest.TestCase):
         self._orig_alpaca = paper_portfolio.alpaca_broker
         paper_portfolio.alpaca_broker = None
         paper_portfolio.reset()
+        execution_control.run_startup_recovery()
 
     def tearDown(self):
         paper_portfolio.alpaca_broker = self._orig_alpaca

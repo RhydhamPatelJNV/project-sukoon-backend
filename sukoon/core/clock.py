@@ -4,8 +4,12 @@ Provides deterministic time virtualization for live, paper, and historical repla
 """
 from __future__ import annotations
 
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Dict, Optional
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # pragma: no cover
+    ZoneInfo = None  # type: ignore
 
 
 class SukoonClock:
@@ -74,20 +78,65 @@ class USMarketCalendar:
         return dst_start <= dt_utc < dst_end
 
     @classmethod
-    def get_eastern_tz(cls, dt_utc: datetime) -> timezone:
+    def get_eastern_tz(cls, dt_utc: datetime) -> Any:
+        if ZoneInfo is not None:
+            try:
+                return ZoneInfo("America/New_York")
+            except Exception:
+                pass
         offset_hours = -4 if cls.is_us_dst(dt_utc) else -5
         return timezone(timedelta(hours=offset_hours))
 
+    @staticmethod
+    def _easter_sunday(year: int) -> date:
+        """Computus (Anonymous Gregorian algorithm) for Easter Sunday."""
+        a = year % 19
+        b = year // 100
+        c = year % 100
+        d = b // 4
+        e = b % 4
+        f = (b + 8) // 25
+        g = (b - f + 1) // 3
+        h = (19 * a + b - d - g + 15) % 30
+        i = c // 4
+        k = c % 4
+        l = (32 + 2 * e + 2 * i - h - k) % 7
+        m = (a + 11 * h + 22 * l) // 451
+        month = (h + l - 7 * m + 114) // 31
+        day = ((h + l - 7 * m + 114) % 31) + 1
+        return date(year, month, day)
+
+    @classmethod
+    def _observed_fixed_holidays(cls, year: int) -> set:
+        """Fixed NYSE holidays with Sat->Fri, Sun->Mon observed shifts."""
+        observed = set()
+        for m, d in ((1, 1), (6, 19), (7, 4), (12, 25)):
+            dt = date(year, m, d)
+            if dt.weekday() == 5:  # Saturday -> Friday
+                observed.add(dt - timedelta(days=1))
+            elif dt.weekday() == 6:  # Sunday -> Monday
+                observed.add(dt + timedelta(days=1))
+            else:
+                observed.add(dt)
+        # Handle Dec 31 observed New Year's Day when Jan 1 of next year is Saturday
+        next_ny = date(year + 1, 1, 1)
+        if next_ny.weekday() == 5:
+            observed.add(date(year, 12, 31))
+        return observed
+
     @classmethod
     def is_us_market_holiday(cls, d: Any) -> bool:
-        """Checks fixed & observed NYSE/NASDAQ holidays (New Year, Juneteenth, July 4, Christmas, Thanksgiving, MLK, Presidents, Memorial, Labor)."""
+        """Checks NYSE/NASDAQ holidays including Good Friday and Sat->Fri/Sun->Mon observed holidays."""
         if d.weekday() >= 5:
             return True
-        m, day, w = d.month, d.day, d.weekday()
-        # Fixed holidays (and observed Fri/Mon)
-        fixed = {(1, 1), (6, 19), (7, 4), (12, 25)}
-        if (m, day) in fixed:
+        d_date = d if isinstance(d, date) and not isinstance(d, datetime) else d.date()
+        # Observed fixed holidays (New Year, Juneteenth, July 4, Christmas)
+        if d_date in cls._observed_fixed_holidays(d_date.year):
             return True
+        # Good Friday (Easter Sunday - 2 days)
+        if d_date == (cls._easter_sunday(d_date.year) - timedelta(days=2)):
+            return True
+        m, day, w = d_date.month, d_date.day, d_date.weekday()
         # Thanksgiving (4th Thursday of Nov)
         if m == 11 and w == 3 and 22 <= day <= 28:
             return True

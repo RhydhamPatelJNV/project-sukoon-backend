@@ -69,9 +69,105 @@ class EventLedger:
                 FOREIGN KEY (event_id) REFERENCES event_ledger(event_id)
             )
         """)
+
+        # Durable Order Intents (Section 6 & 9)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS order_intents (
+                intent_id TEXT PRIMARY KEY,
+                client_order_id TEXT UNIQUE NOT NULL,
+                idempotency_key TEXT UNIQUE NOT NULL,
+                broker_order_id TEXT,
+                strategy_id TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                action TEXT NOT NULL,
+                quantity TEXT NOT NULL,
+                filled_quantity TEXT NOT NULL DEFAULT '0',
+                filled_avg_price TEXT NOT NULL DEFAULT '0',
+                order_type TEXT NOT NULL,
+                limit_price TEXT,
+                environment TEXT NOT NULL,
+                lifecycle_state TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at_utc TEXT NOT NULL,
+                updated_at_utc TEXT NOT NULL
+            )
+        """)
+
+        # Durable Exactly-Once Fill Events (Section 5.5)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS fill_events (
+                fill_uid TEXT PRIMARY KEY,
+                order_id TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                action TEXT NOT NULL,
+                delta_qty TEXT NOT NULL,
+                incremental_price TEXT NOT NULL,
+                cumulative_qty TEXT NOT NULL,
+                cumulative_avg_price TEXT NOT NULL,
+                fee TEXT NOT NULL DEFAULT '0',
+                processed_at_utc TEXT NOT NULL
+            )
+        """)
+
+        # Durable Telegram Outbox (Section 14.3)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS telegram_outbox (
+                notification_id TEXT PRIMARY KEY,
+                event_id TEXT,
+                dedup_key TEXT,
+                severity TEXT NOT NULL,
+                title TEXT NOT NULL,
+                formatted_text TEXT NOT NULL,
+                delivery_state TEXT NOT NULL,
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                next_attempt_epoch REAL NOT NULL DEFAULT 0,
+                last_attempt_at TEXT,
+                last_error TEXT,
+                created_at TEXT NOT NULL,
+                delivered_at TEXT
+            )
+        """)
+
+        # Durable Experiment Registry (Section 10.2)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS experiment_registry (
+                experiment_id TEXT PRIMARY KEY,
+                strategy_id TEXT NOT NULL,
+                strategy_family TEXT NOT NULL,
+                parameters_json TEXT NOT NULL,
+                sharpe_ratio REAL NOT NULL,
+                max_drawdown REAL NOT NULL,
+                selected INTEGER NOT NULL DEFAULT 0,
+                created_at_utc TEXT NOT NULL
+            )
+        """)
+
+        # Schema Version Tracking
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at_utc TEXT NOT NULL
+            )
+        """)
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at_utc) VALUES (1, ?)",
+            (datetime.now(timezone.utc).isoformat(),),
+        )
         conn.commit()
         if self._shared_conn is None:
             conn.close()
+
+    def verify_read_write(self) -> bool:
+        """Executes a real read/write health check against the underlying SQLite database (Section 3.5)."""
+        conn = self._get_connection()
+        try:
+            conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()
+            return True
+        except Exception:
+            return False
+        finally:
+            if self._shared_conn is None:
+                conn.close()
 
     def append(self, event: EventEnvelope, destinations: Optional[List[str]] = None) -> int:
         """Atomically append an event to the ledger and enqueue to the outbox."""

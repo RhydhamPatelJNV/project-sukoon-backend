@@ -25,6 +25,7 @@ from sukoon.evolution.strategy_manager import StrategyEvolutionManager, Strategy
 from sukoon.guardian.engine import SukoonGuardianEngine
 from sukoon.orders.models import Order, OrderAction, OrderState, OrderType
 from sukoon.orders.paper_adapter import PaperPortfolio
+from sukoon.research.strategy_interface import StrategyContract
 
 
 class AutonomousTrader:
@@ -40,6 +41,7 @@ class AutonomousTrader:
         telegram_dispatcher: Optional[Any] = None,
         data_quality_engine: Optional[DataQualityEngine] = None,
         execution_control: Optional[Any] = None,
+        specialist_monitor: Optional[Any] = None,
     ) -> None:
         self.portfolio = portfolio
         self.guardian = guardian
@@ -49,6 +51,7 @@ class AutonomousTrader:
         self.telegram_dispatcher = telegram_dispatcher
         self.data_quality_engine = data_quality_engine or DataQualityEngine()
         self.execution_control = execution_control
+        self.specialist_monitor = specialist_monitor
         self.bar_pipeline = TimeframeBarPipeline(quality_engine=self.data_quality_engine)
         self.symbol_master = getattr(guardian, "symbol_master", SymbolMaster())
 
@@ -322,6 +325,8 @@ class AutonomousTrader:
                     days=30,
                 )
                 history = [b["close"] for b in bars]
+                highs = [b.get("high", b["close"]) for b in bars]
+                lows = [b.get("low", b["close"]) for b in bars]
                 if len(history) < 15:
                     continue
 
@@ -338,33 +343,41 @@ class AutonomousTrader:
                 trade_pnl = 0.0
                 trade_ret = 0.0
 
-                # Exit / Take Profit / Stop Loss evaluation
-                if current_pos > 0:
-                    pnl_pct = (current_price - avg_cost) / avg_cost
-                    if pnl_pct >= take_profit_pct:
-                        action = OrderAction.SELL
-                        reason = f"Take profit target reached (+{pnl_pct*100:.2f}%)"
-                        trade_ret = pnl_pct
-                        trade_pnl = (current_price - avg_cost) * current_pos
-                    elif pnl_pct <= -stop_loss_pct:
-                        action = OrderAction.SELL
-                        reason = f"Stop-loss protection triggered ({pnl_pct*100:.2f}%)"
-                        trade_ret = pnl_pct
-                        trade_pnl = (current_price - avg_cost) * current_pos
-                    elif rsi > 72.0:
-                        action = OrderAction.SELL
-                        reason = f"RSI overbought exhaustion ({rsi:.1f} > 70)"
-                        trade_ret = pnl_pct
-                        trade_pnl = (current_price - avg_cost) * current_pos
+                factor_type = getattr(strat, "factor_type", "MOMENTUM")
+                if hasattr(factor_type, "value"):
+                    factor_type = factor_type.value
 
-                # Entry evaluation
+                # Canonical StrategyContract evaluation (parity with BacktestEngine)
+                if current_pos > 0:
+                    sig = StrategyContract.evaluate_exit(
+                        factor_type=str(factor_type),
+                        current_price=current_price,
+                        entry_price=avg_cost,
+                        params=params,
+                        fast_ema=fast_ema,
+                        slow_ema=slow_ema,
+                        rsi=rsi,
+                    )
+                    if sig.action == "SELL":
+                        action = OrderAction.SELL
+                        reason = sig.reason
+                        trade_ret = ((current_price - avg_cost) / avg_cost) if avg_cost > 0 else 0.0
+                        trade_pnl = (current_price - avg_cost) * current_pos
                 elif current_pos == 0:
-                    if rsi < rsi_oversold:
+                    sig = StrategyContract.evaluate_entry(
+                        factor_type=str(factor_type),
+                        closes=history,
+                        highs=highs,
+                        lows=lows,
+                        idx=len(history) - 1,
+                        params=params,
+                        fast_ema=fast_ema,
+                        slow_ema=slow_ema,
+                        rsi=rsi,
+                    )
+                    if sig.action == "BUY":
                         action = OrderAction.BUY
-                        reason = f"RSI oversold rebound detected ({rsi:.1f} < {rsi_oversold})"
-                    elif fast_ema > slow_ema and 48.0 < rsi < 65.0:
-                        action = OrderAction.BUY
-                        reason = f"EMA fast cross above slow ({fast_ema:.2f} > {slow_ema:.2f})"
+                        reason = sig.reason
 
                 if action is None:
                     continue
@@ -416,10 +429,16 @@ class AutonomousTrader:
                     self.log("INFO", f"Duplicate pending intent skipped for ({strat.strategy_id}, {sym}, {action.value}).")
                     continue
 
-                # AI quantitative rationale
+                # AI quantitative rationale with bounded logical specialist telemetry
+                task_id = f"scan-{self.total_scans}-{sym}"
+                if self.specialist_monitor:
+                    self.specialist_monitor.record_task_queued("G01-R01", task_id, f"Evaluate {action.value} {sym} for {strat.strategy_id}")
+                    self.specialist_monitor.record_task_started("G01-R01", task_id)
                 ai_rationale = await self._query_groq_rationale(
                     sym, action.value, current_price, rsi, reason, strat.name, strat.confidence_score
                 )
+                if self.specialist_monitor:
+                    self.specialist_monitor.record_task_completed("G01-R01", task_id, ai_rationale)
 
                 # Order construction
                 exec_limit_price = round(q["ask"] * 1.001 if action == OrderAction.BUY else q["bid"] * 0.999, 2)
@@ -434,30 +453,60 @@ class AutonomousTrader:
                     environment="PAPER"
                 )
 
-                # Guardian Risk Clearance with Real, Verified Risk Inputs + Pending Exposure
-                risk_metrics = self.portfolio.get_risk_metrics({s: q_item["mid"] for s, q_item in quotes.items()})
-                pending_exp = self.portfolio.get_pending_exposure(sym)
+                # Deterministic order-intent idempotency key bound to signal
+                idempotency_key = f"auto-{strat.strategy_id}-{sym}-{action.value}-{order.limit_price:.2f}-{int(time.time() // 60)}"
                 q_epoch = float(q.get("timestamp_epoch", 0.0))
                 quote_age = max(0.0, time.time() - q_epoch) if q_epoch > 0 else 9999.0
                 spread_pct = (q["ask"] - q["bid"]) / q["mid"] if q["mid"] > 0 else 1.0
 
-                decision = self.guardian.evaluate_order(
-                    order=order,
-                    current_cash=risk_metrics["cash"],
-                    portfolio_equity=risk_metrics["portfolio_equity"],
-                    current_position_qty=current_pos,
-                    latest_quote_age_seconds=quote_age,
-                    is_reconciled=risk_metrics["is_reconciled"],
-                    intraday_loss_pct=risk_metrics["intraday_loss_pct"],
-                    trailing_drawdown_pct=risk_metrics["trailing_drawdown_pct"],
-                    active_feed="iex",
-                    quote_spread_pct=spread_pct,
-                    is_paused=self.execution_control.is_paused() if self.execution_control else False,
-                    pending_buy_qty=pending_exp["pending_buy_qty"],
-                    pending_buy_notional=pending_exp["pending_buy_notional"],
-                )
+                def _atomic_auto_guard_and_submit(_ctx=None):
+                    risk_metrics = self.portfolio.get_risk_metrics({s: q_item["mid"] for s, q_item in quotes.items()})
+                    pending_exp = self.portfolio.get_pending_exposure(sym)
+                    decision = self.guardian.evaluate_order(
+                        order=order,
+                        current_cash=risk_metrics["cash"],
+                        portfolio_equity=risk_metrics["portfolio_equity"],
+                        current_position_qty=self.portfolio.positions.get(sym, 0),
+                        latest_quote_age_seconds=quote_age,
+                        is_reconciled=risk_metrics["is_reconciled"],
+                        intraday_loss_pct=risk_metrics["intraday_loss_pct"],
+                        trailing_drawdown_pct=risk_metrics["trailing_drawdown_pct"],
+                        active_feed="iex",
+                        quote_spread_pct=spread_pct,
+                        is_paused=self.execution_control.is_paused() if self.execution_control else False,
+                        pending_buy_qty=pending_exp["pending_buy_qty"],
+                        pending_buy_notional=pending_exp["pending_buy_notional"],
+                    )
+                    if not decision.approved:
+                        return {"vetoed": True, "decision": decision, "fill": None}
+                    tok_ok, tok_msg = self.guardian.verify_decision_token(order, decision)
+                    if not tok_ok:
+                        raise RuntimeError(f"Guardian token verification failed for {sym}: {tok_msg}")
+                    order.guardian_token = decision.pass_token
+                    order.transition_to(OrderState.VALIDATED, "Pre-trade risk approved")
+                    order.transition_to(OrderState.GUARDIAN_APPROVED, f"Guardian Token: {decision.pass_token[:8]}")
+                    fill_res = self.portfolio.submit_order(
+                        order=order,
+                        idempotency_key=idempotency_key,
+                        current_bid=q["bid"],
+                        current_ask=q["ask"],
+                    )
+                    return {"vetoed": False, "decision": decision, "fill": fill_res}
 
-                if not decision.approved:
+                try:
+                    if self.execution_control:
+                        auto_out = self.execution_control.execute_atomic_submission(
+                            _atomic_auto_guard_and_submit,
+                            expected_generation=scan_gen,
+                        )
+                    else:
+                        auto_out = _atomic_auto_guard_and_submit()
+                except Exception as sub_err:
+                    self.log("WARNING", f"Order submission blocked or failed for {sym}: {sub_err}")
+                    continue
+
+                decision = auto_out["decision"]
+                if auto_out["vetoed"]:
                     self.log(
                         "WARNING",
                         f"Order for {sym} ({strat.name}) VETOED by Guardian: {', '.join(decision.reasons)}",
@@ -475,38 +524,7 @@ class AutonomousTrader:
                             pass
                     continue
 
-                tok_ok, tok_msg = self.guardian.verify_decision_token(order, decision)
-                if not tok_ok:
-                    self.log("ERROR", f"Guardian token verification failed for {sym}: {tok_msg}")
-                    continue
-
-                order.guardian_token = decision.pass_token
-                order.transition_to(OrderState.VALIDATED, "Pre-trade risk approved")
-                order.transition_to(OrderState.GUARDIAN_APPROVED, f"Guardian Token: {decision.pass_token[:8]}")
-
-                # Deterministic order-intent idempotency key bound to signal
-                idempotency_key = f"auto-{strat.strategy_id}-{sym}-{action.value}-{order.limit_price:.2f}-{int(time.time() // 60)}"
-                try:
-                    if self.execution_control:
-                        fill = self.execution_control.execute_atomic_submission(
-                            lambda: self.portfolio.submit_order(
-                                order=order,
-                                idempotency_key=idempotency_key,
-                                current_bid=q["bid"],
-                                current_ask=q["ask"],
-                            ),
-                            expected_generation=scan_gen,
-                        )
-                    else:
-                        fill = self.portfolio.submit_order(
-                            order=order,
-                            idempotency_key=idempotency_key,
-                            current_bid=q["bid"],
-                            current_ask=q["ask"],
-                        )
-                except Exception as sub_err:
-                    self.log("WARNING", f"Order submission blocked or failed for {sym}: {sub_err}")
-                    continue
+                fill = auto_out["fill"]
 
                 executed_this_cycle += 1
 

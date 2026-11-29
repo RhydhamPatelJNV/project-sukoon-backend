@@ -7,8 +7,10 @@ and atomic concurrency-safe submission locking.
 from __future__ import annotations
 
 import hmac
+import inspect
 import os
 import threading
+import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -26,6 +28,25 @@ def is_placeholder_secret(val: Optional[str]) -> bool:
         return True
     v = val.strip()
     return len(v) < 16 or v.startswith("change-me") or v.startswith("DEV_TEST_")
+
+
+@dataclass(frozen=True)
+class StartupRecoveryResult:
+    stage_reached: str
+    final_state: str  # EXECUTION_ENABLED or EXECUTION_DISABLED
+    stages_completed: List[str]
+    errors: List[str]
+    completed_at_utc: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class ExecutionContext:
+    generation: int
+    evaluated_at_utc: str
+    environment: str
 
 
 @dataclass(frozen=True)
@@ -62,6 +83,8 @@ class ExecutionReadinessGate:
         self.deploy_classifier = deploy_classifier
         self.startup_recovery_completed: bool = False
         self.telegram_startup_verified: bool = False
+        self.last_recovery_result: Optional[StartupRecoveryResult] = None
+        self.max_reconciliation_age_seconds: float = float(os.getenv("SUKOON_MAX_RECONCILIATION_AGE_SECONDS", "60"))
 
     def evaluate(self, ignore_pause: bool = False) -> ReadinessResult:
         deploy_env = self.deploy_classifier()
@@ -95,7 +118,17 @@ class ExecutionReadinessGate:
                 checks["operator_auth"] = "PASS"
                 checks["guardian_secret"] = "PASS"
 
-        # 2. Ledger Integrity
+        # 2. Storage Writeability & Ledger Integrity
+        try:
+            if hasattr(self.ledger, "verify_read_write") and not self.ledger.verify_read_write():
+                checks["storage_verification"] = "FAIL"
+                reasons.append("SQLite ledger storage is not writable")
+            else:
+                checks["storage_verification"] = "PASS"
+        except Exception as e:
+            checks["storage_verification"] = "FAIL"
+            reasons.append(f"Storage verification error: {e}")
+
         try:
             integ = self.ledger.verify_integrity()
             if integ.get("intact"):
@@ -106,6 +139,12 @@ class ExecutionReadinessGate:
         except Exception as e:
             checks["ledger_recovery"] = "FAIL"
             reasons.append(f"Ledger check error: {e}")
+
+        if not self.startup_recovery_completed:
+            checks["startup_recovery"] = "FAIL"
+            reasons.append("Startup recovery has not completed")
+        else:
+            checks["startup_recovery"] = "PASS"
 
         # 3. Broker Connection, Paper Identity & Reconciliation
         if self.portfolio.execution_mode == "BROKER_CONNECTED_PAPER":
@@ -119,9 +158,13 @@ class ExecutionReadinessGate:
                 checks["broker_connection"] = "PASS"
 
             rec = self.portfolio.last_reconciliation_report
+            rec_age = time.time() - getattr(self.portfolio, "_last_reconcile_epoch", 0.0)
             if rec is None or not rec.is_synchronized:
                 checks["reconciliation"] = "FAIL"
                 reasons.append("Broker reconciliation missing or failed")
+            elif rec_age > self.max_reconciliation_age_seconds:
+                checks["reconciliation"] = "STALE"
+                reasons.append(f"Broker reconciliation stale ({rec_age:.1f}s > {self.max_reconciliation_age_seconds}s)")
             else:
                 checks["reconciliation"] = "PASS"
         else:
@@ -268,8 +311,126 @@ class ExecutionControl:
         if not ok:
             raise RuntimeError(f"Execution interlock blocked order submission: {reason}")
 
-    def execute_atomic_submission(self, fn: Callable[[], Any], expected_generation: Optional[int] = None) -> Any:
-        """Holds the execution lock across final permission check and broker dispatch."""
+    def run_startup_recovery(self) -> StartupRecoveryResult:
+        """
+        Strict startup lifecycle:
+        BOOTING -> STORAGE_VERIFICATION -> LEDGER_RECOVERY -> BROKER_CONNECTION_VERIFICATION
+        -> BROKER_RECONCILIATION -> READINESS_VALIDATION -> EXECUTION_ENABLED / EXECUTION_DISABLED.
+        """
+        with self._lock:
+            stages: List[str] = ["BOOTING"]
+            errors: List[str] = []
+            self.readiness_gate.startup_recovery_completed = False
+
+            # 1. STORAGE_VERIFICATION
+            stages.append("STORAGE_VERIFICATION")
+            try:
+                if hasattr(self.ledger, "verify_read_write") and not self.ledger.verify_read_write():
+                    errors.append("STORAGE_VERIFICATION failed: SQLite ledger is not writable")
+            except Exception as e:
+                errors.append(f"STORAGE_VERIFICATION error: {e}")
+
+            if errors:
+                res = StartupRecoveryResult(
+                    stage_reached="STORAGE_VERIFICATION",
+                    final_state="EXECUTION_DISABLED",
+                    stages_completed=stages,
+                    errors=errors,
+                )
+                self.readiness_gate.last_recovery_result = res
+                return res
+
+            # 2. LEDGER_RECOVERY
+            stages.append("LEDGER_RECOVERY")
+            try:
+                integ = self.ledger.verify_integrity()
+                if not integ.get("intact"):
+                    errors.append(f"LEDGER_RECOVERY failed: {integ.get('corrupted_event_ids')}")
+            except Exception as e:
+                errors.append(f"LEDGER_RECOVERY error: {e}")
+
+            if errors:
+                res = StartupRecoveryResult(
+                    stage_reached="LEDGER_RECOVERY",
+                    final_state="EXECUTION_DISABLED",
+                    stages_completed=stages,
+                    errors=errors,
+                )
+                self.readiness_gate.last_recovery_result = res
+                return res
+
+            # 3. BROKER_CONNECTION_VERIFICATION & 4. BROKER_RECONCILIATION
+            if self.portfolio.execution_mode == "BROKER_CONNECTED_PAPER":
+                stages.append("BROKER_CONNECTION_VERIFICATION")
+                broker = self.portfolio.alpaca_broker
+                if not broker or not broker.is_paper_endpoint:
+                    errors.append("BROKER_CONNECTION_VERIFICATION failed: not Alpaca Paper endpoint")
+                else:
+                    acc_res = broker.fetch_account_checked()
+                    if not acc_res.success:
+                        errors.append(f"BROKER_CONNECTION_VERIFICATION failed: {acc_res.error_code} {acc_res.error_message}")
+
+                if errors:
+                    res = StartupRecoveryResult(
+                        stage_reached="BROKER_CONNECTION_VERIFICATION",
+                        final_state="EXECUTION_DISABLED",
+                        stages_completed=stages,
+                        errors=errors,
+                    )
+                    self.readiness_gate.last_recovery_result = res
+                    return res
+
+                stages.append("BROKER_RECONCILIATION")
+                try:
+                    self.portfolio.poll_active_orders()
+                    rec = self.portfolio.reconcile_with_broker()
+                    if not rec.is_synchronized:
+                        errors.append(f"BROKER_RECONCILIATION failed: {rec.position_mismatches}")
+                except Exception as e:
+                    errors.append(f"BROKER_RECONCILIATION error: {e}")
+
+                if errors:
+                    res = StartupRecoveryResult(
+                        stage_reached="BROKER_RECONCILIATION",
+                        final_state="EXECUTION_DISABLED",
+                        stages_completed=stages,
+                        errors=errors,
+                    )
+                    self.readiness_gate.last_recovery_result = res
+                    return res
+            else:
+                stages.append("BROKER_CONNECTION_VERIFICATION")
+                stages.append("BROKER_RECONCILIATION")
+                try:
+                    self.portfolio.reconcile_with_broker()
+                except Exception as e:
+                    errors.append(f"BROKER_RECONCILIATION error: {e}")
+
+            # 5. READINESS_VALIDATION
+            stages.append("READINESS_VALIDATION")
+            self.readiness_gate.startup_recovery_completed = True
+            readiness = self.readiness_gate.evaluate()
+            final_state = "EXECUTION_ENABLED" if readiness.execution_allowed else "EXECUTION_DISABLED"
+            stages.append(final_state)
+            res = StartupRecoveryResult(
+                stage_reached=final_state,
+                final_state=final_state,
+                stages_completed=stages,
+                errors=errors + readiness.blocking_reasons,
+            )
+            self.readiness_gate.last_recovery_result = res
+            return res
+
+    def execute_atomic_submission(self, fn: Callable[..., Any], expected_generation: Optional[int] = None) -> Any:
+        """Holds the execution lock across final permission check, Guardian validation, and broker dispatch."""
         with self._lock:
             self.assert_submission_allowed(expected_generation=expected_generation)
+            ctx = ExecutionContext(
+                generation=self._generation,
+                evaluated_at_utc=datetime.now(timezone.utc).isoformat(),
+                environment=self.state_mgr.environment,
+            )
+            sig = inspect.signature(fn)
+            if len(sig.parameters) >= 1:
+                return fn(ctx)
             return fn()

@@ -5,6 +5,7 @@ Guardian risk evaluations, strategy evolutions, and high-impact breaking news.
 """
 from __future__ import annotations
 
+import asyncio
 import collections
 import json
 import os
@@ -61,11 +62,13 @@ class TelegramAlertDispatcher:
         chat_id: Optional[str] = None,
         mock_mode: bool = False,
         outbox_path: Optional[str] = "data/telegram_outbox.json",
+        ledger: Any = None,
     ) -> None:
         self.mock_mode = mock_mode
         self.bot_token = bot_token or os.getenv("TELEGRAM_BOT_TOKEN", "")
         self.chat_id = chat_id or os.getenv("TELEGRAM_CHAT_ID", "")
         self.outbox_path = None if (mock_mode or os.getenv("SUKOON_TESTING") == "1") else outbox_path
+        self.ledger = ledger
         self._sent_alerts: List[AlertMessage] = []
         self._offline_queue: Deque[AlertMessage] = collections.deque(maxlen=100)
         self._outbox: List[Dict[str, Any]] = []
@@ -73,9 +76,45 @@ class TelegramAlertDispatcher:
         self.delivered_count: int = 0
         self.failed_count: int = 0
         self.suppressed_count: int = 0
+        self._retry_task: Optional[asyncio.Task] = None
+        self._retry_running: bool = False
         self._load_outbox()
 
     def _load_outbox(self) -> None:
+        if self.ledger is not None:
+            try:
+                conn = self.ledger._get_connection()
+                rows = conn.execute(
+                    """
+                    SELECT notification_id, dedup_key, severity, title, formatted_text,
+                           delivery_state, attempt_count, next_attempt_epoch, last_error,
+                           created_at, last_attempt_at, delivered_at
+                    FROM telegram_outbox
+                    ORDER BY created_at DESC LIMIT 200
+                    """
+                ).fetchall()
+                if self.ledger._shared_conn is None:
+                    conn.close()
+                self._outbox = [
+                    {
+                        "outbox_id": r[0],
+                        "alert_key": r[1],
+                        "severity": r[2],
+                        "title": r[3],
+                        "formatted_text": r[4],
+                        "delivery_state": r[5],
+                        "attempt_count": r[6],
+                        "next_attempt_epoch": r[7],
+                        "last_error": r[8],
+                        "created_at_utc": r[9],
+                        "last_attempt_at": r[10],
+                        "delivered_at": r[11],
+                    }
+                    for r in reversed(rows)
+                ]
+                return
+            except Exception:
+                pass
         if not self.outbox_path or not os.path.exists(self.outbox_path):
             return
         try:
@@ -85,6 +124,49 @@ class TelegramAlertDispatcher:
             self._outbox = []
 
     def _save_outbox(self) -> None:
+        if self.ledger is not None:
+            try:
+                conn = self.ledger._get_connection()
+                now_str = datetime.now(timezone.utc).isoformat()
+                for item in self._outbox[-200:]:
+                    oid = item.get("outbox_id") or str(uuid.uuid4())
+                    item["outbox_id"] = oid
+                    conn.execute(
+                        """
+                        INSERT INTO telegram_outbox (
+                            notification_id, event_id, dedup_key, severity, title, formatted_text,
+                            delivery_state, attempt_count, next_attempt_epoch, last_attempt_at,
+                            last_error, created_at, delivered_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(notification_id) DO UPDATE SET
+                            delivery_state = excluded.delivery_state,
+                            attempt_count = excluded.attempt_count,
+                            next_attempt_epoch = excluded.next_attempt_epoch,
+                            last_attempt_at = excluded.last_attempt_at,
+                            last_error = excluded.last_error,
+                            delivered_at = excluded.delivered_at
+                        """,
+                        (
+                            oid,
+                            item.get("event_id"),
+                            item.get("alert_key"),
+                            item.get("severity", "INFO"),
+                            item.get("title", ""),
+                            item.get("formatted_text", ""),
+                            item.get("delivery_state", "RETRY_WAIT"),
+                            int(item.get("attempt_count", 0)),
+                            float(item.get("next_attempt_epoch", 0.0)),
+                            item.get("last_attempt_at"),
+                            item.get("last_error"),
+                            item.get("created_at_utc", now_str),
+                            item.get("delivered_at"),
+                        ),
+                    )
+                conn.commit()
+                if self.ledger._shared_conn is None:
+                    conn.close()
+            except Exception:
+                pass
         if not self.outbox_path:
             return
         try:
@@ -95,6 +177,31 @@ class TelegramAlertDispatcher:
             os.replace(tmp, self.outbox_path)
         except Exception:
             pass
+
+    def start_retry_worker(self, interval_seconds: float = 15.0) -> None:
+        """Starts bounded async background retry loop for RETRY_WAIT Telegram alerts."""
+        if self._retry_running:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._retry_running = True
+
+        async def _loop() -> None:
+            while self._retry_running:
+                try:
+                    self.retry_pending()
+                except Exception:
+                    pass
+                await asyncio.sleep(max(1.0, interval_seconds))
+
+        self._retry_task = loop.create_task(_loop())
+
+    def stop_retry_worker(self) -> None:
+        self._retry_running = False
+        if self._retry_task and not self._retry_task.done():
+            self._retry_task.cancel()
 
     def _send_http(self, formatted_text: str) -> tuple[bool, Optional[str]]:
         if self.mock_mode:

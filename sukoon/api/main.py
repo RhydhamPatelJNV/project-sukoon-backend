@@ -84,10 +84,10 @@ guardian = SukoonGuardianEngine(symbol_master=symbol_master)
 if state_mgr.safe_mode:
     guardian.kill_switch.engage(state_mgr._state.get("safe_mode_reason", "Durable safe mode active"), triggered_by="STATE_RELOAD")
 
-paper_portfolio = PaperPortfolio(initial_cash=100000.0, persistence_path=PORTFOLIO_PATH)
+paper_portfolio = PaperPortfolio(initial_cash=100000.0, persistence_path=PORTFOLIO_PATH, ledger=ledger)
 strategy_evolution_mgr = StrategyEvolutionManager(persistence_path=STRATEGY_PATH)
 specialist_monitor = SpecialistMonitor()
-telegram_dispatcher = TelegramAlertDispatcher()
+telegram_dispatcher = TelegramAlertDispatcher(ledger=ledger)
 news_adapter = FinnhubNewsAdapter()
 
 def get_deployment_classification() -> str:
@@ -128,36 +128,39 @@ autonomous_trader = AutonomousTrader(
     telegram_dispatcher=telegram_dispatcher,
     data_quality_engine=data_quality_engine,
     execution_control=execution_control,
+    specialist_monitor=specialist_monitor,
 )
 
 @app.on_event("startup")
 async def on_startup() -> None:
-    """Executes startup recovery, reconciliation, Telegram verification, and starts research loop (Section 6.3)."""
-    try:
-        paper_portfolio.poll_active_orders()
-        paper_portfolio.reconcile_with_broker()
-    except Exception as e:
-        print(f"[StartupRecovery] Reconciliation error: {e}")
-
+    """Executes strict startup recovery lifecycle, Telegram verification, and starts research loop."""
     if telegram_dispatcher.is_configured:
         try:
             alert = telegram_dispatcher.dispatch(
                 severity="INFO",
                 title="System Startup",
-                body=f"Project Sukoon Control Plane booted in {state_mgr.environment} mode (SafeMode={state_mgr.safe_mode}, Paused={state_mgr.is_paused}).",
+                body=f"Project Sukoon Control Plane booting in {state_mgr.environment} mode (SafeMode={state_mgr.safe_mode}, Paused={state_mgr.is_paused}).",
                 alert_key="system_startup",
             )
             readiness_gate.telegram_startup_verified = alert.telegram_dispatched
         except Exception:
             readiness_gate.telegram_startup_verified = False
 
-    readiness_gate.startup_recovery_completed = True
+    if hasattr(telegram_dispatcher, "start_retry_worker"):
+        telegram_dispatcher.start_retry_worker()
+
+    recovery_res = execution_control.run_startup_recovery()
+    if recovery_res.final_state != "EXECUTION_ENABLED":
+        print(f"[StartupRecovery] Execution remains DISABLED at {recovery_res.stage_reached}: {recovery_res.errors}")
+
     autonomous_trader.start_background_task()
 
 @app.on_event("shutdown")
 async def on_shutdown() -> None:
-    """Gracefully halts the autonomous trader loop and persists critical state."""
+    """Gracefully halts the autonomous trader loop, Telegram retry worker, and persists critical state."""
     autonomous_trader.stop()
+    if hasattr(telegram_dispatcher, "stop_retry_worker"):
+        telegram_dispatcher.stop_retry_worker()
     paper_portfolio._save_to_disk()
     strategy_evolution_mgr.save_to_disk()
     state_mgr._save_to_disk()
@@ -285,14 +288,19 @@ def get_system_state(_auth: str = Depends(require_operator_auth)) -> Dict[str, A
 @app.get("/api/v1/system/readiness")
 def get_system_readiness() -> Dict[str, Any]:
     res = readiness_gate.evaluate().to_dict()
+    active_syms = symbol_master.list_active_symbols()
+    groq_key = os.getenv("GROQ_API_KEY", "").strip()
+    groq_ready = bool(groq_key and not groq_key.startswith("change-me"))
     res.update({
-        "database": "CONNECTED" if res["checks"].get("ledger_recovery") == "PASS" else "ERROR",
+        "database": "CONNECTED" if res["checks"].get("storage_verification") == "PASS" and res["checks"].get("ledger_recovery") == "PASS" else "ERROR",
         "sqlite_ledger_path": LEDGER_DB_PATH,
         "portfolio_persistence_path": PORTFOLIO_PATH,
-        "groq_cloud_runtime": "ONLINE_READY" if os.getenv("GROQ_API_KEY") else "OFFLINE",
-        "symbol_master": "READY",
+        "groq_cloud_runtime": "CONFIGURED" if groq_ready else "OFFLINE",
+        "symbol_master": f"READY ({len(active_syms)} symbols)" if active_syms else "EMPTY",
         "guardian_engine": "OPERATIONAL" if not guardian.kill_switch.is_active else "KILL_SWITCH_ENGAGED",
         "autonomous_trader": "ACTIVE" if autonomous_trader.is_running else "PAUSED",
+        "startup_recovery": readiness_gate.last_recovery_result.to_dict() if readiness_gate.last_recovery_result else None,
+        "telegram_outbox": telegram_dispatcher.outbox_summary() if hasattr(telegram_dispatcher, "outbox_summary") else {},
     })
     return res
 
@@ -552,27 +560,56 @@ def submit_paper_order(req: PaperOrderRequest, _auth: str = Depends(require_oper
         environment="PAPER"
     )
 
-    # 3. Evaluate with Sukoon Guardian using verified risk inputs + open-order exposure
-    risk_metrics = paper_portfolio.get_risk_metrics({sym_upper: (market_bid + market_ask) / 2.0})
-    pending_exp = paper_portfolio.get_pending_exposure(sym_upper)
-    decision = guardian.evaluate_order(
-        order=order,
-        current_cash=risk_metrics["cash"],
-        portfolio_equity=risk_metrics["portfolio_equity"],
-        current_position_qty=paper_portfolio.positions.get(order.symbol, 0),
-        latest_quote_age_seconds=quote_age,
-        is_reconciled=risk_metrics["is_reconciled"],
-        intraday_loss_pct=risk_metrics["intraday_loss_pct"],
-        trailing_drawdown_pct=risk_metrics["trailing_drawdown_pct"],
-        active_feed="iex",
-        quote_spread_pct=spread_pct,
-        is_paused=state_mgr.is_paused,
-        safe_mode=state_mgr.safe_mode,
-        pending_buy_qty=pending_exp["pending_buy_qty"],
-        pending_buy_notional=pending_exp["pending_buy_notional"],
-    )
+    # 3-5. Atomically evaluate Guardian, verify token, persist intent, and dispatch under ExecutionControl lock
+    def _atomic_guard_and_dispatch(_ctx):
+        risk_metrics = paper_portfolio.get_risk_metrics({sym_upper: (market_bid + market_ask) / 2.0})
+        pending_exp = paper_portfolio.get_pending_exposure(sym_upper)
+        decision = guardian.evaluate_order(
+            order=order,
+            current_cash=risk_metrics["cash"],
+            portfolio_equity=risk_metrics["portfolio_equity"],
+            current_position_qty=paper_portfolio.positions.get(order.symbol, 0),
+            latest_quote_age_seconds=quote_age,
+            is_reconciled=risk_metrics["is_reconciled"],
+            intraday_loss_pct=risk_metrics["intraday_loss_pct"],
+            trailing_drawdown_pct=risk_metrics["trailing_drawdown_pct"],
+            active_feed="iex",
+            quote_spread_pct=spread_pct,
+            is_paused=state_mgr.is_paused,
+            safe_mode=state_mgr.safe_mode,
+            pending_buy_qty=pending_exp["pending_buy_qty"],
+            pending_buy_notional=pending_exp["pending_buy_notional"],
+        )
+        if not decision.approved:
+            return {"vetoed": True, "decision": decision, "fill": None}
 
-    if not decision.approved:
+        tok_ok, tok_msg = guardian.verify_decision_token(order, decision)
+        if not tok_ok:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"Guardian token verification failed: {tok_msg}")
+
+        order.guardian_token = decision.pass_token
+        order.transition_to(order.current_state.__class__.VALIDATED)
+        order.transition_to(order.current_state.__class__.GUARDIAN_APPROVED)
+
+        fill_res = paper_portfolio.submit_order(
+            order=order,
+            idempotency_key=req.idempotency_key,
+            current_bid=market_bid,
+            current_ask=market_ask
+        )
+        return {"vetoed": False, "decision": decision, "fill": fill_res}
+
+    try:
+        atomic_out = execution_control.execute_atomic_submission(_atomic_guard_and_dispatch)
+    except HTTPException:
+        raise
+    except RuntimeError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    decision = atomic_out["decision"]
+    if atomic_out["vetoed"]:
         if telegram_dispatcher.is_configured:
             try:
                 telegram_dispatcher.dispatch_guardian_alert(
@@ -589,29 +626,7 @@ def submit_paper_order(req: PaperOrderRequest, _auth: str = Depends(require_oper
             "reasons": decision.reasons
         }
 
-    # 4. Verify cryptographic Guardian token & order fingerprint before dispatch
-    tok_ok, tok_msg = guardian.verify_decision_token(order, decision)
-    if not tok_ok:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"Guardian token verification failed: {tok_msg}")
-
-    order.guardian_token = decision.pass_token
-    order.transition_to(order.current_state.__class__.VALIDATED)
-    order.transition_to(order.current_state.__class__.GUARDIAN_APPROVED)
-
-    # 5. Dispatch atomically under ExecutionControl lock
-    try:
-        fill = execution_control.execute_atomic_submission(
-            lambda: paper_portfolio.submit_order(
-                order=order,
-                idempotency_key=req.idempotency_key,
-                current_bid=market_bid,
-                current_ask=market_ask
-            )
-        )
-    except RuntimeError as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    fill = atomic_out["fill"]
 
     # Dispatch live Telegram trade alert
     if telegram_dispatcher.is_configured:

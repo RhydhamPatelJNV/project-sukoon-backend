@@ -138,8 +138,48 @@ class AlpacaPaperBroker:
     def fetch_positions_checked(self) -> BrokerQueryResult:
         return self._checked_get("/v2/positions", expect_type=list)
 
-    def fetch_orders_checked(self, status: str = "all", limit: int = 100) -> BrokerQueryResult:
-        return self._checked_get(f"/v2/orders?status={status}&limit={limit}&direction=desc", expect_type=list)
+    def fetch_orders_checked(self, status: str = "all", limit: int = 500, max_pages: int = 20) -> BrokerQueryResult:
+        """Paginates through Alpaca orders using until cursor until exhausted or max_pages reached."""
+        all_orders: List[Dict[str, Any]] = []
+        seen_ids = set()
+        until_cursor: Optional[str] = None
+        page_limit = max(1, min(limit, 500))
+
+        for _ in range(max_pages):
+            qs = f"/v2/orders?status={status}&limit={page_limit}&direction=desc"
+            if until_cursor:
+                qs += f"&until={until_cursor}"
+            res = self._checked_get(qs, expect_type=list)
+            if not res.success:
+                return res
+            page = res.data or []
+            added = 0
+            oldest_ts: Optional[str] = None
+            for o in page:
+                oid = o.get("id")
+                if oid and oid not in seen_ids:
+                    seen_ids.add(oid)
+                    all_orders.append(o)
+                    added += 1
+                ts = o.get("created_at") or o.get("submitted_at")
+                if ts:
+                    oldest_ts = ts
+            if len(page) < page_limit or added == 0 or not oldest_ts or until_cursor == oldest_ts:
+                return BrokerQueryResult(
+                    success=True,
+                    data=all_orders,
+                    retrieved_at=res.retrieved_at,
+                    request_id=res.request_id,
+                )
+            until_cursor = oldest_ts
+
+        return BrokerQueryResult(
+            success=False,
+            data=all_orders,
+            error_code="PAGINATION_INCOMPLETE",
+            error_message=f"Exceeded max_pages ({max_pages}) while fetching broker orders",
+            retrieved_at=datetime.now(timezone.utc),
+        )
 
     def fetch_order_by_client_id_checked(self, client_order_id: str) -> BrokerQueryResult:
         if not client_order_id:

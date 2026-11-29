@@ -206,9 +206,12 @@ class SAIGEngine:
                     required_remediation="Demonstrate positive risk-adjusted excess return over out-of-sample window."
                 ))
             else:
+                reg = strategy_spec.get("experiment_registry")
+                reg_trials = reg.get_trial_count(strategy_spec.get("factor_type")) if reg is not None else 0
+                effective_trials = max(1, int(strategy_spec.get("trials_count", 1)), reg_trials)
                 dsr = self.validation_engine.calculate_deflated_sharpe(
                     observed_sharpe=bm.sharpe_ratio,
-                    trials_count=max(1, int(strategy_spec.get("trials_count", 1))),
+                    trials_count=effective_trials,
                     sample_length=n_oos,
                     skewness=bm.skewness,
                     kurtosis=bm.kurtosis,

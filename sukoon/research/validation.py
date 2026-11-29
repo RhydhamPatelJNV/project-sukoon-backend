@@ -144,3 +144,100 @@ class ValidationEngine:
             trials_tested=trials_count,
             is_statistically_significant=p_val >= 0.95
         )
+
+
+class ExperimentRegistry:
+    """SQLite-backed registry of research hypothesis trials for honest Deflated Sharpe counting."""
+
+    def __init__(self, ledger: Any = None, db_path: str = "data/sukoon_ledger.db") -> None:
+        self.ledger = ledger
+        self.db_path = db_path
+        if self.ledger is None:
+            import os
+            import sqlite3
+            os.makedirs(os.path.dirname(db_path) if os.path.dirname(db_path) else ".", exist_ok=True)
+            conn = sqlite3.connect(db_path, check_same_thread=False)
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS experiment_registry (
+                    experiment_id TEXT PRIMARY KEY,
+                    strategy_id TEXT NOT NULL,
+                    strategy_family TEXT NOT NULL,
+                    parameters_json TEXT NOT NULL,
+                    sharpe_ratio REAL NOT NULL,
+                    max_drawdown REAL NOT NULL,
+                    selected INTEGER NOT NULL DEFAULT 0,
+                    created_at_utc TEXT NOT NULL
+                )
+                """
+            )
+            conn.commit()
+            conn.close()
+
+    def _get_conn(self):
+        if self.ledger is not None:
+            return self.ledger._get_connection(), self.ledger._shared_conn is None
+        import sqlite3
+        return sqlite3.connect(self.db_path, check_same_thread=False), True
+
+    def record_trial(
+        self,
+        experiment_id: str,
+        strategy_id: str,
+        strategy_family: str,
+        symbol_universe: List[str],
+        parameters: Dict[str, Any],
+        sample_count: int,
+        observed_sharpe: float,
+        deflated_sharpe_p_value: float,
+        passed_validation: bool,
+        max_drawdown: float = 0.0,
+    ) -> None:
+        import json
+        from datetime import datetime, timezone
+        conn, should_close = self._get_conn()
+        try:
+            payload = {
+                "params": parameters,
+                "universe": symbol_universe,
+                "sample_count": int(sample_count),
+                "deflated_sharpe_p_value": float(deflated_sharpe_p_value),
+            }
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO experiment_registry (
+                    experiment_id, strategy_id, strategy_family,
+                    parameters_json, sharpe_ratio, max_drawdown,
+                    selected, created_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    experiment_id,
+                    strategy_id,
+                    strategy_family,
+                    json.dumps(payload, sort_keys=True),
+                    float(observed_sharpe),
+                    float(max_drawdown),
+                    1 if passed_validation else 0,
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+            conn.commit()
+        finally:
+            if should_close:
+                conn.close()
+
+    def get_trial_count(self, strategy_family: Optional[str] = None) -> int:
+        conn, should_close = self._get_conn()
+        try:
+            if strategy_family:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM experiment_registry WHERE strategy_family = ?",
+                    (strategy_family,),
+                ).fetchone()
+            else:
+                row = conn.execute("SELECT COUNT(*) FROM experiment_registry").fetchone()
+            return int(row[0]) if row else 0
+        finally:
+            if should_close:
+                conn.close()
