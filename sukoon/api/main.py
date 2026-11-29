@@ -28,6 +28,7 @@ from sukoon.core.clock import USMarketCalendar
 from sukoon.core.events import EventEnvelope, EventType
 from sukoon.core.ledger import EventLedger
 from sukoon.cortex.catalog import get_specialist, list_all_specialists
+from sukoon.cortex.runtime import CortexRuntime
 from sukoon.cortex.specialist_monitor import SpecialistMonitor
 from sukoon.data.symbols import SymbolMaster
 from sukoon.data.quality import DataQualityEngine
@@ -84,8 +85,9 @@ guardian = SukoonGuardianEngine(symbol_master=symbol_master)
 if state_mgr.safe_mode:
     guardian.kill_switch.engage(state_mgr._state.get("safe_mode_reason", "Durable safe mode active"), triggered_by="STATE_RELOAD")
 
+cortex_runtime = CortexRuntime()
 paper_portfolio = PaperPortfolio(initial_cash=100000.0, persistence_path=PORTFOLIO_PATH, ledger=ledger)
-strategy_evolution_mgr = StrategyEvolutionManager(persistence_path=STRATEGY_PATH, ledger=ledger)
+strategy_evolution_mgr = StrategyEvolutionManager(persistence_path=STRATEGY_PATH, ledger=ledger, cortex_runtime=cortex_runtime)
 specialist_monitor = SpecialistMonitor()
 telegram_dispatcher = TelegramAlertDispatcher(ledger=ledger)
 news_adapter = FinnhubNewsAdapter()
@@ -883,6 +885,16 @@ def qualify_strategy_for_paper(strategy_id: str, _auth: str = Depends(require_op
         return strategy_evolution_mgr.evaluate_paper_qualification(strategy_id)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
+
+@app.post("/api/v1/evolution/strategy/{strategy_id}/deploy-paper")
+def deploy_strategy_to_paper(strategy_id: str, _auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
+    """Explicitly deploys a qualified strategy version to paper execution."""
+    try:
+        return strategy_evolution_mgr.deploy_to_paper(strategy_id, operator=_auth)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
 
 @app.get("/api/v1/evolution/experiments")
 def get_experiment_registry_summary(_auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:

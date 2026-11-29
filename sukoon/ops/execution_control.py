@@ -118,7 +118,7 @@ class ExecutionReadinessGate:
                 checks["operator_auth"] = "PASS"
                 checks["guardian_secret"] = "PASS"
 
-        # 2. Storage Writeability & Ledger Integrity
+        # 2. Storage Writeability, Durability Classification & Ledger Integrity
         try:
             if hasattr(self.ledger, "verify_read_write") and not self.ledger.verify_read_write():
                 checks["storage_verification"] = "FAIL"
@@ -128,6 +128,22 @@ class ExecutionReadinessGate:
         except Exception as e:
             checks["storage_verification"] = "FAIL"
             reasons.append(f"Storage verification error: {e}")
+
+        if deploy_env in ("DEPLOYED_PAPER", "LIVE"):
+            db_path = getattr(self.ledger, "db_path", ":memory:")
+            durable_disk_ok = os.getenv("SUKOON_DURABLE_DISK_VERIFIED", "0") == "1"
+            ephemeral_allowed = os.getenv("SUKOON_ALLOW_EPHEMERAL_STORAGE", "0") == "1"
+            is_ephemeral = (db_path == ":memory:" or (getattr(self.ledger, "backend_type", "sqlite") == "sqlite" and not durable_disk_ok))
+            if is_ephemeral and not ephemeral_allowed:
+                checks["durable_storage"] = "FAIL"
+                reasons.append(
+                    f"Ephemeral local SQLite ({db_path}) is not durable in {deploy_env}; "
+                    "attach a persistent volume (SUKOON_DURABLE_DISK_VERIFIED=1) or configure an external durable database."
+                )
+            else:
+                checks["durable_storage"] = "PASS" if not is_ephemeral else "EPHEMERAL_ACKNOWLEDGED"
+        else:
+            checks["durable_storage"] = "LOCAL_SQLITE"
 
         try:
             integ = self.ledger.verify_integrity()

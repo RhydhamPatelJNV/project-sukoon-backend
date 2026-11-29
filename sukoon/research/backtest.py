@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 from sukoon.research.strategy_interface import (
@@ -44,6 +45,7 @@ class PortfolioPeriodMetrics:
     skewness: float
     kurtosis: float
     evidence_status: str = "SUFFICIENT_EVIDENCE"
+    undefined_metrics: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -113,11 +115,11 @@ class BacktestEngine:
             avg_loss=round(avg_loss, 6),
         )
 
-        # Never substitute trade_returns when periodic_returns is explicitly supplied
-        series_src = periodic_returns if periodic_returns is not None else trade_returns
-        if not series_src or len(series_src) < 2:
+        # Strict separation: NEVER substitute trade_returns for periodic_returns
+        series_src = periodic_returns if (periodic_returns is not None and len(periodic_returns) >= 2) else None
+        if not series_src:
             empty_pm = PortfolioPeriodMetrics(
-                sample_count=len(series_src or []),
+                sample_count=len(periodic_returns or []),
                 total_return_pct=0.0,
                 cagr_pct=0.0,
                 periodic_volatility_pct=0.0,
@@ -129,6 +131,7 @@ class BacktestEngine:
                 skewness=0.0,
                 kurtosis=3.0,
                 evidence_status="INSUFFICIENT_EVIDENCE",
+                undefined_metrics=("sharpe_ratio", "sortino_ratio", "calmar_ratio", "cagr_pct", "max_drawdown_pct"),
             )
             return BacktestMetrics(
                 total_trades=total_trades,
@@ -196,7 +199,15 @@ class BacktestEngine:
         skewness = float(np.mean(norm_ret ** 3))
         kurtosis = float(np.mean(norm_ret ** 4)) if std_raw > 1e-9 else 3.0
 
-        evidence_status = "SUFFICIENT_EVIDENCE" if (n_samples >= 20 and total_trades >= 5) else "INSUFFICIENT_EVIDENCE"
+        undef: List[str] = []
+        if ann_vol <= 1e-9:
+            undef.append("sharpe_ratio")
+        if ann_downside_vol <= 1e-9:
+            undef.append("sortino_ratio")
+        if abs_max_dd <= 1e-6:
+            undef.append("calmar_ratio")
+
+        evidence_status = "SUFFICIENT_EVIDENCE" if (n_samples >= 20 and (total_trades >= 5 or periodic_returns is not None)) else "INSUFFICIENT_EVIDENCE"
         period_metrics = PortfolioPeriodMetrics(
             sample_count=n_samples,
             total_return_pct=round(total_return, 4),
@@ -210,6 +221,7 @@ class BacktestEngine:
             skewness=round(skewness, 4),
             kurtosis=round(kurtosis, 4),
             evidence_status=evidence_status,
+            undefined_metrics=tuple(undef),
         )
 
         return BacktestMetrics(
@@ -370,6 +382,16 @@ class BacktestEngine:
         n_p = len(periodic_returns)
         split_is = int(n_p * 0.6)
         split_oos = int(n_p * 0.8)
+        elapsed_years: Optional[float] = None
+        if len(equity_curve) >= 2:
+            try:
+                t0 = datetime.fromisoformat(equity_curve[0]["timestamp_utc"].replace("Z", "+00:00"))
+                t1 = datetime.fromisoformat(equity_curve[-1]["timestamp_utc"].replace("Z", "+00:00"))
+                dy = (t1 - t0).total_seconds() / (365.25 * 86400.0)
+                if dy > 0:
+                    elapsed_years = dy
+            except Exception:
+                elapsed_years = None
         return {
             "factor_type": fam,
             "trade_returns": trade_returns,
@@ -382,6 +404,7 @@ class BacktestEngine:
                 trade_returns,
                 annualization_factor=annualization_factor,
                 periodic_returns=periodic_returns,
+                elapsed_years=elapsed_years,
             ),
             "information_cutoff_utc": ordered[-1].get("timestamp_utc", ""),
         }

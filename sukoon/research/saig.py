@@ -188,6 +188,12 @@ class SAIGEngine:
             "1d": 252.0, "1Day": 252.0,
         }
         ann_factor = tf_ann_map.get(strategy_spec.get("timeframe", "1Day"), 252.0)
+        dsr_p_value_actual: Optional[float] = None
+        observed_sr_actual: float = 0.0
+        max_dd_actual: float = 0.0
+        skew_actual: float = 0.0
+        kurt_actual: float = 3.0
+
         if n_oos < 15:
             objections.append(SAIGObjection(
                 specialist_id="G15-R08",
@@ -199,7 +205,24 @@ class SAIGEngine:
                 required_remediation="Accumulate at least 15 independent out-of-sample return observations."
             ))
         else:
-            bm = BacktestEngine.calculate_metrics(out_of_sample_returns, annualization_factor=ann_factor)
+            bm = BacktestEngine.calculate_metrics([], annualization_factor=ann_factor, periodic_returns=out_of_sample_returns)
+            observed_sr_actual = float(bm.sharpe_ratio)
+            max_dd_actual = float(bm.max_drawdown_pct)
+            skew_actual = float(bm.skewness)
+            kurt_actual = float(bm.kurtosis)
+            reg = strategy_spec.get("experiment_registry") or self.experiment_registry
+            reg_trials = reg.get_trial_count(strategy_spec.get("factor_type")) if reg is not None else 0
+            effective_trials = max(1, int(strategy_spec.get("trials_count", 1)), reg_trials)
+            dsr = self.validation_engine.calculate_deflated_sharpe(
+                observed_sharpe=bm.sharpe_ratio,
+                trials_count=effective_trials,
+                sample_length=n_oos,
+                skewness=bm.skewness,
+                kurtosis=bm.kurtosis,
+                annualized=True,
+                annualization_factor=ann_factor,
+            )
+            dsr_p_value_actual = float(dsr.deflated_sharpe_p_value)
             if bm.annualized_volatility_pct <= 1e-8 or bm.sharpe_ratio <= 0.0:
                 objections.append(SAIGObjection(
                     specialist_id="G15-R08",
@@ -210,29 +233,16 @@ class SAIGEngine:
                     evidence={"observed_sharpe": bm.sharpe_ratio, "ann_vol": bm.annualized_volatility_pct, "ann_factor": ann_factor},
                     required_remediation="Demonstrate positive risk-adjusted excess return over out-of-sample window."
                 ))
-            else:
-                reg = strategy_spec.get("experiment_registry") or self.experiment_registry
-                reg_trials = reg.get_trial_count(strategy_spec.get("factor_type")) if reg is not None else 0
-                effective_trials = max(1, int(strategy_spec.get("trials_count", 1)), reg_trials)
-                dsr = self.validation_engine.calculate_deflated_sharpe(
-                    observed_sharpe=bm.sharpe_ratio,
-                    trials_count=effective_trials,
-                    sample_length=n_oos,
-                    skewness=bm.skewness,
-                    kurtosis=bm.kurtosis,
-                    annualized=True,
-                    annualization_factor=ann_factor,
-                )
-                if not dsr.is_statistically_significant:
-                    objections.append(SAIGObjection(
-                        specialist_id="G15-R08",
-                        role_name="Statistical Significance Challenger",
-                        severity=AdversarialSeverity.P1_HIGH,
-                        objection_title="Deflated Sharpe Ratio Below Significance Threshold",
-                        failure_mode=f"Observed performance may reflect multiple-testing data mining (DSR p-val: {dsr.deflated_sharpe_p_value:.2f}).",
-                        evidence={"observed_sharpe": dsr.observed_sharpe, "dsr_p_value": dsr.deflated_sharpe_p_value, "ann_factor": ann_factor},
-                        required_remediation="Subject strategy to additional independent out-of-sample testing."
-                    ))
+            elif not dsr.is_statistically_significant:
+                objections.append(SAIGObjection(
+                    specialist_id="G15-R08",
+                    role_name="Statistical Significance Challenger",
+                    severity=AdversarialSeverity.P1_HIGH,
+                    objection_title="Deflated Sharpe Ratio Below Significance Threshold",
+                    failure_mode=f"Observed performance may reflect multiple-testing data mining (DSR p-val: {dsr.deflated_sharpe_p_value:.2f}).",
+                    evidence={"observed_sharpe": dsr.observed_sharpe, "dsr_p_value": dsr.deflated_sharpe_p_value, "ann_factor": ann_factor},
+                    required_remediation="Subject strategy to additional independent out-of-sample testing."
+                ))
 
         # 9. G15-R09: Parameter Fragility Investigator
         fast = params.get("fast_period", 9)
@@ -326,26 +336,29 @@ class SAIGEngine:
 
         reg = strategy_spec.get("experiment_registry") or self.experiment_registry
         if reg is not None:
-            try:
-                import uuid as _uuid
-                oos_bm = BacktestEngine.calculate_metrics(out_of_sample_returns, periodic_returns=out_of_sample_returns) if len(out_of_sample_returns) >= 2 else None
-                reg.record_trial(
-                    experiment_id=f"saig-{strat_id}-{_uuid.uuid4().hex[:8]}",
-                    strategy_id=strat_id,
-                    strategy_family=str(strategy_spec.get("factor_type", "MOMENTUM")),
-                    symbol_universe=list(universe),
-                    parameters=dict(params),
-                    sample_count=n_is + n_oos,
-                    observed_sharpe=float(oos_bm.sharpe_ratio) if oos_bm else 0.0,
-                    deflated_sharpe_p_value=0.0,
-                    passed_validation=passed,
-                    max_drawdown=float(oos_bm.max_drawdown_pct) if oos_bm else 0.0,
-                    skewness=float(oos_bm.skewness) if oos_bm else 0.0,
-                    kurtosis=float(oos_bm.kurtosis) if oos_bm else 3.0,
-                    outcome=verdict,
-                )
-            except Exception:
-                pass
+            exp_id = reg.compute_experiment_id(
+                strategy_id=str(strat_id),
+                strategy_version=str(strategy_spec.get("version", "1.0.0")),
+                strategy_family=str(strategy_spec.get("factor_type", "MOMENTUM")),
+                parameters=dict(params),
+                data_window=str(strategy_spec.get("data_window", "")),
+                eval_config=str(strategy_spec.get("eval_config", "saig_v1")),
+            )
+            reg.record_trial(
+                experiment_id=exp_id,
+                strategy_id=strat_id,
+                strategy_family=str(strategy_spec.get("factor_type", "MOMENTUM")),
+                symbol_universe=list(universe),
+                parameters=dict(params),
+                sample_count=n_is + n_oos,
+                observed_sharpe=observed_sr_actual,
+                deflated_sharpe_p_value=dsr_p_value_actual if dsr_p_value_actual is not None else -1.0,
+                passed_validation=passed,
+                max_drawdown=max_dd_actual,
+                skewness=skew_actual,
+                kurtosis=kurt_actual,
+                outcome=verdict if dsr_p_value_actual is not None else f"{verdict}_INSUFFICIENT_DSR",
+            )
 
         return SAIGVerdict(
             strategy_id=strat_id,

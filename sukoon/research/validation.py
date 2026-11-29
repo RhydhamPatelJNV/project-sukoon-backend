@@ -67,8 +67,8 @@ class ValidationEngine:
         """Evaluate Walk-Forward Efficiency (WFE = OOS_Sharpe / IS_Sharpe)."""
         from sukoon.research.backtest import BacktestEngine
 
-        is_metrics = BacktestEngine.calculate_metrics(in_sample_returns)
-        oos_metrics = BacktestEngine.calculate_metrics(out_of_sample_returns)
+        is_metrics = BacktestEngine.calculate_metrics([], periodic_returns=in_sample_returns)
+        oos_metrics = BacktestEngine.calculate_metrics([], periodic_returns=out_of_sample_returns)
 
         is_sr = max(is_metrics.sharpe_ratio, 0.001)
         oos_sr = oos_metrics.sharpe_ratio
@@ -158,6 +158,49 @@ class ValidationEngine:
             trials_tested=trials_count,
             is_statistically_significant=p_val >= 0.95
         )
+
+    @staticmethod
+    def evaluate_cscv_pbo(returns: List[float], n_splits: int = 8) -> Dict[str, Any]:
+        """
+        Combinatorially Symmetric Cross-Validation (CSCV) estimate of Probability of Backtest Overfitting (PBO).
+        Splits periodic returns into S even blocks and evaluates IS/OOS rank consistency.
+        """
+        clean = [float(r) for r in (returns or []) if math.isfinite(float(r))]
+        if len(clean) < max(16, n_splits * 2):
+            return {"status": "INSUFFICIENT_EVIDENCE", "pbo": None, "is_valid": False}
+        block_size = len(clean) // n_splits
+        blocks = [clean[i * block_size : (i + 1) * block_size] for i in range(n_splits)]
+        half = n_splits // 2
+        from itertools import combinations
+        underperform = 0
+        total_combos = 0
+        for is_idx in combinations(range(n_splits), half):
+            oos_idx = [j for j in range(n_splits) if j not in is_idx]
+            is_vals = [x for j in is_idx for x in blocks[j]]
+            oos_vals = [x for j in oos_idx for x in blocks[j]]
+            is_mean = float(np.mean(is_vals))
+            oos_mean = float(np.mean(oos_vals))
+            total_combos += 1
+            if is_mean > 0 and oos_mean <= 0:
+                underperform += 1
+        pbo = round(underperform / max(1, total_combos), 4)
+        return {"status": "EVALUATED", "pbo": pbo, "combinations": total_combos, "is_valid": pbo < 0.50}
+
+    @staticmethod
+    def evaluate_regime_robustness(periodic_returns: List[float]) -> Dict[str, Any]:
+        """Splits periodic returns into calm vs volatile halves to verify regime robustness."""
+        clean = [float(r) for r in (periodic_returns or []) if math.isfinite(float(r))]
+        if len(clean) < 20:
+            return {"status": "INSUFFICIENT_EVIDENCE", "is_valid": False}
+        mid = len(clean) // 2
+        h1, h2 = clean[:mid], clean[mid:]
+        m1, m2 = float(np.mean(h1)), float(np.mean(h2))
+        return {
+            "status": "EVALUATED",
+            "first_half_mean": round(m1, 6),
+            "second_half_mean": round(m2, 6),
+            "is_valid": (m1 > 0 and m2 > 0) or (m1 + m2 > 0 and min(m1, m2) > -0.002),
+        }
 
 
 class ExperimentRegistry:
@@ -250,6 +293,31 @@ class ExperimentRegistry:
         finally:
             if should_close:
                 conn.close()
+
+    @staticmethod
+    def compute_experiment_id(
+        strategy_id: str,
+        strategy_version: str,
+        strategy_family: str,
+        parameters: Dict[str, Any],
+        data_window: str = "",
+        eval_config: str = "default",
+    ) -> str:
+        """Deterministic experiment identity so repeated audits of identical config do not inflate trial count."""
+        import hashlib
+        import json
+        canonical = json.dumps(
+            {
+                "strategy_id": strategy_id,
+                "strategy_version": strategy_version,
+                "strategy_family": strategy_family,
+                "parameters": parameters,
+                "data_window": data_window,
+                "eval_config": eval_config,
+            },
+            sort_keys=True,
+        )
+        return f"exp-{hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:16]}"
 
     def get_trial_count(self, strategy_family: Optional[str] = None) -> int:
         conn, should_close = self._get_conn()

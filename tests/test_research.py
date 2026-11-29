@@ -35,9 +35,9 @@ class TestResearchAndValidation(unittest.TestCase):
             registry.register(spec)
 
     def test_backtest_metrics_calculation(self):
-        # 10 trade returns: 7 positive, 3 negative
+        # 10 periodic portfolio returns: 7 positive, 3 negative
         returns = [0.015, -0.005, 0.020, 0.010, -0.010, 0.008, 0.012, 0.025, -0.004, 0.018]
-        metrics = BacktestEngine.calculate_metrics(returns)
+        metrics = BacktestEngine.calculate_metrics(returns, periodic_returns=returns)
 
         self.assertEqual(metrics.total_trades, 10)
         self.assertEqual(metrics.winning_trades, 7)

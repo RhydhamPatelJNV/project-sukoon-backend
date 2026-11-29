@@ -209,6 +209,7 @@ class TestIncubationAndBacktestIntegrity(unittest.TestCase):
             win_rate=66.7,
             sharpe_ratio=2.1,
             trade_returns=[0.02, 0.02, -0.01] * 20,
+            periodic_returns=[0.02, 0.02, -0.01] * 20,
         )
         mgr.strategies[strat_ready.strategy_id] = strat_ready
         mgr.evaluate_strategy_confidence(strat_ready)

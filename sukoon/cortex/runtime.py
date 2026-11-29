@@ -49,6 +49,11 @@ class CortexRuntime:
             self.mock_mode = os.getenv("LLAMA_CPP_MOCK_MODE", "false").lower() in ("true", "1")
         self._inference_lock = threading.Lock()  # Strictly enforces concurrency=1
 
+    @property
+    def is_available(self) -> bool:
+        import os
+        return bool(self.mock_mode or (self.groq_api_key and not self.groq_api_key.startswith("change-me")) or os.getenv("LLAMA_CPP_ENDPOINT"))
+
     def execute_specialist_task(
         self,
         role: SpecialistRoleCard,
@@ -146,6 +151,8 @@ class CortexRuntime:
                         }
                     )
                     resp.raise_for_status()
+                    body = resp.json()
+                    content = body["choices"][0]["message"]["content"].strip()
                     completed_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                     latency_ms = int((time.monotonic() - start_time) * 1000)
 
@@ -159,7 +166,7 @@ class CortexRuntime:
                         evidence_refs=[],
                         findings=[
                             Finding(
-                                claim=f"Evaluated {role.primary_task}",
+                                claim=content[:500] if content else f"Evaluated {role.primary_task}",
                                 kind=FindingKind.OBSERVATION,
                                 support_refs=[],
                                 counterevidence_refs=[],
@@ -173,11 +180,35 @@ class CortexRuntime:
                         ),
                         recommendation=Recommendation(
                             action=RecommendationAction.NONE,
-                            rationale="Completed"
+                            rationale=content[:240] if content else "Completed"
                         ),
                         metrics={"latency_ms": latency_ms},
-                        model_runtime_id="llama.cpp-live",
+                        model_runtime_id="groq-cloud" if self.groq_api_key else "llama.cpp-live",
                         model_id=self.model_id
                     )
+        except Exception as exc:
+            completed_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            latency_ms = int((time.monotonic() - start_time) * 1000)
+            return UniversalAgentOutput(
+                agent_id=role.role_id,
+                task_id=task_id,
+                status=AgentStatus.FAILED,
+                started_at_utc=started_utc,
+                completed_at_utc=completed_utc,
+                input_event_ids=input_ids,
+                evidence_refs=[],
+                findings=[],
+                limitations=[role.hard_boundary],
+                uncertainty=Uncertainty(
+                    description="Model inference unavailable or failed",
+                    calibration_status=CalibrationStatus.NOT_APPLICABLE,
+                ),
+                recommendation=Recommendation(
+                    action=RecommendationAction.REQUEST_MORE_DATA,
+                    rationale=f"Inference failed: {exc}",
+                ),
+                metrics={"latency_ms": latency_ms},
+                errors=[f"MODEL_UNAVAILABLE: {exc}"],
+            )
         finally:
             self._inference_lock.release()

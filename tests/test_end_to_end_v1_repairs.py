@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from sukoon.core.clock import USMarketCalendar
 from sukoon.core.events import EventEnvelope, EventType
 from sukoon.core.ledger import EventLedger, resolve_database_path
+from sukoon.cortex.runtime import CortexRuntime
 from sukoon.data.market_data import TimeframeBarPipeline
 from sukoon.evolution.strategy_manager import StrategyEvolutionManager, StrategyFactor, StrategyLifecycle
 from sukoon.guardian.engine import SukoonGuardianEngine
@@ -84,17 +85,91 @@ class TestEndToEndV1Repairs(unittest.TestCase):
         finally:
             conn.close()
 
-        # 1d. Legacy JSON migration only when DB is empty; never overwrites populated DB
+        # 1d. Full legacy JSON migration (portfolio positions, fractional lots, orders, strategy list)
         pjson = os.path.join(self.tmpdir.name, "legacy_port.json")
         with open(pjson, "w", encoding="utf-8") as f:
-            json.dump({"initial_cash": 100000.0, "cash": 88888.0, "start_of_day_equity": 100000.0, "peak_equity": 100000.0}, f)
-        mig1 = self.ledger.migrate_legacy_json_if_empty(portfolio_json_path=pjson)
-        self.assertTrue(mig1["portfolio"])
+            json.dump({
+                "initial_cash": 100000.0,
+                "cash": 88888.5,
+                "start_of_day_equity": 100000.0,
+                "peak_equity": 101500.0,
+                "realized_pnl": "250.75",
+                "positions": {"AAPL": 1.25},
+                "cost_basis": {"AAPL": 180.5},
+                "idempotency_keys": {"legacy-ik-1": "ord-legacy-1"},
+                "processed_fill_ids": ["ord-legacy-1:cum:1.25"],
+                "order_intents": {
+                    "ord-legacy-1": {
+                        "order_id": "ord-legacy-1",
+                        "client_order_id": "clord-legacy-1",
+                        "strategy_id": "AUTO_EMA_TREND_MOMENTUM",
+                        "symbol": "AAPL",
+                        "action": "BUY",
+                        "order_type": "LIMIT",
+                        "quantity": 1.25,
+                        "filled_quantity": 1.25,
+                        "filled_avg_price": 180.5,
+                        "current_state": "FILLED",
+                        "environment": "PAPER",
+                    }
+                },
+                "history": [
+                    {"order_id": "ord-legacy-1", "symbol": "AAPL", "action": "BUY", "filled_quantity": 1.25, "filled_avg_price": 180.5, "status": "FILLED"}
+                ],
+            }, f)
+        sjson = os.path.join(self.tmpdir.name, "legacy_strats.json")
+        with open(sjson, "w", encoding="utf-8") as f:
+            json.dump({
+                "strategies": [
+                    {
+                        "strategy_id": "LEGACY_STRAT_1",
+                        "name": "Legacy Momentum",
+                        "hypothesis": "Test legacy list import",
+                        "factor_type": "MOMENTUM",
+                        "universe": ["SPY"],
+                        "timeframe": "1Day",
+                        "parameters": {"fast_period": 9, "slow_period": 21},
+                        "lifecycle": "INCUBATING",
+                        "confidence_score": 60.0,
+                    }
+                ]
+            }, f)
 
+        mig1 = self.ledger.migrate_legacy_json_if_empty(portfolio_json_path=pjson, strategies_json_path=sjson)
+        self.assertTrue(mig1["portfolio"])
+        self.assertTrue(mig1["strategies"])
+        self.assertEqual(mig1["imported"]["fifo_lots"], 1)
+        self.assertEqual(mig1["imported"]["order_intents"], 1)
+        self.assertEqual(mig1["imported"]["fill_events"], 1)
+        self.assertEqual(mig1["imported"]["strategies"], 1)
+
+        # Verify restored PaperPortfolio has exact fractional position and realized PnL
+        restored_port = PaperPortfolio(initial_cash=100000.0, persistence_path=None, offline_mode=True, ledger=self.ledger)
+        self.assertEqual(Decimal(str(restored_port.positions["AAPL"])), Decimal("1.25"))
+        self.assertEqual(restored_port.realized_pnl, Decimal("250.75"))
+
+        # Repeated migration never overwrites populated DB
         with open(pjson, "w", encoding="utf-8") as f:
             json.dump({"initial_cash": 100000.0, "cash": 11111.0}, f)
-        mig2 = self.ledger.migrate_legacy_json_if_empty(portfolio_json_path=pjson)
+        mig2 = self.ledger.migrate_legacy_json_if_empty(portfolio_json_path=pjson, strategies_json_path=sjson)
         self.assertFalse(mig2["portfolio"])
+        self.assertEqual(mig2["skipped"]["portfolio"], 1)
+
+        # Corrupt JSON fails safely and reports error
+        corrupt_json = os.path.join(self.tmpdir.name, "corrupt.json")
+        with open(corrupt_json, "w", encoding="utf-8") as f:
+            f.write("{broken json")
+        mig_bad = self.ledger.migrate_legacy_json_if_empty(portfolio_json_path=corrupt_json)
+        self.assertEqual(mig_bad["failed"]["portfolio"], 1)
+        self.assertTrue(len(mig_bad["errors"]) >= 1)
+
+        # DEPLOYED_PAPER refuses ephemeral local SQLite unless durable disk verified or explicitly allowed
+        state_mgr = SystemStateManager(persistence_path=None, ledger=self.ledger)
+        guardian = SukoonGuardianEngine()
+        tg = TelegramAlertDispatcher(mock_mode=True, outbox_path=None, ledger=self.ledger)
+        gate_dep = ExecutionReadinessGate(state_mgr, restored_port, guardian, self.ledger, tg, lambda: "DEPLOYED_PAPER")
+        dep_res = gate_dep.evaluate()
+        self.assertEqual(dep_res.checks.get("durable_storage"), "FAIL")
 
         # 1e. Backup & restore
         ev = EventEnvelope.create(EventType.SYSTEM_STARTED, "test", {"ok": True}, environment="PAPER")
@@ -160,10 +235,13 @@ class TestEndToEndV1Repairs(unittest.TestCase):
         self.assertEqual(len(bt["periodic_returns"]), len(bt["equity_curve"]))
         self.assertGreater(len(bt["equity_curve"]), 50)
 
-        # Explicit empty periodic_returns NEVER falls back to trade_returns
-        insuff = BacktestEngine.calculate_metrics([0.05, 0.04, 0.03], periodic_returns=[])
-        self.assertEqual(insuff.evidence_status, "INSUFFICIENT_EVIDENCE")
-        self.assertEqual(insuff.sharpe_ratio, 0.0)
+        # Explicit empty or None periodic_returns NEVER falls back to trade_returns
+        insuff_empty = BacktestEngine.calculate_metrics([0.05, 0.04, 0.03], periodic_returns=[])
+        self.assertEqual(insuff_empty.evidence_status, "INSUFFICIENT_EVIDENCE")
+        self.assertEqual(insuff_empty.sharpe_ratio, 0.0)
+        insuff_none = BacktestEngine.calculate_metrics([0.05, 0.04, 0.03], periodic_returns=None)
+        self.assertEqual(insuff_none.evidence_status, "INSUFFICIENT_EVIDENCE")
+        self.assertEqual(insuff_none.sharpe_ratio, 0.0)
 
         # DSR golden check (Bailey & Lopez de Prado 2014): higher trials -> lower DSR p-value; non-finite -> 0
         dsr_1 = ValidationEngine.calculate_deflated_sharpe(2.2, trials_count=1, sample_length=252)
@@ -174,39 +252,72 @@ class TestEndToEndV1Repairs(unittest.TestCase):
         dsr_nan = ValidationEngine.calculate_deflated_sharpe(float("nan"), trials_count=10, sample_length=100)
         self.assertFalse(dsr_nan.is_statistically_significant)
 
-        # ExperimentRegistry durable trial counting including rejected trials
+        # ExperimentRegistry deterministic deduplication: repeated audit of same config does NOT inflate trial count
         reg = ExperimentRegistry(ledger=self.ledger)
         saig = SAIGEngine(experiment_registry=reg)
-        saig.evaluate_strategy_candidate(
-            {"strategy_id": "BAD_1", "factor_type": "MOMENTUM", "universe": ["SPY"], "parameters": {"fast_period": 30, "slow_period": 10}},
-            in_sample_returns=[0.01] * 20,
-            out_of_sample_returns=[0.01] * 20,
-        )
+        spec_bad = {"strategy_id": "BAD_1", "version": "1.0.0", "factor_type": "MOMENTUM", "universe": ["SPY"], "parameters": {"fast_period": 30, "slow_period": 10}}
+        saig.evaluate_strategy_candidate(spec_bad, in_sample_returns=[0.01] * 20, out_of_sample_returns=[0.01] * 20)
+        saig.evaluate_strategy_candidate(spec_bad, in_sample_returns=[0.01] * 20, out_of_sample_returns=[0.01] * 20)
         self.assertEqual(reg.get_trial_count("MOMENTUM"), 1)
+
+        # Materially different parameter config creates a second trial and stores real DSR p-value (not 0.0)
+        spec_2 = {"strategy_id": "GOOD_2", "version": "1.0.0", "factor_type": "MOMENTUM", "universe": ["SPY"], "parameters": {"fast_period": 9, "slow_period": 21}}
+        saig.evaluate_strategy_candidate(spec_2, in_sample_returns=[0.012, -0.004] * 15, out_of_sample_returns=[0.011, -0.003] * 15)
+        self.assertEqual(reg.get_trial_count("MOMENTUM"), 2)
+        conn = self.ledger._get_connection()
+        try:
+            row = conn.execute("SELECT parameters_json FROM experiment_registry WHERE strategy_id = 'GOOD_2'").fetchone()
+            self.assertIsNotNone(row)
+            p_dsr = json.loads(row[0])["deflated_sharpe_p_value"]
+            self.assertGreater(p_dsr, 0.0)
+        finally:
+            conn.close()
 
     def test_5_strategy_contract_parity_and_alias_normalization(self):
         # Conflicting aliases rejected
         with self.assertRaises(ValueError):
             normalize_parameters({"expansion_multiplier": 1.5, "expansion_mult": 2.0})
-        norm = normalize_parameters({"expansion_multiplier": 1.6, "rsi_threshold": 30.0})
+        norm = normalize_parameters({"expansion_multiplier": 1.6, "rsi_threshold": 30.0, "rsi_period": 10})
         self.assertEqual(norm["expansion_mult"], 1.6)
         self.assertEqual(norm["oversold_threshold"], 30.0)
+        self.assertEqual(norm["rsi_period"], 10)
 
-        bars = _make_bars(60, start_price=100.0, step=0.4)
+        # Genuine separate-path parity: AutonomousTrader.run_scan_cycle vs BacktestEngine
+        import asyncio
+        bars = _make_bars(60, start_price=100.0, step=0.45)
         closes = [b["close"] for b in bars]
         highs = [b["high"] for b in bars]
         lows = [b["low"] for b in bars]
+        params = normalize_parameters({"rsi_period": 10, "fast_period": 5, "slow_period": 15})
+        rsis = compute_rsi_series(closes, period=10)
+        femas = compute_ema_series(closes, period=5)
+        semas = compute_ema_series(closes, period=15)
+        sig_bt = StrategyContract.evaluate_entry("MOMENTUM", closes, highs, lows, len(closes) - 1, params, femas[-1], semas[-1], rsis[-1])
 
-        for fam in ("MOMENTUM", "MEAN_REVERSION", "VOLATILITY_BREAKOUT", "REGIME_ALPHA"):
-            params = normalize_parameters({"rsi_period": 10, "fast_period": 5, "slow_period": 15})
-            rsis = compute_rsi_series(closes, period=10)
-            femas = compute_ema_series(closes, period=5)
-            semas = compute_ema_series(closes, period=15)
-            sig_bt = StrategyContract.evaluate_entry(fam, closes, highs, lows, len(closes) - 1, params, femas[-1], semas[-1], rsis[-1])
+        port = PaperPortfolio(initial_cash=100000.0, persistence_path=None, offline_mode=True, ledger=self.ledger)
+        guardian = SukoonGuardianEngine()
+        mgr = StrategyEvolutionManager(persistence_path=None, ledger=self.ledger)
+        for s in list(mgr.strategies.values()):
+            s.lifecycle = StrategyLifecycle.PAUSED
+        strat = mgr.strategies["AUTO_EMA_TREND_MOMENTUM"]
+        strat.lifecycle = StrategyLifecycle.INCUBATING
+        strat.parameters = dict(params)
+        strat.universe = ["SPY"]
+        strat.timeframe = "1Day"
 
-            # Simulate AutonomousTrader's exact call path
-            sig_live = StrategyContract.evaluate_entry(fam, closes, highs, lows, len(closes) - 1, params, femas[-1], semas[-1], rsis[-1])
-            self.assertEqual(sig_bt, sig_live)
+        trader = AutonomousTrader(portfolio=port, guardian=guardian, ledger=self.ledger, evolution_mgr=mgr)
+        trader.weekend_replay_mode = True
+        trader.bar_pipeline.get_completed_bars = MagicMock(return_value=bars)
+        trader.fetch_market_quotes = MagicMock(return_value={
+            "SPY": {"symbol": "SPY", "bid": closes[-1] - 0.05, "ask": closes[-1] + 0.05, "mid": closes[-1], "timestamp_epoch": datetime.now(timezone.utc).timestamp(), "feed": "iex"}
+        })
+        asyncio.run(trader.run_scan_cycle())
+        if sig_bt.action == "BUY":
+            self.assertIsNotNone(trader.last_signal)
+            self.assertEqual(trader.last_signal["action"], "BUY")
+            self.assertEqual(trader.last_signal["rsi"], sig_bt.rsi)
+        else:
+            self.assertTrue(trader.last_signal is None or trader.last_signal["action"] != "BUY")
 
     def test_6_startup_recovery_and_7_telegram_outbox_reclaim(self):
         state_mgr = SystemStateManager(persistence_path=None, ledger=self.ledger)
@@ -248,19 +359,37 @@ class TestEndToEndV1Repairs(unittest.TestCase):
         self.assertTrue(any("DUPLICATE_TIMESTAMP" in r for r in reasons_dup))
 
     def test_9_strategy_sector_review_competition_qualification_and_api(self):
-        mgr = StrategyEvolutionManager(persistence_path=None, ledger=self.ledger)
         bars = _make_bars(100, start_price=100.0, step=0.3)
 
+        # 9a. Without CortexRuntime, AI review must be REVIEW_BLOCKED (never fabricated from SAIG!)
+        mgr_no_ai = StrategyEvolutionManager(persistence_path=None, ledger=self.ledger, cortex_runtime=None)
+        rev_blocked = mgr_no_ai.run_independent_specialist_review("AUTO_EMA_TREND_MOMENTUM", historical_bars=bars)
+        self.assertEqual(rev_blocked["review_status"], "REVIEW_BLOCKED")
+        self.assertTrue(rev_blocked["blocked"])
+
+        # 9b. With CortexRuntime(mock_mode=True), Proponent & Critic run independently
+        cortex = CortexRuntime(mock_mode=True)
+        mgr = StrategyEvolutionManager(persistence_path=None, ledger=self.ledger, cortex_runtime=cortex)
         rev = mgr.run_independent_specialist_review("AUTO_EMA_TREND_MOMENTUM", historical_bars=bars)
+        self.assertEqual(rev["review_status"], "COMPLETED")
         self.assertEqual(len(rev["reviews"]), 2)
         self.assertIn("disagreement_preserved", rev)
 
         comp = mgr.evaluate_competition(bars)
         self.assertGreaterEqual(len(comp["rankings"]), 1)
 
+        # Qualification & Deployment are separate: deploy_to_paper refuses non-qualified strategy
+        with self.assertRaises(ValueError):
+            mgr.deploy_to_paper("AUTO_EMA_TREND_MOMENTUM", operator="tester")
+
+        # Illegal lifecycle transition rejected
+        with self.assertRaises(ValueError):
+            mgr.transition_strategy("AUTO_EMA_TREND_MOMENTUM", StrategyLifecycle.PROMOTION_ELIGIBLE, actor="tester")
+
         qual = mgr.evaluate_paper_qualification("AUTO_EMA_TREND_MOMENTUM", historical_bars=bars)
         self.assertIn("qualified", qual)
         self.assertIn("failed_gates", qual)
+        self.assertIn("gates", qual)
 
         # API routes check
         from sukoon.api.main import app

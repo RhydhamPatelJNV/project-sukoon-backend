@@ -286,8 +286,20 @@ class EventLedger:
                 created_at_utc TEXT NOT NULL
             )
         """)
+        # Durable Paper Strategy Deployments (Version 4)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS strategy_deployments (
+                deployment_id TEXT PRIMARY KEY,
+                strategy_id TEXT NOT NULL,
+                strategy_version TEXT NOT NULL,
+                state TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                deployed_at_utc TEXT NOT NULL,
+                updated_at_utc TEXT NOT NULL
+            )
+        """)
         now_iso = datetime.now(timezone.utc).isoformat()
-        for ver in (1, 2, 3):
+        for ver in (1, 2, 3, 4):
             conn.execute(
                 "INSERT OR IGNORE INTO schema_migrations (version, applied_at_utc) VALUES (?, ?)",
                 (ver, now_iso),
@@ -318,17 +330,81 @@ class EventLedger:
         portfolio_json_path: Optional[str] = None,
         strategies_json_path: Optional[str] = None,
         system_state_json_path: Optional[str] = None,
-    ) -> Dict[str, bool]:
-        """Imports legacy JSON files ONLY when corresponding DB tables are empty; never overwrites populated DB."""
-        migrated = {"portfolio": False, "strategies": False, "system_state": False}
+    ) -> Dict[str, Any]:
+        """
+        Transactionally imports complete legacy JSON state ONLY when corresponding DB tables are empty.
+        Never overwrites populated DB state; validates source data and fails safely on corruption.
+        """
+        from decimal import Decimal, InvalidOperation
+
         now_iso = datetime.now(timezone.utc).isoformat()
+        report: Dict[str, Any] = {
+            "portfolio": False,
+            "strategies": False,
+            "system_state": False,
+            "migration_version": 2,
+            "migrated_at_utc": now_iso,
+            "imported": {"portfolio": 0, "fifo_lots": 0, "order_intents": 0, "fill_events": 0, "strategies": 0, "system_state": 0},
+            "skipped": {"portfolio": 0, "strategies": 0, "system_state": 0},
+            "failed": {"portfolio": 0, "strategies": 0, "system_state": 0},
+            "errors": [],
+        }
+
+        def _dec_str(val: Any, default: str = "0") -> str:
+            if val is None or val == "":
+                return default
+            try:
+                d = Decimal(str(val))
+                if not d.is_finite():
+                    raise ValueError("Non-finite decimal")
+                return str(d)
+            except (InvalidOperation, ValueError) as exc:
+                raise ValueError(f"Invalid numeric value '{val}': {exc}") from exc
+
+        # Pre-validate JSON files outside/before mutating DB so corrupt files fail cleanly
+        pdata: Optional[Dict[str, Any]] = None
+        if portfolio_json_path and os.path.exists(portfolio_json_path):
+            try:
+                with open(portfolio_json_path, "r", encoding="utf-8") as f:
+                    raw_p = json.load(f)
+                if not isinstance(raw_p, dict):
+                    raise ValueError("Portfolio JSON root must be an object")
+                pdata = raw_p
+            except Exception as exc:
+                report["failed"]["portfolio"] += 1
+                report["errors"].append(f"portfolio_json_corrupt: {exc}")
+
+        sdata: Optional[Any] = None
+        if strategies_json_path and os.path.exists(strategies_json_path):
+            try:
+                with open(strategies_json_path, "r", encoding="utf-8") as f:
+                    raw_s = json.load(f)
+                if not isinstance(raw_s, (dict, list)):
+                    raise ValueError("Strategies JSON root must be a dict or list")
+                sdata = raw_s
+            except Exception as exc:
+                report["failed"]["strategies"] += 1
+                report["errors"].append(f"strategies_json_corrupt: {exc}")
+
+        stdata: Optional[Dict[str, Any]] = None
+        if system_state_json_path and os.path.exists(system_state_json_path):
+            try:
+                with open(system_state_json_path, "r", encoding="utf-8") as f:
+                    raw_st = json.load(f)
+                if not isinstance(raw_st, dict):
+                    raise ValueError("System state JSON root must be an object")
+                stdata = raw_st
+            except Exception as exc:
+                report["failed"]["system_state"] += 1
+                report["errors"].append(f"system_state_json_corrupt: {exc}")
+
         with self.begin_immediate() as conn:
-            if portfolio_json_path and os.path.exists(portfolio_json_path):
+            if pdata is not None:
                 cnt = conn.execute("SELECT COUNT(*) FROM portfolio_state").fetchone()[0]
-                if cnt == 0:
+                if cnt > 0:
+                    report["skipped"]["portfolio"] += 1
+                else:
                     try:
-                        with open(portfolio_json_path, "r", encoding="utf-8") as f:
-                            pdata = json.load(f)
                         conn.execute(
                             """
                             INSERT INTO portfolio_state (
@@ -337,66 +413,218 @@ class EventLedger:
                             ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
-                                str(pdata.get("initial_cash", 100000.0)),
-                                str(pdata.get("cash", 100000.0)),
-                                str(pdata.get("start_of_day_equity", 100000.0)),
-                                str(pdata.get("peak_equity", 100000.0)),
-                                str(pdata.get("realized_pnl", 0.0)),
-                                str(pdata.get("total_fees", 0.0)),
+                                _dec_str(pdata.get("initial_cash", "100000.0"), "100000.0"),
+                                _dec_str(pdata.get("cash", "100000.0"), "100000.0"),
+                                _dec_str(pdata.get("start_of_day_equity", pdata.get("cash", "100000.0")), "100000.0"),
+                                _dec_str(pdata.get("peak_equity", pdata.get("cash", "100000.0")), "100000.0"),
+                                _dec_str(pdata.get("realized_pnl", "0"), "0"),
+                                _dec_str(pdata.get("total_fees", "0"), "0"),
                                 now_iso,
                             ),
                         )
-                        migrated["portfolio"] = True
-                    except Exception:
-                        pass
+                        report["imported"]["portfolio"] += 1
 
-            if strategies_json_path and os.path.exists(strategies_json_path):
-                cnt = conn.execute("SELECT COUNT(*) FROM strategy_lifecycle_state").fetchone()[0]
-                if cnt == 0:
-                    try:
-                        with open(strategies_json_path, "r", encoding="utf-8") as f:
-                            sdata = json.load(f)
-                        items = sdata.get("strategies", sdata) if isinstance(sdata, dict) else {}
-                        if isinstance(items, dict):
-                            for sid, sdict in items.items():
-                                if not isinstance(sdict, dict):
-                                    continue
+                        # Import FIFO lots (explicit or reconstructed from positions + cost_basis)
+                        explicit_lots = pdata.get("fifo_lots") or {}
+                        if isinstance(explicit_lots, dict) and explicit_lots:
+                            for sym, lot_list in explicit_lots.items():
+                                for idx, lot in enumerate(lot_list or []):
+                                    q_s = _dec_str(lot.get("qty_dec", lot.get("qty", "0")))
+                                    p_s = _dec_str(lot.get("price_dec", lot.get("price", "0")))
+                                    if Decimal(q_s) <= Decimal("0"):
+                                        continue
+                                    lot_id = lot.get("lot_id") or f"mig-lot-{sym}-{idx}"
+                                    conn.execute(
+                                        """
+                                        INSERT OR IGNORE INTO fifo_lots (lot_id, symbol, remaining_qty, unit_cost, acquired_at_utc, order_id)
+                                        VALUES (?, ?, ?, ?, ?, ?)
+                                        """,
+                                        (lot_id, str(sym).upper(), q_s, p_s, lot.get("acquired_at_utc") or now_iso, lot.get("order_id") or ""),
+                                    )
+                                    report["imported"]["fifo_lots"] += 1
+                        else:
+                            positions = pdata.get("positions") or {}
+                            cost_basis = pdata.get("cost_basis") or {}
+                            if isinstance(positions, dict):
+                                for sym, raw_q in positions.items():
+                                    q_s = _dec_str(raw_q, "0")
+                                    if Decimal(q_s) <= Decimal("0"):
+                                        continue
+                                    c_s = _dec_str(cost_basis.get(sym, "0"), "0")
+                                    conn.execute(
+                                        """
+                                        INSERT OR IGNORE INTO fifo_lots (lot_id, symbol, remaining_qty, unit_cost, acquired_at_utc, order_id)
+                                        VALUES (?, ?, ?, ?, ?, ?)
+                                        """,
+                                        (f"mig-pos-{sym}", str(sym).upper(), q_s, c_s, now_iso, "legacy_import"),
+                                    )
+                                    report["imported"]["fifo_lots"] += 1
+
+                        # Import idempotency keys
+                        ik_map = pdata.get("idempotency_keys") or {}
+                        if isinstance(ik_map, dict):
+                            for ik, oid in ik_map.items():
                                 conn.execute(
-                                    """
-                                    INSERT OR IGNORE INTO strategy_lifecycle_state (
-                                        strategy_id, lifecycle, confidence_score, payload_json, updated_at_utc
-                                    ) VALUES (?, ?, ?, ?, ?)
-                                    """,
-                                    (
-                                        sid,
-                                        str(sdict.get("lifecycle", "INCUBATING")),
-                                        float(sdict.get("confidence_score", 50.0)),
-                                        json.dumps(sdict, sort_keys=True),
-                                        now_iso,
-                                    ),
+                                    "INSERT OR IGNORE INTO idempotency_keys (idempotency_key, order_id, client_order_id, created_at_utc) VALUES (?, ?, ?, ?)",
+                                    (str(ik), str(oid), f"mig-cid-{oid}", now_iso),
                                 )
-                            migrated["strategies"] = True
-                    except Exception:
-                        pass
 
-            if system_state_json_path and os.path.exists(system_state_json_path):
-                cnt = conn.execute("SELECT COUNT(*) FROM system_control_state").fetchone()[0]
-                if cnt == 0:
+                        # Import processed fill IDs
+                        for fuid in (pdata.get("processed_fill_ids") or []):
+                            conn.execute(
+                                "INSERT OR IGNORE INTO processed_fills (fill_uid, processed_at_utc) VALUES (?, ?)",
+                                (str(fuid), now_iso),
+                            )
+
+                        # Import order intents
+                        raw_orders = pdata.get("order_intents") or pdata.get("orders") or {}
+                        order_items = raw_orders.values() if isinstance(raw_orders, dict) else (raw_orders if isinstance(raw_orders, list) else [])
+                        for odict in order_items:
+                            if not isinstance(odict, dict) or not odict.get("order_id"):
+                                continue
+                            oid = str(odict["order_id"])
+                            cid = str(odict.get("client_order_id") or f"mig-cid-{oid}")
+                            ik = next((k for k, v in ik_map.items() if v == oid), f"mig-ik-{oid}") if isinstance(ik_map, dict) else f"mig-ik-{oid}"
+                            conn.execute(
+                                """
+                                INSERT OR IGNORE INTO order_intents (
+                                    intent_id, client_order_id, idempotency_key, broker_order_id,
+                                    strategy_id, symbol, action, quantity, filled_quantity, filled_avg_price,
+                                    order_type, limit_price, environment, lifecycle_state, payload_json,
+                                    created_at_utc, updated_at_utc
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    oid,
+                                    cid,
+                                    ik,
+                                    oid,
+                                    str(odict.get("strategy_id", "legacy")),
+                                    str(odict.get("symbol", "")).upper(),
+                                    str(odict.get("action", "BUY")),
+                                    _dec_str(odict.get("quantity", "0")),
+                                    _dec_str(odict.get("filled_quantity", "0")),
+                                    _dec_str(odict.get("filled_avg_price", "0")),
+                                    str(odict.get("order_type", "LIMIT")),
+                                    _dec_str(odict.get("limit_price")) if odict.get("limit_price") is not None else None,
+                                    str(odict.get("environment", "PAPER")),
+                                    str(odict.get("current_state", "CREATED")),
+                                    json.dumps(odict, sort_keys=True),
+                                    str(odict.get("created_at_utc") or now_iso),
+                                    now_iso,
+                                ),
+                            )
+                            report["imported"]["order_intents"] += 1
+
+                        # Import fill records from history if present
+                        for idx, h in enumerate(pdata.get("history") or []):
+                            if not isinstance(h, dict) or str(h.get("status", "")).upper() not in ("FILLED", "PARTIALLY_FILLED"):
+                                continue
+                            f_qty = _dec_str(h.get("filled_quantity", "0"))
+                            f_px = _dec_str(h.get("filled_avg_price", "0"))
+                            if Decimal(f_qty) <= Decimal("0") or Decimal(f_px) <= Decimal("0"):
+                                continue
+                            oid = str(h.get("order_id") or f"hist-{idx}")
+                            fuid = f"mig-{oid}:cum:{f_qty}"
+                            conn.execute(
+                                """
+                                INSERT OR IGNORE INTO fill_events (
+                                    fill_uid, order_id, symbol, action, delta_qty, incremental_price,
+                                    cumulative_qty, cumulative_avg_price, fee, processed_at_utc
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '0', ?)
+                                """,
+                                (
+                                    fuid,
+                                    oid,
+                                    str(h.get("symbol", "")).upper(),
+                                    str(h.get("action", "BUY")),
+                                    f_qty,
+                                    f_px,
+                                    f_qty,
+                                    f_px,
+                                    str(h.get("filled_at_utc") or h.get("created_at_utc") or now_iso),
+                                ),
+                            )
+                            conn.execute("INSERT OR IGNORE INTO processed_fills (fill_uid, processed_at_utc) VALUES (?, ?)", (fuid, now_iso))
+                            report["imported"]["fill_events"] += 1
+
+                        report["portfolio"] = True
+                    except Exception as exc:
+                        report["failed"]["portfolio"] += 1
+                        report["errors"].append(f"portfolio_migration_error: {exc}")
+                        raise
+
+            if sdata is not None:
+                cnt = conn.execute("SELECT COUNT(*) FROM strategy_lifecycle_state").fetchone()[0]
+                if cnt > 0:
+                    report["skipped"]["strategies"] += 1
+                else:
+                    raw_items = sdata.get("strategies", sdata) if isinstance(sdata, dict) else sdata
+                    iter_items: List[Dict[str, Any]] = []
+                    if isinstance(raw_items, list):
+                        iter_items = [x for x in raw_items if isinstance(x, dict)]
+                    elif isinstance(raw_items, dict):
+                        for sid_k, sdict in raw_items.items():
+                            if isinstance(sdict, dict):
+                                s_copy = dict(sdict)
+                                s_copy.setdefault("strategy_id", sid_k)
+                                iter_items.append(s_copy)
                     try:
-                        with open(system_state_json_path, "r", encoding="utf-8") as f:
-                            stdata = json.load(f)
-                        conn.execute(
-                            """
-                            INSERT OR IGNORE INTO system_control_state (
-                                state_key, payload_json, updated_at_utc
-                            ) VALUES ('system_state', ?, ?)
-                            """,
-                            (json.dumps(stdata, sort_keys=True), now_iso),
-                        )
-                        migrated["system_state"] = True
-                    except Exception:
-                        pass
-        return migrated
+                        for sdict in iter_items:
+                            sid = sdict.get("strategy_id")
+                            if not sid:
+                                raise ValueError("Legacy strategy entry missing strategy_id")
+                            conn.execute(
+                                """
+                                INSERT OR IGNORE INTO strategy_lifecycle_state (
+                                    strategy_id, lifecycle, confidence_score, payload_json, updated_at_utc
+                                ) VALUES (?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    str(sid),
+                                    str(sdict.get("lifecycle", "INCUBATING")),
+                                    float(sdict.get("confidence_score", 50.0)),
+                                    json.dumps(sdict, sort_keys=True),
+                                    now_iso,
+                                ),
+                            )
+                            report["imported"]["strategies"] += 1
+                        if report["imported"]["strategies"] > 0:
+                            report["strategies"] = True
+                    except Exception as exc:
+                        report["failed"]["strategies"] += 1
+                        report["errors"].append(f"strategies_migration_error: {exc}")
+                        raise
+
+            if stdata is not None:
+                cnt = conn.execute("SELECT COUNT(*) FROM system_control_state WHERE state_key = 'system_state'").fetchone()[0]
+                if cnt > 0:
+                    report["skipped"]["system_state"] += 1
+                else:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO system_control_state (
+                            state_key, payload_json, updated_at_utc
+                        ) VALUES ('system_state', ?, ?)
+                        """,
+                        (json.dumps(stdata, sort_keys=True), now_iso),
+                    )
+                    report["imported"]["system_state"] += 1
+                    report["system_state"] = True
+
+            # Record migration audit report in system_control_state
+            if report["portfolio"] or report["strategies"] or report["system_state"]:
+                conn.execute(
+                    """
+                    INSERT INTO system_control_state (state_key, payload_json, updated_at_utc)
+                    VALUES ('legacy_migration_report', ?, ?)
+                    ON CONFLICT(state_key) DO UPDATE SET
+                        payload_json = excluded.payload_json,
+                        updated_at_utc = excluded.updated_at_utc
+                    """,
+                    (json.dumps(report, sort_keys=True), now_iso),
+                )
+        return report
 
     def append(self, event: EventEnvelope, destinations: Optional[List[str]] = None) -> int:
         """Atomically append an event to the ledger and enqueue to the outbox."""
