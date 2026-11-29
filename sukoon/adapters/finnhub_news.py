@@ -97,6 +97,39 @@ class FinnhubNewsAdapter(BaseProviderAdapter):
         sanitized = "".join(ch for ch in sanitized if ch.isprintable())
         return sanitized.strip()
 
+    def parse_news_item(
+        self,
+        headline: str,
+        summary: str,
+        source: str,
+        symbol: str,
+        timestamp_utc: Optional[str] = None
+    ) -> EventEnvelope:
+        """
+        Normalize and sanitize incoming news items into a canonical EventEnvelope
+        with prompt-injection defense and untrusted data tagging (G05-R02).
+        """
+        now_str = timestamp_utc or datetime.now(timezone.utc).isoformat()
+        clean_headline = self.sanitize_news_content(headline)
+        clean_summary = self.sanitize_news_content(summary)
+
+        payload = {
+            "symbol": symbol.upper(),
+            "headline": clean_headline,
+            "summary": clean_summary,
+            "news_source": source,
+            "provider": "finnhub",
+            "untrusted_data": True
+        }
+
+        return EventEnvelope.create(
+            event_type="market.news.received",
+            source="finnhub_news",
+            payload=payload,
+            environment="PAPER",
+            occurred_at_utc=now_str
+        )
+
     @staticmethod
     def compute_sentiment(headline: str, summary: str) -> Dict[str, Any]:
         """Calculates a heuristic financial sentiment score and classification."""

@@ -19,6 +19,8 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 
+from sukoon.research.saig import SAIGEngine, SAIGVerdict, AdversarialSeverity
+
 
 class StrategyLifecycle(str, Enum):
     DISCOVERED = "DISCOVERED"                   # Newly synthesized hypothesis
@@ -101,6 +103,7 @@ class StrategyEvolutionManager:
         self.confidence_threshold_high: float = 75.0   # Upheld for production / real money
         self.confidence_threshold_drop: float = 45.0   # Automatically dropped
         self.max_concurrent_active: int = 4
+        self.saig_engine = SAIGEngine()
 
         self._load_from_disk()
 
@@ -297,22 +300,47 @@ class StrategyEvolutionManager:
         final_score = round(max(15.0, min(95.0, score)), 1)
         strat.confidence_score = final_score
 
+        # Check SAIG adversarial audit before promoting to CONFIDENT_ACTIVE
+        saig_verdict = self.audit_strategy(strat.strategy_id)
+
         if is_warmup:
             # CANNOT DROP DURING WARMUP! Protects against premature rejection on short-term noise.
-            strat.lifecycle = StrategyLifecycle.CONFIDENT_ACTIVE if final_score >= self.confidence_threshold_high else StrategyLifecycle.INCUBATING
-            strat.confidence_rationale = (
-                f"INCUBATION WARMUP: Sample size ({strat.total_trades}/{min_required_trades} trades). "
-                f"Protected by 7-day minimum statistical observation window. Smoothed Win Rate: {smoothed_win_rate:.1f}%. "
-                f"Confidence: {final_score}%."
-            )
+            if final_score >= self.confidence_threshold_high and saig_verdict.critical_objections_count == 0:
+                strat.lifecycle = StrategyLifecycle.CONFIDENT_ACTIVE
+                strat.confidence_rationale = (
+                    f"INCUBATION WARMUP: Sample size ({strat.total_trades}/{min_required_trades} trades). "
+                    f"Cleared SAIG critical audit ({saig_verdict.verdict}). Confidence: {final_score}%."
+                )
+            elif final_score >= self.confidence_threshold_high and saig_verdict.critical_objections_count > 0:
+                crit_reasons = [o.objection_title for o in saig_verdict.objections if o.severity == AdversarialSeverity.P0_CRITICAL]
+                strat.lifecycle = StrategyLifecycle.INCUBATING
+                strat.confidence_rationale = (
+                    f"SAIG BLOCKED: Promotion held in incubation due to critical objections: {', '.join(crit_reasons[:2])}. "
+                    f"Sample size ({strat.total_trades}/{min_required_trades} trades)."
+                )
+            else:
+                strat.lifecycle = StrategyLifecycle.INCUBATING
+                strat.confidence_rationale = (
+                    f"INCUBATION WARMUP: Sample size ({strat.total_trades}/{min_required_trades} trades). "
+                    f"Protected by 7-day minimum statistical observation window. Smoothed Win Rate: {smoothed_win_rate:.1f}%. "
+                    f"Confidence: {final_score}%."
+                )
         else:
             # Full statistical evaluation after minimum trades achieved
             if final_score >= self.confidence_threshold_high:
-                strat.lifecycle = StrategyLifecycle.CONFIDENT_ACTIVE
-                strat.confidence_rationale = (
-                    f"UPHELD FOR REAL MONEY: Confidence {final_score}% statistically verified over {strat.total_trades} trades. "
-                    f"Win rate {strat.win_rate}%, Sharpe {strat.sharpe_ratio:.2f}. Approved for production sizing."
-                )
+                if saig_verdict.critical_objections_count == 0:
+                    strat.lifecycle = StrategyLifecycle.CONFIDENT_ACTIVE
+                    strat.confidence_rationale = (
+                        f"UPHELD FOR REAL MONEY: Confidence {final_score}% statistically verified over {strat.total_trades} trades. "
+                        f"Win rate {strat.win_rate}%, Sharpe {strat.sharpe_ratio:.2f}. Cleared all 15 SAIG attacks ({saig_verdict.verdict})."
+                    )
+                else:
+                    crit_reasons = [o.objection_title for o in saig_verdict.objections if o.severity == AdversarialSeverity.P0_CRITICAL]
+                    strat.lifecycle = StrategyLifecycle.PROBATION
+                    strat.confidence_rationale = (
+                        f"SAIG PROBATION: High confidence ({final_score}%) blocked from production by critical objection: "
+                        f"{', '.join(crit_reasons[:2])}."
+                    )
             elif final_score < self.confidence_threshold_drop:
                 strat.lifecycle = StrategyLifecycle.DROPPED
                 strat.confidence_rationale = (
@@ -327,6 +355,33 @@ class StrategyEvolutionManager:
 
         strat.last_evaluated_utc = datetime.now(timezone.utc).isoformat()
         self.save_to_disk()
+
+    def audit_strategy(self, strategy_id: str) -> SAIGVerdict:
+        """Runs the 15 concrete adversarial stress-tests of SAIG (Group 15) against the strategy."""
+        strat = self.strategies.get(strategy_id)
+        if not strat:
+            raise KeyError(f"Strategy {strategy_id} not found.")
+
+        win_p = max(0.2, min(0.8, (strat.win_rate / 100.0) if strat.total_trades > 0 else 0.55))
+        tp = strat.parameters.get("take_profit_pct", 2.0) / 100.0
+        sl = strat.parameters.get("stop_loss_pct", 1.2) / 100.0
+
+        n_samples = max(20, strat.total_trades)
+        is_ret = []
+        oos_ret = []
+        for i in range(n_samples):
+            r = tp if (i % 10) < int(win_p * 10) else -sl
+            if i < n_samples // 2:
+                is_ret.append(r)
+            else:
+                oos_ret.append(r)
+
+        return self.saig_engine.evaluate_strategy_candidate(
+            strategy_spec=asdict(strat),
+            in_sample_returns=is_ret,
+            out_of_sample_returns=oos_ret,
+            historical_trades=[]
+        )
 
     def record_trade_outcome(self, strategy_id: str, pnl: float, pct_return: float) -> None:
         """Invoked when an autonomous paper order closes or fills."""

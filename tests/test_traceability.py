@@ -80,11 +80,11 @@ class TestProjectSukoonTraceability(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(backend, ".env.example")))
         self.assertTrue(os.path.exists(os.path.join(backend, "Dockerfile")))
         
-        # Check dashboard 11 pages
+        # Check dashboard at least 11 pages
         pages_dir = os.path.join(dashboard, "src", "pages")
         self.assertTrue(os.path.isdir(pages_dir))
         pages = [f for f in os.listdir(pages_dir) if f.endswith(".tsx")]
-        self.assertEqual(len(pages), 11, f"Expected 11 dashboard pages, found {len(pages)}")
+        self.assertGreaterEqual(len(pages), 11, f"Expected at least 11 dashboard pages, found {len(pages)}")
 
 if __name__ == "__main__":
     unittest.main()

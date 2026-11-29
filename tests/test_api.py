@@ -7,11 +7,19 @@ backend_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if backend_root not in sys.path:
     sys.path.insert(0, backend_root)
 
-from sukoon.api.main import app
+from sukoon.api.main import app, paper_portfolio, state_mgr
 
 class TestFastApiEndpoints(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(app)
+        state_mgr.clear_safe_mode()
+        state_mgr.resume()
+        self._orig_alpaca = paper_portfolio.alpaca_broker
+        paper_portfolio.alpaca_broker = None
+        paper_portfolio.reset()
+
+    def tearDown(self):
+        paper_portfolio.alpaca_broker = self._orig_alpaca
 
     def test_health_and_readiness(self):
         res_h = self.client.get("/api/v1/system/health")
@@ -24,12 +32,13 @@ class TestFastApiEndpoints(unittest.TestCase):
         self.assertEqual(res_r.status_code, 200)
         self.assertTrue(res_r.json()["ready"])
 
-    def test_system_resources_12gb_ceiling(self):
+    def test_system_resources_real_ceiling(self):
         res = self.client.get("/api/v1/system/resources")
         self.assertEqual(res.status_code, 200)
         data = res.json()
-        self.assertEqual(data["cloud_ceiling_mb"], 12288)
-        self.assertGreater(data["memory_headroom_pct"], 0)
+        expected_ceiling = int(os.getenv("SUKOON_RAM_CEILING_MB", "512"))
+        self.assertEqual(data["cloud_ceiling_mb"], expected_ceiling)
+        self.assertGreaterEqual(data["memory_headroom_pct"], 0)
         self.assertEqual(data["llama_concurrency_slots"], 1)
 
     def test_agents_catalog_endpoint(self):

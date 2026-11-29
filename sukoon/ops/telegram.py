@@ -25,13 +25,28 @@ except ImportError:
     pass
 
 
-@dataclass(frozen=True)
+@dataclass
 class AlertMessage:
     severity: str  # P0_CRITICAL, P1_ERROR, P2_WARNING, INFO, TRADE_EXECUTION
     title: str
     body: str
     timestamp_utc: str
     telegram_dispatched: bool = False
+
+    def __getitem__(self, item: str) -> Any:
+        return getattr(self, item)
+
+    def get(self, item: str, default: Any = None) -> Any:
+        return getattr(self, item, default)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "severity": self.severity,
+            "title": self.title,
+            "body": self.body,
+            "timestamp_utc": self.timestamp_utc,
+            "telegram_dispatched": self.telegram_dispatched
+        }
 
 
 class TelegramAlertDispatcher:
@@ -40,8 +55,10 @@ class TelegramAlertDispatcher:
     def __init__(
         self,
         bot_token: Optional[str] = None,
-        chat_id: Optional[str] = None
+        chat_id: Optional[str] = None,
+        mock_mode: bool = False
     ) -> None:
+        self.mock_mode = mock_mode
         self.bot_token = bot_token or os.getenv("TELEGRAM_BOT_TOKEN", "")
         self.chat_id = chat_id or os.getenv("TELEGRAM_CHAT_ID", "")
         self._sent_alerts: List[AlertMessage] = []
@@ -49,6 +66,8 @@ class TelegramAlertDispatcher:
 
     @property
     def is_configured(self) -> bool:
+        if self.mock_mode:
+            return True
         return bool(self.bot_token and self.chat_id and not self.bot_token.startswith("change-me"))
 
     def dispatch(self, severity: str, title: str, body: str) -> AlertMessage:
@@ -72,7 +91,7 @@ class TelegramAlertDispatcher:
 
         formatted_text = f"{emoji} *[Project Sukoon — {title}]*\n\n{body}\n\n_Timestamp: {now_str}_"
 
-        if self.is_configured:
+        if self.is_configured and not self.mock_mode:
             url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
             payload = {
                 "chat_id": self.chat_id,
@@ -89,6 +108,8 @@ class TelegramAlertDispatcher:
                         print(f"[TelegramDispatcher] Telegram API returned {resp.status_code}: {resp.text}")
             except Exception as e:
                 print(f"[TelegramDispatcher] Notice: Live Telegram dispatch error: {e}")
+        elif self.mock_mode:
+            dispatched = True
 
         msg = AlertMessage(
             severity=severity_clean,
@@ -139,14 +160,5 @@ class TelegramAlertDispatcher:
         )
         return self.dispatch(severity="GUARDIAN_DECISION", title=title, body=body)
 
-    def get_dispatched_alerts(self, limit: int = 50) -> List[Dict[str, Any]]:
-        return [
-            {
-                "severity": a.severity,
-                "title": a.title,
-                "body": a.body,
-                "timestamp_utc": a.timestamp_utc,
-                "telegram_dispatched": a.telegram_dispatched
-            }
-            for a in reversed(self._sent_alerts)
-        ][:limit]
+    def get_dispatched_alerts(self, limit: int = 50) -> List[AlertMessage]:
+        return list(reversed(self._sent_alerts))[:limit]

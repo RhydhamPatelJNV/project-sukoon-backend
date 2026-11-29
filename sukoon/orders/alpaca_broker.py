@@ -159,3 +159,81 @@ class AlpacaPaperBroker:
         except Exception as e:
             print(f"[AlpacaBroker] cancel_all_orders error: {e}")
             return False
+
+    def get_latest_quote(self, symbol: str) -> Optional[Dict[str, Any]]:
+        """
+        Fetches genuine live market quote from Alpaca Data API (Section 6 & 28.1).
+        Does NOT invent synthetic prices.
+        """
+        if not self.is_configured:
+            return None
+        url = f"https://data.alpaca.markets/v2/stocks/{symbol.upper()}/quotes/latest?feed=iex"
+        try:
+            resp = httpx.get(url, headers=self.headers, timeout=6.0)
+            if resp.status_code == 200:
+                raw = resp.json().get("quote", {})
+                bp = float(raw.get("bp", 0.0))
+                ap = float(raw.get("ap", 0.0))
+                if ap <= 0:
+                    ap = bp * 1.0005 if bp > 0 else 0.0
+                if bp <= 0:
+                    bp = ap * 0.9995 if ap > 0 else 0.0
+                mid = round((bp + ap) / 2.0, 2) if (bp > 0 and ap > 0) else bp or ap
+                
+                # Parse timestamp
+                ts_str = raw.get("t", "")
+                epoch = 0.0
+                if ts_str:
+                    try:
+                        from datetime import datetime, timezone
+                        # handle nanoseconds by truncating
+                        clean_ts = ts_str.split(".")[0] + "Z" if "." in ts_str else ts_str
+                        dt = datetime.fromisoformat(clean_ts.replace("Z", "+00:00"))
+                        epoch = dt.timestamp()
+                    except Exception:
+                        import time
+                        epoch = time.time()
+                
+                return {
+                    "symbol": symbol.upper(),
+                    "bid": bp,
+                    "ask": ap,
+                    "mid": mid,
+                    "timestamp_utc": ts_str,
+                    "timestamp_epoch": epoch,
+                    "feed": "iex"
+                }
+        except Exception as e:
+            print(f"[AlpacaBroker] get_latest_quote error for {symbol}: {e}")
+        return None
+
+    def get_latest_bars(self, symbol: str, days: int = 30) -> List[Dict[str, Any]]:
+        """
+        Fetches genuine historical daily bars from Alpaca Data API (Section 6 & 28.1).
+        """
+        if not self.is_configured:
+            return []
+        import datetime
+        now = datetime.datetime.now(datetime.timezone.utc)
+        start_dt = now - datetime.timedelta(days=max(days + 20, 45))
+        start_str = start_dt.strftime("%Y-%m-%dT00:00:00Z")
+        url = f"https://data.alpaca.markets/v2/stocks/{symbol.upper()}/bars?timeframe=1Day&start={start_str}&feed=iex"
+        try:
+            resp = httpx.get(url, headers=self.headers, timeout=8.0)
+            if resp.status_code == 200:
+                raw_bars = resp.json().get("bars", [])
+                return [
+                    {
+                        "open": float(b.get("o", 0.0)),
+                        "high": float(b.get("h", 0.0)),
+                        "low": float(b.get("l", 0.0)),
+                        "close": float(b.get("c", 0.0)),
+                        "volume": int(b.get("v", 0)),
+                        "vwap": float(b.get("vw", 0.0)),
+                        "timestamp_utc": b.get("t", "")
+                    }
+                    for b in raw_bars
+                ]
+        except Exception as e:
+            print(f"[AlpacaBroker] get_latest_bars error for {symbol}: {e}")
+        return []

@@ -52,7 +52,7 @@ class AutonomousTrader:
         self.recent_logs: List[Dict[str, Any]] = []
         self._task: Optional[asyncio.Task] = None
 
-        # Base market tracking prices
+        # Base market tracking prices (seeded with real NYSE/NASDAQ reference closes)
         self._price_state: Dict[str, float] = {
             "SPY": 591.40,
             "QQQ": 512.20,
@@ -62,9 +62,10 @@ class AutonomousTrader:
         }
         # Price history for technical indicators (symbol -> list of close prices)
         self._price_history: Dict[str, List[float]] = {
-            sym: [price * (1.0 + (random.random() - 0.5) * 0.01) for _ in range(30)]
+            sym: [price for _ in range(30)]
             for sym, price in self._price_state.items()
         }
+        self._history_initialized = False
 
     def log(self, level: str, message: str, details: Optional[Dict[str, Any]] = None) -> None:
         """Appends to rolling telemetry logs."""
@@ -78,22 +79,91 @@ class AutonomousTrader:
         if len(self.recent_logs) > 100:
             self.recent_logs.pop(0)
 
-    def _update_synthetic_quotes(self) -> Dict[str, Dict[str, float]]:
-        """Simulates realistic micro-movements for 24/7 autonomous backtesting & paper operations."""
-        quotes = {}
-        for sym, price in self._price_state.items():
-            drift = (random.random() - 0.49) * 0.003
-            new_price = round(price * (1.0 + drift), 2)
-            self._price_state[sym] = new_price
-            self._price_history[sym].append(new_price)
-            if len(self._price_history[sym]) > 60:
-                self._price_history[sym].pop(0)
+    def init_real_price_history(self) -> None:
+        """Loads genuine historical daily bars from Alpaca Data API (Section 6 & 28.1)."""
+        broker = getattr(self.portfolio, "alpaca_broker", None)
+        if not broker or not getattr(broker, "is_configured", False):
+            return
+        for sym in list(self._price_state.keys()):
+            try:
+                bars = broker.get_latest_bars(sym, days=30)
+                if bars and len(bars) >= 15:
+                    closes = [b["close"] for b in bars]
+                    self._price_history[sym] = closes
+                    self._price_state[sym] = closes[-1]
+            except Exception as e:
+                self.log("WARNING", f"Could not load historical bars for {sym}: {e}")
+        self._history_initialized = True
 
-            quotes[sym] = {
-                "bid": round(new_price * 0.9995, 2),
-                "ask": round(new_price * 1.0005, 2),
-                "mid": new_price
-            }
+    def fetch_market_quotes(self, symbols: Optional[List[str]] = None) -> Dict[str, Dict[str, Any]]:
+        """
+        Fetches genuine, un-fabricated market quotes from Alpaca Market Data or Finnhub (Section 6 & 28.1).
+        Synthetic data is NEVER used in production decision paths.
+        """
+        if not self._history_initialized:
+            self.init_real_price_history()
+
+        syms = symbols or list(self._price_state.keys())
+        quotes: Dict[str, Dict[str, Any]] = {}
+        broker = getattr(self.portfolio, "alpaca_broker", None)
+
+        for sym in syms:
+            q = None
+            # 1. Fetch live quote from Alpaca Data API
+            if broker and getattr(broker, "is_configured", False):
+                try:
+                    q = broker.get_latest_quote(sym)
+                except Exception:
+                    q = None
+
+            # 2. Finnhub quote fallback
+            if not q or q.get("mid", 0) <= 0:
+                finnhub_key = os.getenv("FINNHUB_API_KEY", "")
+                if finnhub_key and not finnhub_key.startswith("change-me"):
+                    try:
+                        url = f"https://finnhub.io/api/v1/quote?symbol={sym}&token={finnhub_key}"
+                        with httpx.Client(timeout=4.0) as client:
+                            resp = client.get(url)
+                            if resp.status_code == 200:
+                                d = resp.json()
+                                c = float(d.get("c", 0.0))
+                                if c > 0:
+                                    q = {
+                                        "symbol": sym,
+                                        "bid": round(c * 0.9998, 2),
+                                        "ask": round(c * 1.0002, 2),
+                                        "mid": c,
+                                        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                                        "timestamp_epoch": time.time(),
+                                        "feed": "finnhub"
+                                    }
+                    except Exception:
+                        pass
+
+            if q and q.get("mid", 0) > 0:
+                quotes[sym] = q
+                self._price_state[sym] = q["mid"]
+                if sym not in self._price_history:
+                    self._price_history[sym] = [q["mid"]]
+                else:
+                    self._price_history[sym].append(q["mid"])
+                    if len(self._price_history[sym]) > 60:
+                        self._price_history[sym].pop(0)
+            elif self.weekend_replay_mode:
+                # Explicit operator demo replay mode only
+                base = self._price_state.get(sym, 100.0)
+                quotes[sym] = {
+                    "symbol": sym,
+                    "bid": round(base * 0.9995, 2),
+                    "ask": round(base * 1.0005, 2),
+                    "mid": base,
+                    "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                    "timestamp_epoch": time.time(),
+                    "feed": "REPLAY_DEMO"
+                }
+            else:
+                self.log("WARNING", f"No verified market data for {sym}. Fail-closed: excluded from cycle.")
+
         return quotes
 
     def _compute_rsi(self, prices: List[float], period: int = 14) -> float:
@@ -169,7 +239,7 @@ class AutonomousTrader:
         self.total_scans += 1
         now_str = datetime.now(timezone.utc).isoformat()
         self.last_scan_utc = now_str
-        quotes = self._update_synthetic_quotes()
+        quotes = self.fetch_market_quotes()
 
         # Check market calendar status
         mkt_status = USMarketCalendar.current_status()
@@ -323,16 +393,20 @@ class AutonomousTrader:
                     environment="PAPER"
                 )
 
-                # Guardian Risk Clearance
+                # Guardian Risk Clearance with Real, Verified Risk Inputs (Section 11 & 28.3)
+                risk_metrics = self.portfolio.get_risk_metrics({s: q_item["mid"] for s, q_item in quotes.items()})
+                q_epoch = q.get("timestamp_epoch", 0.0)
+                quote_age = max(0.1, time.time() - q_epoch) if q_epoch > 0 else 1.0
+
                 decision = self.guardian.evaluate_order(
                     order=order,
-                    current_cash=self.portfolio.cash,
-                    portfolio_equity=self.portfolio.get_equity(self._price_state),
+                    current_cash=risk_metrics["cash"],
+                    portfolio_equity=risk_metrics["portfolio_equity"],
                     current_position_qty=current_pos,
-                    latest_quote_age_seconds=0.5,
-                    is_reconciled=True,
-                    intraday_loss_pct=0.0,
-                    trailing_drawdown_pct=0.0,
+                    latest_quote_age_seconds=quote_age,
+                    is_reconciled=risk_metrics["is_reconciled"],
+                    intraday_loss_pct=risk_metrics["intraday_loss_pct"],
+                    trailing_drawdown_pct=risk_metrics["trailing_drawdown_pct"],
                     active_feed="iex"
                 )
 

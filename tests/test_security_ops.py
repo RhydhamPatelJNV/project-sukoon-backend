@@ -33,7 +33,8 @@ class TestSecurityAndOperations(unittest.TestCase):
     def test_safe_mode_p0_incident_escalation(self):
         ks = KillSwitchController()
         alerts = TelegramAlertDispatcher(mock_mode=True)
-        sm = SafeModeManager(kill_switch=ks, alert_dispatcher=alerts)
+        from sukoon.ops.safe_mode import SystemStateManager
+        sm = SafeModeManager(kill_switch=ks, alert_dispatcher=alerts, state_mgr=SystemStateManager(persistence_path=None))
 
         # Trigger P0 incident
         sm.handle_incident(

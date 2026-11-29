@@ -27,6 +27,26 @@ class DataQualityEngine:
         self.max_quote_spread_pct = max_quote_spread_pct
         self.max_single_tick_jump_pct = max_single_tick_jump_pct
         self.stale_threshold_seconds = stale_threshold_seconds
+        self.quotes_validated_count: int = 0
+        self.bars_validated_count: int = 0
+        self.quarantined_count: int = 0
+        self.latency_samples: List[float] = []
+
+    def record_latency(self, latency_ms: float) -> None:
+        self.latency_samples.append(latency_ms)
+        if len(self.latency_samples) > 100:
+            self.latency_samples.pop(0)
+
+    def get_report(self) -> Dict[str, Any]:
+        avg_lat = round(sum(self.latency_samples) / len(self.latency_samples), 1) if self.latency_samples else 0.0
+        return {
+            "active_feed": "iex",
+            "feed_caveat": "IEX_PARTIAL_MARKET_VOLUME (Alpaca Basic Tier)",
+            "quotes_validated_today": self.quotes_validated_count,
+            "bars_validated_today": self.bars_validated_count,
+            "quarantined_items_count": self.quarantined_count,
+            "average_latency_ms": avg_lat
+        }
 
     def validate_quote(
         self,
@@ -36,10 +56,12 @@ class DataQualityEngine:
         ask_size: int,
         prev_close: Optional[float] = None
     ) -> tuple[DataQualityStatus, List[str]]:
+        self.quotes_validated_count += 1
         reasons: List[str] = []
 
         if bid_price <= 0 or ask_price <= 0:
             reasons.append("Non-positive bid/ask price")
+            self.quarantined_count += 1
             return DataQualityStatus.QUARANTINED, reasons
 
         if bid_price > ask_price:
@@ -62,6 +84,7 @@ class DataQualityEngine:
 
         if bid_size < 0 or ask_size < 0:
             reasons.append("Negative quote sizes")
+            self.quarantined_count += 1
             return DataQualityStatus.QUARANTINED, reasons
 
         return DataQualityStatus.VALIDATED, ["Quote passes all deterministic checks"]
@@ -74,19 +97,23 @@ class DataQualityEngine:
         close_p: float,
         volume: int
     ) -> tuple[DataQualityStatus, List[str]]:
+        self.bars_validated_count += 1
         reasons: List[str] = []
 
         # High must be the highest, Low the lowest
         if not (low_p <= open_p <= high_p and low_p <= close_p <= high_p):
             reasons.append(f"OHLC envelope violation: O={open_p}, H={high_p}, L={low_p}, C={close_p}")
+            self.quarantined_count += 1
             return DataQualityStatus.QUARANTINED, reasons
 
         if any(p <= 0 for p in [open_p, high_p, low_p, close_p]):
             reasons.append("Non-positive bar price detected")
+            self.quarantined_count += 1
             return DataQualityStatus.QUARANTINED, reasons
 
         if volume < 0:
             reasons.append(f"Negative volume: {volume}")
+            self.quarantined_count += 1
             return DataQualityStatus.QUARANTINED, reasons
 
         return DataQualityStatus.VALIDATED, ["Bar passes OHLC integrity check"]

@@ -50,6 +50,41 @@ class SymbolMaster:
     def get_instrument(self, symbol: str) -> Optional[Instrument]:
         return self._universe.get(symbol.upper())
 
+    def list_active_symbols(self) -> List[Dict[str, Any]]:
+        """Returns all approved, tradable symbols in the active universe (Section 14 & 28.7)."""
+        return [
+            {
+                "symbol": inst.symbol,
+                "name": inst.name,
+                "asset_class": inst.asset_class,
+                "exchange": inst.exchange,
+                "is_active": inst.is_active,
+                "extended_hours_eligible": inst.extended_hours_eligible
+            }
+            for inst in self._universe.values()
+            if inst.is_active and inst.symbol not in self._blacklist
+        ]
+
+    def add_instrument(
+        self,
+        symbol: str,
+        name: str,
+        asset_class: str = "US_EQUITY",
+        exchange: str = "NASDAQ",
+        extended_hours: bool = False
+    ) -> Instrument:
+        """Dynamically registers an eligible screened instrument into the active universe."""
+        inst = Instrument(
+            symbol=symbol.upper(),
+            name=name,
+            asset_class=asset_class,
+            exchange=exchange,
+            is_active=True,
+            extended_hours_eligible=extended_hours
+        )
+        self._universe[inst.symbol] = inst
+        return inst
+
     def is_tradable(self, symbol: str) -> tuple[bool, str]:
         sym = symbol.upper()
         if sym in self._blacklist:

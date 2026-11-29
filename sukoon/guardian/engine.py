@@ -4,8 +4,10 @@ Deterministic, isolated, and non-overridable by Cortex or LLMs.
 """
 from __future__ import annotations
 
+import os
+import time
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 from sukoon.data.symbols import SymbolMaster
 from sukoon.guardian.kill_switch import KillSwitchController
 from sukoon.guardian.lrs_check import LRSComplianceChecker
@@ -19,11 +21,22 @@ class SukoonGuardianEngine:
     def __init__(
         self,
         policy: Optional[GuardianPolicy] = None,
-        signing_key: str = "SECURE_GUARDIAN_SECRET_KEY_32_BYTES_MIN",
+        signing_key: Optional[str] = None,
         symbol_master: Optional[SymbolMaster] = None
     ) -> None:
         self.policy = policy or GuardianPolicy()
-        self.signing_key = signing_key
+        env_key = os.getenv("SUKOON_GUARDIAN_SECRET_KEY") or os.getenv("SUKOON_API_KEY_SECRET")
+        key = signing_key or env_key or "DEV_TEST_GUARDIAN_SECRET_KEY_MIN_32_BYTES"
+
+        # Enforce Section 11.4 & 28.5: Fail closed if insecure default in production
+        is_prod = os.getenv("SUKOON_ENV", "").upper() in ("LIVE", "PRODUCTION")
+        if is_prod and (not env_key or env_key.startswith("change-me") or len(env_key) < 32):
+            raise RuntimeError(
+                "CRITICAL SECURITY VETO: Insecure or default Guardian signing secret configured in production. "
+                "Set SUKOON_GUARDIAN_SECRET_KEY in environment."
+            )
+
+        self.signing_key = key
         self.symbol_master = symbol_master or SymbolMaster()
         self.kill_switch = KillSwitchController()
         self.lrs_checker = LRSComplianceChecker()

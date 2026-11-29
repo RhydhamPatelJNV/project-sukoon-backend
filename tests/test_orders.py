@@ -35,7 +35,7 @@ class TestOrdersAndExecution(unittest.TestCase):
             order.transition_to(OrderState.CREATED, "Illegal jump")
 
     def test_paper_portfolio_and_idempotency(self):
-        portfolio = PaperPortfolio(initial_cash=50000.0)
+        portfolio = PaperPortfolio(initial_cash=50000.0, persistence_path=None)
         order = Order.create(
             strategy_id="strat-alpha",
             strategy_version="1.0.0",

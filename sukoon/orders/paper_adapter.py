@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional
 from sukoon.orders.models import Order, OrderAction, OrderState, OrderType
 from sukoon.orders.fill_simulator import FillResult, FillSimulator
 from sukoon.orders.alpaca_broker import AlpacaPaperBroker
+from sukoon.orders.reconciliation import OrderReconciler, ReconciliationReport
 
 
 class PaperPortfolio:
@@ -23,10 +24,14 @@ class PaperPortfolio:
         self,
         initial_cash: float = 100000.0,
         persistence_path: Optional[str] = "data/paper_portfolio.json",
-        alpaca_broker: Optional[AlpacaPaperBroker] = None
+        alpaca_broker: Optional[AlpacaPaperBroker] = None,
+        offline_mode: bool = False
     ) -> None:
         self.initial_cash = initial_cash
         self.cash = initial_cash
+        self.start_of_day_equity = initial_cash
+        self.peak_equity = initial_cash
+        self.last_reconciliation_report: Optional[ReconciliationReport] = None
         self.positions: Dict[str, int] = {}          # symbol -> quantity
         self.cost_basis: Dict[str, float] = {}       # symbol -> avg_cost
         self.orders: Dict[str, Order] = {}           # order_id -> Order
@@ -34,14 +39,16 @@ class PaperPortfolio:
         self.history: List[Dict[str, Any]] = []      # chronological order & execution records
         self.fill_sim = FillSimulator()
         self.persistence_path = persistence_path
-        self.alpaca_broker = alpaca_broker or AlpacaPaperBroker()
+        
+        is_test = offline_mode or (persistence_path is None) or (os.getenv("SUKOON_TESTING") == "1")
+        self.alpaca_broker = None if is_test else (alpaca_broker or AlpacaPaperBroker())
 
         # Restore previous state if persistence file exists
         if self.persistence_path:
             self._load_from_disk()
 
         # Sync with live Alpaca paper account if configured
-        if self.alpaca_broker and self.alpaca_broker.is_configured:
+        if self.alpaca_broker and getattr(self.alpaca_broker, "is_configured", False):
             self.sync_with_alpaca()
 
     def sync_with_alpaca(self) -> None:
@@ -70,13 +77,15 @@ class PaperPortfolio:
             print(f"[PaperPortfolio] Alpaca sync error: {e}")
 
     def _load_from_disk(self) -> None:
-        """Restores cash balance, positions, cost basis, and trade history from disk."""
+        """Restores cash balance, positions, cost basis, risk watermarks, and trade history from disk."""
         if not self.persistence_path or not os.path.exists(self.persistence_path):
             return
         try:
             with open(self.persistence_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             self.cash = float(data.get("cash", self.initial_cash))
+            self.start_of_day_equity = float(data.get("start_of_day_equity", self.cash))
+            self.peak_equity = float(data.get("peak_equity", self.cash))
             self.positions = {k: int(v) for k, v in data.get("positions", {}).items()}
             self.cost_basis = {k: float(v) for k, v in data.get("cost_basis", {}).items()}
             self.idempotency_keys = data.get("idempotency_keys", {})
@@ -92,6 +101,8 @@ class PaperPortfolio:
             os.makedirs(os.path.dirname(self.persistence_path), exist_ok=True)
             data = {
                 "cash": round(self.cash, 2),
+                "start_of_day_equity": round(self.start_of_day_equity, 2),
+                "peak_equity": round(self.peak_equity, 2),
                 "positions": self.positions,
                 "cost_basis": {k: round(v, 4) for k, v in self.cost_basis.items()},
                 "idempotency_keys": self.idempotency_keys,
@@ -107,7 +118,7 @@ class PaperPortfolio:
 
     def reset(self, initial_cash: float = 100000.0) -> None:
         """Resets the paper portfolio back to initial state and cancels open Alpaca orders."""
-        if self.alpaca_broker and self.alpaca_broker.is_configured:
+        if self.alpaca_broker and getattr(self.alpaca_broker, "is_configured", False):
             try:
                 self.alpaca_broker.cancel_all_orders()
             except Exception as e:
@@ -115,6 +126,9 @@ class PaperPortfolio:
 
         self.initial_cash = initial_cash
         self.cash = initial_cash
+        self.start_of_day_equity = initial_cash
+        self.peak_equity = initial_cash
+        self.last_reconciliation_report = None
         self.positions = {}
         self.cost_basis = {}
         self.orders = {}
@@ -122,12 +136,113 @@ class PaperPortfolio:
         self.history = []
         self._save_to_disk()
 
-    def get_equity(self, current_prices: Dict[str, float]) -> float:
+    def get_equity(self, current_prices: Optional[Dict[str, float]] = None) -> float:
+        prices = current_prices or {}
         pos_val = sum(
-            qty * current_prices.get(sym, self.cost_basis.get(sym, 0.0))
+            qty * prices.get(sym, self.cost_basis.get(sym, 0.0))
             for sym, qty in self.positions.items()
         )
         return self.cash + pos_val
+
+    def reconcile_with_broker(self) -> ReconciliationReport:
+        """
+        Runs deterministic reconciliation between internal ledger and broker state (Section 10.3 & 11).
+        Detects drift in cash, positions, or unacknowledged orders.
+        """
+        reconciler = OrderReconciler()
+        if not self.alpaca_broker or not getattr(self.alpaca_broker, "is_configured", False):
+            report = ReconciliationReport(
+                is_synchronized=True,
+                cash_delta=0.0,
+                position_mismatches=[],
+                unknown_orders=[],
+                action_required="CONTINUE"
+            )
+            self.last_reconciliation_report = report
+            return report
+
+        try:
+            acc = self.alpaca_broker.get_account()
+            if not acc:
+                report = ReconciliationReport(
+                    is_synchronized=False,
+                    cash_delta=0.0,
+                    position_mismatches=["Broker account unavailable or API unreachable"],
+                    unknown_orders=[],
+                    action_required="INVOKE_SAFE_MODE_SUSPEND_TRADING"
+                )
+                self.last_reconciliation_report = report
+                return report
+
+            broker_cash = float(acc.get("cash", 0.0))
+            broker_pos_raw = self.alpaca_broker.get_positions()
+            broker_positions = {
+                p.get("symbol", ""): int(float(p.get("qty", 0)))
+                for p in broker_pos_raw if p.get("symbol")
+            }
+
+            unack = [
+                oid for oid, ord_obj in self.orders.items()
+                if ord_obj.current_state in (OrderState.SUBMITTED, OrderState.VALIDATING)
+            ]
+
+            report = reconciler.reconcile(
+                internal_cash=self.cash,
+                broker_cash=broker_cash,
+                internal_positions=self.positions,
+                broker_positions=broker_positions,
+                unacknowledged_orders=unack
+            )
+            self.last_reconciliation_report = report
+            return report
+        except Exception as e:
+            report = ReconciliationReport(
+                is_synchronized=False,
+                cash_delta=0.0,
+                position_mismatches=[f"Reconciliation check exception: {str(e)}"],
+                unknown_orders=[],
+                action_required="INVOKE_SAFE_MODE_SUSPEND_TRADING"
+            )
+            self.last_reconciliation_report = report
+            return report
+
+    def get_risk_metrics(self, current_prices: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
+        """
+        Calculates verified, un-fabricated risk inputs for Sukoon Guardian (Section 11 & 28.3).
+        Computes real equity, real intraday loss, real trailing drawdown, and broker reconciliation.
+        """
+        prices = current_prices or {}
+        equity = self.get_equity(prices)
+        if equity > self.peak_equity:
+            self.peak_equity = equity
+
+        # Real intraday loss calculation: (start_of_day_equity - equity) / start_of_day_equity
+        intraday_loss_pct = 0.0
+        if self.start_of_day_equity > 0 and equity < self.start_of_day_equity:
+            intraday_loss_pct = round((self.start_of_day_equity - equity) / self.start_of_day_equity, 4)
+
+        # Real trailing drawdown calculation: (peak_equity - equity) / peak_equity
+        trailing_drawdown_pct = 0.0
+        if self.peak_equity > 0 and equity < self.peak_equity:
+            trailing_drawdown_pct = round((self.peak_equity - equity) / self.peak_equity, 4)
+
+        # Real reconciliation status
+        is_reconciled = True
+        if self.last_reconciliation_report is not None:
+            is_reconciled = self.last_reconciliation_report.is_synchronized
+        elif self.alpaca_broker and getattr(self.alpaca_broker, "is_configured", False):
+            report = self.reconcile_with_broker()
+            is_reconciled = report.is_synchronized
+
+        return {
+            "portfolio_equity": round(equity, 2),
+            "cash": round(self.cash, 2),
+            "start_of_day_equity": round(self.start_of_day_equity, 2),
+            "peak_equity": round(self.peak_equity, 2),
+            "intraday_loss_pct": intraday_loss_pct,
+            "trailing_drawdown_pct": trailing_drawdown_pct,
+            "is_reconciled": is_reconciled
+        }
 
     def submit_order(
         self,
@@ -176,15 +291,36 @@ class PaperPortfolio:
             except Exception as e:
                 print(f"[PaperPortfolio] Warning: Alpaca dispatch failed, falling back to local fill simulator: {e}")
 
-        # 2. Local simulation fallback if Alpaca is offline or for instant backtest feedback
+        # 2. Execution Confirmation (Section 10.1 & 10.2 Execution Realism)
         fill = None
-        if not alpaca_order or order.current_state != OrderState.FILLED:
+        if alpaca_order:
+            alpaca_status = (alpaca_order.get("status") or "").upper()
+            if alpaca_status == "FILLED":
+                filled_qty = int(float(alpaca_order.get("filled_qty", order.quantity)))
+                fill_price = float(alpaca_order.get("filled_avg_price", order.limit_price or current_ask))
+                fill = FillResult(
+                    order_id=order.order_id,
+                    symbol=order.symbol,
+                    action=order.action,
+                    filled_qty=filled_qty,
+                    fill_price=fill_price,
+                    commission=0.0,
+                    slippage_bps=0.0,
+                    timestamp_utc=datetime.now(timezone.utc).isoformat()
+                )
+                self._update_position(fill)
+            else:
+                # Order is queued on exchange (e.g. status ACCEPTED / HELD for session open).
+                # Do NOT fabricate a synthetic instant fill.
+                fill = None
+        else:
+            # Offline test & simulation execution path
             try:
                 fill = self.fill_sim.simulate_fill(order, current_bid, current_ask)
                 if fill:
                     self._update_position(fill)
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"[PaperPortfolio] Fill simulator exception: {e}")
 
         # 3. Record in persistent history
         action_val = order.action.value if hasattr(order.action, "value") else str(order.action)
