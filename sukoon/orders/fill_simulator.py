@@ -4,14 +4,15 @@ Reproduces realistic spread, slippage, market impact, and latency delays (SUK-OR
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+import uuid
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
-from typing import Optional, Union
+from typing import Dict, Optional, Union
 from sukoon.orders.models import Order, OrderAction, OrderState, OrderType
 
 
-FILL_MODEL_VERSION = "fill_cost_v2"
+FILL_MODEL_VERSION = "fill_cost_v3"
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,7 @@ class FillResult:
     commission: float
     timestamp_utc: str
     is_complete: bool
+    execution_id: str = field(default_factory=lambda: f"exec_{uuid.uuid4().hex[:12]}")
     fill_model_version: str = FILL_MODEL_VERSION
 
 
@@ -36,18 +38,22 @@ class FillSimulator:
         base_slippage_bps: float = 2.0,      # 2 basis points base slippage
         commission_per_share: float = 0.005, # $0.005 per share
         min_commission: float = 0.0,
-        fill_ratio: float = 1.0              # 1.0 for 100% fill, < 1.0 for partial fills
+        fill_ratio: float = 1.0,             # 1.0 for 100% fill, < 1.0 for partial fills
+        max_participation_rate: float = 0.10 # Cap fill at 10% of bar volume when bar_volume is supplied
     ) -> None:
         self.base_slippage_bps = base_slippage_bps
         self.commission_per_share = commission_per_share
         self.min_commission = min_commission
         self.fill_ratio = fill_ratio
+        self.max_participation_rate = max_participation_rate
+        self._order_commission_paid: Dict[str, float] = {}
 
     def simulate_fill(
         self,
         order: Order,
         bid_price: float,
-        ask_price: float
+        ask_price: float,
+        bar_volume: Optional[float] = None,
     ) -> Optional[FillResult]:
         """Simulate incremental order execution against bid/ask quote without overfilling."""
         if order.current_state not in (OrderState.SUBMITTED, OrderState.ACKNOWLEDGED, OrderState.PARTIALLY_FILLED):
@@ -74,7 +80,7 @@ class FillSimulator:
         else:
             return None
 
-        # Incremental fill quantity bounded by remaining quantity
+        # Incremental fill quantity bounded by remaining quantity and optional bar liquidity participation
         if self.fill_ratio >= 1.0:
             delta_d = remaining_d
         else:
@@ -87,13 +93,31 @@ class FillSimulator:
                 if delta_d <= Decimal("0"):
                     delta_d = remaining_d
 
+        if bar_volume is not None and bar_volume >= 0:
+            max_liq = Decimal(str(bar_volume)) * Decimal(str(self.max_participation_rate))
+            if max_liq <= Decimal("0"):
+                return None
+            if isinstance(order.quantity, int):
+                max_liq = max_liq.to_integral_value(rounding=ROUND_HALF_UP)
+                if max_liq < Decimal("1"):
+                    return None
+            delta_d = min(delta_d, max_liq)
+
         fill_qty: Union[int, float] = int(delta_d) if delta_d == delta_d.to_integral_value() else float(delta_d)
-        commission = max(self.min_commission, float(delta_d) * self.commission_per_share)
-        now_str = datetime.now(timezone.utc).isoformat()
 
         prev_filled_d = Decimal(str(order.filled_quantity))
         new_cum_d = prev_filled_d + delta_d
         is_complete = (new_cum_d >= Decimal(str(order.quantity)))
+
+        # Per-order minimum commission: ensure cumulative commission >= min_commission on completion,
+        # never re-charging min_commission on every partial fill.
+        paid_so_far = self._order_commission_paid.get(order.order_id, 0.0)
+        target_cum_comm = max(self.min_commission, float(new_cum_d) * self.commission_per_share)
+        commission = max(0.0, target_cum_comm - paid_so_far)
+        self._order_commission_paid[order.order_id] = paid_so_far + commission
+        if is_complete:
+            self._order_commission_paid.pop(order.order_id, None)
+        now_str = datetime.now(timezone.utc).isoformat()
 
         if order.current_state == OrderState.SUBMITTED:
             order.transition_to(OrderState.ACKNOWLEDGED, "Simulated broker ACK")

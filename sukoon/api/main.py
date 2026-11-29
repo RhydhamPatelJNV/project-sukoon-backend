@@ -900,8 +900,11 @@ def qualify_strategy_for_paper(strategy_id: str, _auth: str = Depends(require_op
     if not strat:
         raise HTTPException(status_code=404, detail=f"Strategy {strategy_id} not found.")
 
+    from sukoon.data.market_data import MarketDataSnapshot
     broker = getattr(paper_portfolio, "alpaca_broker", None)
     bars_by_sym: Dict[str, List[Dict[str, Any]]] = {}
+    snapshots_by_sym: Dict[str, MarketDataSnapshot] = {}
+    retrieved_now = datetime.now(timezone.utc)
     for sym in strat.universe:
         bars = autonomous_trader.bar_pipeline.get_completed_bars(broker=broker, symbol=sym, timeframe=strat.timeframe, days=365)
         if not bars:
@@ -909,20 +912,58 @@ def qualify_strategy_for_paper(strategy_id: str, _auth: str = Depends(require_op
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail=f"Qualification blocked: missing or unavailable completed bars for universe symbol '{sym}' ({strat.timeframe}).",
             )
-        bars_by_sym[sym] = bars
+        try:
+            snap = MarketDataSnapshot.from_raw_bars(
+                symbol=sym,
+                timeframe=strat.timeframe,
+                raw_bars=bars,
+                source_feed="iex",
+                adjustment_basis="split",
+                retrieved_at_utc=retrieved_now,
+                now_utc=retrieved_now,
+            )
+        except ValueError as ve:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Qualification blocked: invalid market data snapshot for '{sym}': {ve}",
+            )
+        snapshots_by_sym[sym] = snap
+        bars_by_sym[sym] = snap.to_bar_dicts()
 
-    bench_sym = "QQQ" if strat.universe == ["SPY"] else "SPY"
+    # Benchmark MUST be outside the strategy universe
+    bench_sym = next((c for c in ("SPY", "QQQ", "DIA", "IWM") if c not in set(strat.universe)), None)
+    if not bench_sym:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Qualification blocked: no independent benchmark symbol outside strategy universe.",
+        )
     bench_bars = autonomous_trader.bar_pipeline.get_completed_bars(broker=broker, symbol=bench_sym, timeframe=strat.timeframe, days=365)
     if not bench_bars:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=f"Qualification blocked: independent benchmark series '{bench_sym}' unavailable.",
         )
+    try:
+        bench_snap = MarketDataSnapshot.from_raw_bars(
+            symbol=bench_sym,
+            timeframe=strat.timeframe,
+            raw_bars=bench_bars,
+            source_feed="iex",
+            adjustment_basis="split",
+            retrieved_at_utc=retrieved_now,
+            now_utc=retrieved_now,
+        )
+    except ValueError as ve:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Qualification blocked: invalid benchmark snapshot '{bench_sym}': {ve}",
+        )
+    bench_bars_canonical = bench_snap.to_bar_dicts()
 
-    data_hash = hashlib.sha256(_json.dumps(bars_by_sym, sort_keys=True).encode("utf-8")).hexdigest()[:16]
-    bench_hash = hashlib.sha256(_json.dumps(bench_bars, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    data_hash = hashlib.sha256(_json.dumps({s: snapshots_by_sym[s].data_hash for s in sorted(snapshots_by_sym)}, sort_keys=True).encode("utf-8")).hexdigest()
+    bench_hash = bench_snap.data_hash
     manifest_id = f"mfst-{_uuid.uuid4().hex[:12]}"
-    now_str = datetime.now(timezone.utc).isoformat()
+    now_str = retrieved_now.isoformat()
     manifest_payload = {
         "manifest_id": manifest_id,
         "strategy_id": strategy_id,
@@ -931,8 +972,9 @@ def qualify_strategy_for_paper(strategy_id: str, _auth: str = Depends(require_op
         "source_feed": "iex",
         "adjustment": "split",
         "row_counts": {s: len(b) for s, b in bars_by_sym.items()},
+        "snapshot_hashes": {s: snapshots_by_sym[s].data_hash for s in sorted(snapshots_by_sym)},
         "benchmark_symbol": bench_sym,
-        "benchmark_rows": len(bench_bars),
+        "benchmark_rows": len(bench_bars_canonical),
         "data_hash": data_hash,
         "benchmark_hash": bench_hash,
     }
@@ -946,14 +988,32 @@ def qualify_strategy_for_paper(strategy_id: str, _auth: str = Depends(require_op
             """,
             (manifest_id, strategy_id, strat.timeframe, data_hash, bench_hash, _json.dumps(manifest_payload, sort_keys=True), now_str),
         )
+    for sym, snap in snapshots_by_sym.items():
+        ledger.save_dataset_snapshot(
+            manifest_id=manifest_id,
+            symbol=sym,
+            timeframe=strat.timeframe,
+            source_feed="iex",
+            adjustment_basis="split",
+            data_hash=snap.data_hash,
+            bars=bars_by_sym[sym],
+            retrieved_at_utc=now_str,
+        )
+    ledger.save_dataset_snapshot(
+        manifest_id=manifest_id,
+        symbol=bench_sym,
+        timeframe=strat.timeframe,
+        source_feed="iex",
+        adjustment_basis="split",
+        data_hash=bench_snap.data_hash,
+        bars=bench_bars_canonical,
+        retrieved_at_utc=now_str,
+    )
 
-    primary_bars = bars_by_sym[strat.universe[0]]
-    bench_closes = [float(b["close"]) for b in bench_bars]
-    bench_vols = [abs((bench_closes[i] - bench_closes[i - 1]) / bench_closes[i - 1]) for i in range(1, len(bench_closes))]
     return strategy_evolution_mgr.evaluate_paper_qualification(
         strategy_id,
-        historical_bars=primary_bars,
-        market_volatility=bench_vols[-len(primary_bars):] if len(bench_vols) >= len(primary_bars) else None,
+        bars_by_symbol=bars_by_sym,
+        benchmark_bars=bench_bars_canonical,
         dataset_manifest_id=manifest_id,
     )
 

@@ -195,6 +195,7 @@ class TestPrescriptivePersonalTradingRepair(unittest.TestCase):
         live_rt.execute_specialist_task.side_effect = _fake_exec
         l_fresh = EventLedger(db_path=os.path.join(self.tmpdir.name, "fresh_qual.db"))
         mgr = StrategyEvolutionManager(persistence_path=None, ledger=l_fresh, cortex_runtime=live_rt)
+        mgr.strategies["AUTO_EMA_TREND_MOMENTUM"].universe = ["SPY"]
         mgr.strategies["AUTO_EMA_TREND_MOMENTUM"].parameters = {"fast_period": 5, "slow_period": 15, "rsi_min": 40.0, "rsi_max": 95.0, "take_profit_pct": 2.2, "stop_loss_pct": 1.2}
         mgr.save_to_disk()
 

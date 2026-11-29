@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 from sukoon.orders.fill_simulator import FILL_MODEL_VERSION, FillSimulator
-from sukoon.orders.models import Order, OrderAction, OrderState, OrderType
+from sukoon.orders.models import Order, OrderAction, OrderState, OrderType, TimeInForce
 from sukoon.research.strategy_interface import (
     StrategyContract,
     annualization_for_timeframe,
@@ -163,7 +163,63 @@ class BacktestEngine:
         mar_periodic: float = 0.0,
         elapsed_years: Optional[float] = None,
     ) -> BacktestMetrics:
-        t_arr = np.array(trade_returns or [], dtype=np.float64)
+        raw_trades = list(trade_returns or [])
+        invalid_trade_count = sum(
+            1 for r in raw_trades if (not math.isfinite(float(r))) or float(r) <= -1.0
+        )
+        if invalid_trade_count > 0:
+            empty_ts = TradeStatistics(
+                total_trades=len(raw_trades),
+                winning_trades=0,
+                losing_trades=0,
+                win_rate=0.0,
+                profit_factor=0.0,
+                expectancy=0.0,
+                avg_win=0.0,
+                avg_loss=0.0,
+                profit_factor_status="INVALID_INPUT",
+            )
+            empty_pm = PortfolioPeriodMetrics(
+                sample_count=len(periodic_returns or []),
+                total_return_pct=0.0,
+                cagr_pct=0.0,
+                periodic_volatility_pct=0.0,
+                annualized_volatility_pct=0.0,
+                sharpe_ratio=0.0,
+                sortino_ratio=0.0,
+                calmar_ratio=0.0,
+                max_drawdown_pct=0.0,
+                skewness=0.0,
+                kurtosis=3.0,
+                evidence_status="INVALID_INPUT",
+                undefined_metrics=("sharpe_ratio", "sortino_ratio", "calmar_ratio", "cagr_pct", "max_drawdown_pct"),
+                invalid_sample_count=invalid_trade_count,
+            )
+            return BacktestMetrics(
+                total_trades=len(raw_trades),
+                winning_trades=0,
+                losing_trades=0,
+                win_rate=0.0,
+                total_return_pct=0.0,
+                annualized_return_pct=0.0,
+                annualized_volatility_pct=0.0,
+                sharpe_ratio=0.0,
+                max_drawdown_pct=0.0,
+                profit_factor=0.0,
+                skewness=0.0,
+                kurtosis=3.0,
+                sortino_ratio=0.0,
+                calmar_ratio=0.0,
+                expectancy=0.0,
+                cagr_pct=0.0,
+                evidence_status="INVALID_INPUT",
+                profit_factor_status="INVALID_INPUT",
+                invalid_sample_count=invalid_trade_count,
+                trade_stats=empty_ts,
+                period_metrics=empty_pm,
+            )
+
+        t_arr = np.array(raw_trades, dtype=np.float64)
         total_trades = int(len(t_arr))
         winning = int(np.sum(t_arr > 0)) if total_trades > 0 else 0
         losing = int(np.sum(t_arr < 0)) if total_trades > 0 else 0
@@ -398,10 +454,16 @@ class BacktestEngine:
         fast_emas = _compute_ema_series(closes, period=fast_period)
         slow_emas = _compute_ema_series(closes, period=slow_period)
 
-        slip = slippage_bps / 10000.0
+        fill_sim = FillSimulator(
+            base_slippage_bps=slippage_bps,
+            commission_per_share=commission_per_share,
+            min_commission=0.0,
+            fill_ratio=1.0,
+        )
         cash = float(initial_capital)
         shares = 0.0
         entry_price = 0.0
+        entry_comm = 0.0
         prev_equity = float(initial_capital)
 
         trade_returns: List[float] = []
@@ -409,10 +471,15 @@ class BacktestEngine:
         equity_curve: List[Dict[str, Any]] = []
 
         for i in range(start_idx, len(ordered) - 1):
-            next_open = float(ordered[i + 1]["open"])
+            next_bar = ordered[i + 1]
+            next_open = float(next_bar["open"])
             next_close = closes[i + 1]
             if next_open <= 0 or next_close <= 0:
                 continue
+            bar_vol = float(next_bar.get("volume", 0.0) or 0.0)
+            half_spread = next_open * 0.00025  # 5 bps total spread
+            bid_px = max(0.01, next_open - half_spread)
+            ask_px = next_open + half_spread
 
             if shares == 0.0:
                 sig = StrategyContract.evaluate_entry(
@@ -427,15 +494,32 @@ class BacktestEngine:
                     rsi=rsis[i],
                 )
                 if sig.action == "BUY":
-                    fill_px = next_open * (1.0 + slip)
                     alloc = cash * position_allocation_pct
-                    buy_shares = round(alloc / fill_px, 6)
-                    if buy_shares > 0:
-                        cost = buy_shares * fill_px + (buy_shares * commission_per_share)
-                        if cost <= cash:
-                            cash -= cost
-                            shares = buy_shares
-                            entry_price = fill_px
+                    target_qty = int(alloc // ask_px)
+                    if target_qty > 0:
+                        ord_buy = Order(
+                            order_id=f"bt_buy_{i}",
+                            client_order_id=f"bt_buy_{i}",
+                            strategy_id="backtest",
+                            strategy_version="v1",
+                            symbol=str(next_bar.get("symbol", "ASSET")),
+                            action=OrderAction.BUY,
+                            order_type=OrderType.MARKET,
+                            quantity=target_qty,
+                            limit_price=None,
+                            time_in_force=TimeInForce.DAY,
+                            environment="PAPER",
+                            created_at_utc=str(next_bar.get("timestamp_utc", "")),
+                            current_state=OrderState.SUBMITTED,
+                        )
+                        fill = fill_sim.simulate_fill(ord_buy, bid_price=bid_px, ask_price=ask_px, bar_volume=bar_vol if bar_vol > 0 else None)
+                        if fill is not None and fill.filled_qty > 0:
+                            cost = (float(fill.filled_qty) * fill.fill_price) + fill.commission
+                            if cost <= cash:
+                                cash -= cost
+                                shares = float(fill.filled_qty)
+                                entry_price = fill.fill_price
+                                entry_comm = fill.commission
             else:
                 sig = StrategyContract.evaluate_exit(
                     factor_type=fam,
@@ -447,14 +531,37 @@ class BacktestEngine:
                     rsi=rsis[i],
                 )
                 if sig.action == "SELL":
-                    exit_px = next_open * (1.0 - slip)
-                    comm = shares * commission_per_share
-                    proceeds = (shares * exit_px) - comm
-                    net_ret = ((exit_px - entry_price) / entry_price) - ((2.0 * commission_per_share) / entry_price)
-                    trade_returns.append(round(net_ret, 6))
-                    cash += proceeds
-                    shares = 0.0
-                    entry_price = 0.0
+                    ord_sell = Order(
+                        order_id=f"bt_sell_{i}",
+                        client_order_id=f"bt_sell_{i}",
+                        strategy_id="backtest",
+                        strategy_version="v1",
+                        symbol=str(next_bar.get("symbol", "ASSET")),
+                        action=OrderAction.SELL,
+                        order_type=OrderType.MARKET,
+                        quantity=int(shares) if float(shares).is_integer() else float(shares),
+                        limit_price=None,
+                        time_in_force=TimeInForce.DAY,
+                        environment="PAPER",
+                        created_at_utc=str(next_bar.get("timestamp_utc", "")),
+                        current_state=OrderState.SUBMITTED,
+                    )
+                    fill = fill_sim.simulate_fill(ord_sell, bid_price=bid_px, ask_price=ask_px, bar_volume=bar_vol if bar_vol > 0 else None)
+                    if fill is not None and fill.filled_qty > 0:
+                        sold_qty = float(fill.filled_qty)
+                        proceeds = (sold_qty * fill.fill_price) - fill.commission
+                        entry_notional = sold_qty * entry_price
+                        alloc_entry_comm = entry_comm * (sold_qty / shares) if shares > 0 else 0.0
+                        net_pnl = (sold_qty * (fill.fill_price - entry_price)) - alloc_entry_comm - fill.commission
+                        net_ret = (net_pnl / entry_notional) if entry_notional > 0 else 0.0
+                        trade_returns.append(round(net_ret, 6))
+                        cash += proceeds
+                        shares = max(0.0, shares - sold_qty)
+                        entry_comm = max(0.0, entry_comm - alloc_entry_comm)
+                        if shares <= 1e-9:
+                            shares = 0.0
+                            entry_price = 0.0
+                            entry_comm = 0.0
 
             # Marked-to-market portfolio equity at end of bar i+1
             curr_equity = cash + (shares * next_close)

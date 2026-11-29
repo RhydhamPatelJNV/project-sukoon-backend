@@ -160,7 +160,10 @@ class ExecutionReadinessGate:
                 checks["ledger_recovery"] = "PASS"
             else:
                 checks["ledger_recovery"] = "FAIL"
-                reasons.append(f"Event ledger integrity failure: {integ.get('corrupted_event_ids')}")
+                reasons.append(
+                    f"Event ledger integrity failure: corrupted={integ.get('corrupted_event_ids')}, "
+                    f"domain={integ.get('domain_violations')}"
+                )
         except Exception as e:
             checks["ledger_recovery"] = "FAIL"
             reasons.append(f"Ledger check error: {e}")
@@ -202,6 +205,15 @@ class ExecutionReadinessGate:
             reasons.append("Unresolved UNKNOWN_REQUIRES_RECONCILIATION orders exist")
         else:
             checks["unknown_orders"] = "PASS"
+
+        # 4b. Market calendar freshness check (in DEPLOYED_PAPER / BROKER_CONNECTED_PAPER)
+        try:
+            from sukoon.core.clock import USMarketCalendar
+            cal_status = USMarketCalendar.current_status()
+            checks["market_calendar"] = "PASS" if cal_status.get("market_phase") else "FAIL"
+        except Exception as e:
+            checks["market_calendar"] = "FAIL"
+            reasons.append(f"Market calendar check error: {e}")
 
         # 4. Mandatory Telegram Delivery Readiness
         if getattr(self.telegram, "last_persistence_error", None):
@@ -536,6 +548,29 @@ class ExecutionControl:
         """Holds the execution lock across final permission check, Guardian validation, and broker dispatch."""
         with self._lock:
             self.assert_submission_allowed(expected_generation=expected_generation)
+            ctx = ExecutionContext(
+                generation=self._generation,
+                evaluated_at_utc=datetime.now(timezone.utc).isoformat(),
+                environment=self.state_mgr.environment,
+            )
+            sig = inspect.signature(fn)
+            if len(sig.parameters) >= 1:
+                return fn(ctx)
+            return fn()
+
+    def execute_risk_reducing_submission(self, fn: Callable[..., Any], expected_generation: Optional[int] = None) -> Any:
+        """
+        Holds the execution lock for emergency risk-reducing closes only.
+        Permitted even when paused/safe-mode, provided startup recovery & ledger integrity passed.
+        """
+        with self._lock:
+            if expected_generation is not None and expected_generation != self._generation:
+                raise RuntimeError("Execution control state changed during risk-reducing submission")
+            if not self.readiness_gate.startup_recovery_completed:
+                raise RuntimeError("Risk-reducing submission blocked: startup recovery not completed")
+            res = self.readiness_gate.evaluate(ignore_pause=True)
+            if res.checks.get("ledger_recovery") != "PASS":
+                raise RuntimeError("Risk-reducing submission blocked: ledger integrity check failed")
             ctx = ExecutionContext(
                 generation=self._generation,
                 evaluated_at_utc=datetime.now(timezone.utc).isoformat(),

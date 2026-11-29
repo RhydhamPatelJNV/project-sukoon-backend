@@ -35,6 +35,17 @@ from sukoon.research.strategy_interface import (
 )
 
 
+def _deep_freeze(obj: Any) -> Any:
+    """Recursively freezes nested dicts/lists/sets into immutable MappingProxyType/tuple/frozenset."""
+    if isinstance(obj, Mapping):
+        return MappingProxyType({k: _deep_freeze(v) for k, v in obj.items()})
+    if isinstance(obj, (list, tuple)):
+        return tuple(_deep_freeze(v) for v in obj)
+    if isinstance(obj, (set, frozenset)):
+        return frozenset(_deep_freeze(v) for v in obj)
+    return obj
+
+
 @dataclass(frozen=True)
 class DeployedStrategy:
     """Immutable, ledger-verified strategy snapshot authorized for PAPER_ACTIVE execution."""
@@ -80,6 +91,8 @@ class AutonomousTrader:
         self.execution_control = execution_control
         self.specialist_monitor = specialist_monitor
         self.deploy_classifier = deploy_classifier
+        if local_simulation_only and getattr(portfolio, "execution_mode", "") == "BROKER_CONNECTED_PAPER":
+            raise ValueError("local_simulation_only=True is forbidden when execution_mode is BROKER_CONNECTED_PAPER")
         self.local_simulation_only = local_simulation_only
         self.bar_pipeline = TimeframeBarPipeline(quality_engine=self.data_quality_engine)
         self.symbol_master = getattr(guardian, "symbol_master", SymbolMaster())
@@ -285,7 +298,7 @@ class AutonomousTrader:
                     parameter_hash=dep["parameter_hash"],
                     qualification_id=dep["qualification_id"],
                     experiment_id=dep["experiment_id"],
-                    parameters=MappingProxyType(dict(dep.get("parameters", {}))),
+                    parameters=_deep_freeze(dict(dep.get("parameters", {}))),
                     factor_type=str(dep.get("factor_type", "MOMENTUM")),
                     universe=tuple(dep.get("universe", [])),
                     timeframe=str(dep.get("timeframe", "1Day")),
@@ -344,7 +357,7 @@ class AutonomousTrader:
             )
             return
 
-        # 1. Retrieve runnable strategies: DEPLOYED_PAPER requires ledger-backed DeployedStrategy snapshots ONLY
+        # 1. Retrieve runnable strategies: only ledger-backed DeployedStrategy snapshots unless explicit local_simulation_only
         deploy_env = self._get_deploy_env()
         deployed_strats = self._load_verified_deployments()
         if deploy_env == "DEPLOYED_PAPER" or self.portfolio.execution_mode == "BROKER_CONNECTED_PAPER":
@@ -354,17 +367,15 @@ class AutonomousTrader:
                 return
         elif deployed_strats:
             active_strats = deployed_strats
-        elif self.local_simulation_only or self.weekend_replay_mode:
+        elif self.local_simulation_only:
             # Explicit local simulation-only mode (cannot submit broker orders)
             active_strats = [
                 s for s in self.evolution_mgr.get_runnable_strategies()
                 if s.lifecycle != StrategyLifecycle.PAPER_ACTIVE
             ]
         else:
-            active_strats = [
-                s for s in self.evolution_mgr.get_runnable_strategies()
-                if s.lifecycle != StrategyLifecycle.PAPER_ACTIVE
-            ]
+            self.log("INFO", f"No active ledger deployments in {deploy_env} and local_simulation_only=False; skipping scan cycle (zero implicit fallback).")
+            return
 
         self.log(
             "INFO",

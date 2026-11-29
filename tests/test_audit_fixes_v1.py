@@ -238,6 +238,7 @@ class TestAuditFixesV1(unittest.TestCase):
         bars = _make_bars(960, start_price=100.0, step=0.45)
         vols = [0.005 + (i % 5) * 0.005 for i in range(176)]
         mgr = StrategyEvolutionManager(persistence_path=None, ledger=self.ledger, cortex_runtime=_make_live_rt("APPROVE", "PASS"))
+        mgr.strategies["AUTO_EMA_TREND_MOMENTUM"].universe = ["SPY"]
         mgr.strategies["AUTO_EMA_TREND_MOMENTUM"].parameters = {"fast_period": 5, "slow_period": 15, "rsi_min": 40.0, "rsi_max": 95.0, "take_profit_pct": 2.2, "stop_loss_pct": 1.2}
         mgr.save_to_disk()
         qual = mgr.evaluate_paper_qualification("AUTO_EMA_TREND_MOMENTUM", historical_bars=bars, market_volatility=vols)

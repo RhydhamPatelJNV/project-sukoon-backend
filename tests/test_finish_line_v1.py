@@ -126,6 +126,7 @@ class TestFinishLineV1(unittest.TestCase):
         # Consumed holdout cannot be reused after parameter tuning
         from sukoon.evolution.strategy_manager import StrategyEvolutionManager
         mgr = StrategyEvolutionManager(persistence_path=None, ledger=self.ledger)
+        mgr.strategies["AUTO_EMA_TREND_MOMENTUM"].universe = ["SPY"]
         bars = _make_bars(160)
         q1 = mgr.evaluate_paper_qualification("AUTO_EMA_TREND_MOMENTUM", historical_bars=bars)
         self.assertNotIn("HOLDOUT_ALREADY_CONSUMED", q1["failed_gates"])

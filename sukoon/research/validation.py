@@ -62,13 +62,14 @@ class ValidationEngine:
     def evaluate_walk_forward(
         in_sample_returns: List[float],
         out_of_sample_returns: List[float],
-        min_wfe_threshold: float = 0.60
+        min_wfe_threshold: float = 0.60,
+        annualization_factor: float = 252.0,
     ) -> WalkForwardResult:
         """Evaluate Walk-Forward Efficiency (WFE = OOS_Sharpe / IS_Sharpe)."""
         from sukoon.research.backtest import BacktestEngine
 
-        is_metrics = BacktestEngine.calculate_metrics([], periodic_returns=in_sample_returns)
-        oos_metrics = BacktestEngine.calculate_metrics([], periodic_returns=out_of_sample_returns)
+        is_metrics = BacktestEngine.calculate_metrics([], annualization_factor=annualization_factor, periodic_returns=in_sample_returns)
+        oos_metrics = BacktestEngine.calculate_metrics([], annualization_factor=annualization_factor, periodic_returns=out_of_sample_returns)
 
         if is_metrics.evidence_status != "SUFFICIENT_EVIDENCE" or oos_metrics.evidence_status != "SUFFICIENT_EVIDENCE":
             return WalkForwardResult(
@@ -111,12 +112,13 @@ class ValidationEngine:
         kurtosis: float = 3.0,
         annualized: bool = True,
         annualization_factor: float = 252.0,
-        correlation_rho: float = 0.0,
+        trial_correlation_matrix: Optional[List[List[float]]] = None,
     ) -> DeflatedSharpeResult:
         """
         Bailey & López de Prado (2014) Deflated Sharpe Ratio (DSR).
         Computes the probability that observed Sharpe exceeds expected maximum Sharpe of N trials.
-        Supports optional correlation adjustment (`correlation_rho` in [0, 1)) for related parameter sets.
+        Uses honest full trial count unless a measured `trial_correlation_matrix` is supplied,
+        in which case effective independent trials are computed via eigenvalue participation ratio.
         """
         if not math.isfinite(observed_sharpe) or not math.isfinite(skewness) or not math.isfinite(kurtosis):
             return DeflatedSharpeResult(
@@ -136,8 +138,14 @@ class ValidationEngine:
             )
 
         effective_trials = trials_count
-        if 0.0 < correlation_rho < 1.0 and trials_count > 1:
-            effective_trials = max(1, int(round(1.0 + (trials_count - 1) * (1.0 - correlation_rho))))
+        if trial_correlation_matrix is not None and len(trial_correlation_matrix) > 1:
+            mat = np.array(trial_correlation_matrix, dtype=np.float64)
+            if mat.ndim == 2 and mat.shape[0] == mat.shape[1] and np.all(np.isfinite(mat)):
+                eigs = np.maximum(0.0, np.linalg.eigvalsh(mat))
+                denom_eigs = float(np.sum(eigs ** 2))
+                if denom_eigs > 1e-12:
+                    n_eff = (float(np.sum(eigs)) ** 2) / denom_eigs
+                    effective_trials = max(1, min(trials_count, int(round(n_eff))))
 
         # Convert annualized Sharpe to per-period Sharpe
         periodic_sr = observed_sharpe / math.sqrt(annualization_factor) if annualized else observed_sharpe
@@ -254,7 +262,7 @@ class ValidationEngine:
         periodic_returns: List[float],
         market_volatility: Optional[List[float]] = None,
         lookback: int = 10,
-        min_per_regime: int = 3,
+        min_per_regime: int = 10,
     ) -> Dict[str, Any]:
         """
         Classifies each period into calm/normal/volatile using prior-only rolling quantiles of an
@@ -294,6 +302,10 @@ class ValidationEngine:
             }
 
         means = {k: round(float(np.mean(v)), 6) for k, v in regimes.items()}
+        std_errors = {
+            k: round(float(np.std(v, ddof=1) / math.sqrt(len(v))) if len(v) > 1 else 0.0, 6)
+            for k, v in regimes.items()
+        }
         max_dds = {}
         for k, v in regimes.items():
             eq = np.cumprod(1.0 + np.array(v, dtype=np.float64))
@@ -305,8 +317,10 @@ class ValidationEngine:
             "status": "EVALUATED",
             "threshold_method": "prior_rolling_terciles",
             "lookback": lookback,
+            "min_per_regime": min_per_regime,
             "regime_counts": counts,
             "regime_means": means,
+            "regime_std_errors": std_errors,
             "regime_max_drawdowns": max_dds,
             "is_valid": valid,
         }
@@ -411,6 +425,11 @@ class ExperimentRegistry:
         parameters: Dict[str, Any],
         data_window: str = "",
         eval_config: str = "default",
+        universe: Optional[List[str]] = None,
+        timeframe: str = "",
+        data_hash: str = "",
+        fill_model_version: str = "",
+        code_revision: str = "",
     ) -> str:
         """Deterministic experiment identity so repeated audits of identical config do not inflate trial count."""
         import hashlib
@@ -423,10 +442,15 @@ class ExperimentRegistry:
                 "parameters": parameters,
                 "data_window": data_window,
                 "eval_config": eval_config,
+                "universe": sorted([str(u).upper() for u in (universe or [])]),
+                "timeframe": timeframe,
+                "data_hash": data_hash,
+                "fill_model_version": fill_model_version,
+                "code_revision": code_revision,
             },
             sort_keys=True,
         )
-        return f"exp-{hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:16]}"
+        return f"exp-{hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:32]}"
 
     def get_trial_count(self, strategy_family: Optional[str] = None) -> int:
         conn, should_close = self._get_conn()

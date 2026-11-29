@@ -246,7 +246,14 @@ class TestEndToEndV1Repairs(unittest.TestCase):
         # DSR golden check (Bailey & Lopez de Prado 2014): higher trials -> lower DSR p-value; non-finite -> 0
         dsr_1 = ValidationEngine.calculate_deflated_sharpe(2.2, trials_count=1, sample_length=252)
         dsr_100 = ValidationEngine.calculate_deflated_sharpe(2.2, trials_count=100, sample_length=252)
-        dsr_corr = ValidationEngine.calculate_deflated_sharpe(2.2, trials_count=100, sample_length=252, correlation_rho=0.8)
+        # Real correlation matrix across 4 highly correlated trials -> fewer effective trials than 4 independent
+        corr_mat = [
+            [1.0, 0.9, 0.9, 0.9],
+            [0.9, 1.0, 0.9, 0.9],
+            [0.9, 0.9, 1.0, 0.9],
+            [0.9, 0.9, 0.9, 1.0],
+        ]
+        dsr_corr = ValidationEngine.calculate_deflated_sharpe(2.2, trials_count=100, sample_length=252, trial_correlation_matrix=corr_mat)
         self.assertGreater(dsr_1.deflated_sharpe_p_value, dsr_100.deflated_sharpe_p_value)
         self.assertGreater(dsr_corr.deflated_sharpe_p_value, dsr_100.deflated_sharpe_p_value)
         dsr_nan = ValidationEngine.calculate_deflated_sharpe(float("nan"), trials_count=10, sample_length=100)

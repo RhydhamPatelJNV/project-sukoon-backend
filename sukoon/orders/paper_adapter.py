@@ -625,6 +625,9 @@ class PaperPortfolio:
             ok = self.alpaca_broker.cancel_all_orders()
             if not ok:
                 raise RuntimeError("Portfolio reset aborted (fail-closed): broker cancel_all_orders failed.")
+            open_ord_res = self.alpaca_broker.fetch_orders_checked(status="open", limit=100)
+            if not open_ord_res.success or len(open_ord_res.data or []) > 0:
+                raise RuntimeError("Portfolio reset aborted (fail-closed): unresolved open broker orders remain.")
             pos_res = self.alpaca_broker.fetch_positions_checked()
             if not pos_res.success or len(pos_res.data or []) > 0:
                 raise RuntimeError("Portfolio reset aborted (fail-closed): unresolved broker positions remain.")
@@ -763,7 +766,8 @@ class PaperPortfolio:
                 ord_obj.transition_to(OrderState.EXPIRED, "Reconciled EXPIRED on Alpaca")
 
         if delta_qty > 0 and b_avg_price > 0:
-            fill_uid = f"{ord_obj.order_id}:cum:{b_filled_qty}"
+            exec_ref = broker_data.get("execution_id") or f"{ord_obj.filled_quantity}->{b_filled_qty}"
+            fill_uid = f"{ord_obj.order_id}:exec:{exec_ref}"
             if fill_uid not in self._processed_fill_ids:
                 try:
                     inc_price_dec = compute_incremental_fill_price(
@@ -1094,7 +1098,8 @@ class PaperPortfolio:
             elif alpaca_status == "PARTIALLY_FILLED" and filled_qty > 0:
                 order.transition_to(OrderState.ACKNOWLEDGED, "Alpaca broker ACK")
                 order.transition_to(OrderState.PARTIALLY_FILLED, f"Partial fill {filled_qty_val}/{order.quantity}")
-                fill_uid = f"{order.order_id}:cum:{filled_qty_val}"
+                exec_ref = alpaca_order.get("execution_id") or f"0->{filled_qty_val}"
+                fill_uid = f"{order.order_id}:exec:{exec_ref}"
                 order.filled_quantity = filled_qty_val
                 order.filled_avg_price = fill_price
                 fill = FillResult(
@@ -1112,7 +1117,8 @@ class PaperPortfolio:
             elif alpaca_status == "FILLED" and filled_qty > 0:
                 order.transition_to(OrderState.ACKNOWLEDGED, "Alpaca broker ACK")
                 order.transition_to(OrderState.FILLED, "Filled on Alpaca Exchange")
-                fill_uid = f"{order.order_id}:cum:{filled_qty_val}"
+                exec_ref = alpaca_order.get("execution_id") or f"0->{filled_qty_val}"
+                fill_uid = f"{order.order_id}:exec:{exec_ref}"
                 order.filled_quantity = filled_qty_val
                 order.filled_avg_price = fill_price
                 fill = FillResult(
@@ -1135,7 +1141,7 @@ class PaperPortfolio:
             # Mode B: OFFLINE_SIMULATION — isolated local simulator only
             fill = self.fill_sim.simulate_fill(order, current_bid, current_ask)
             if fill:
-                fill_uid = f"{order.order_id}:sim:{fill.filled_qty}"
+                fill_uid = f"{order.order_id}:exec:{fill.execution_id}"
                 self._apply_fill_transactionally(fill_uid, fill, order)
 
         # 3. Record in persistent history
@@ -1316,15 +1322,28 @@ class PaperPortfolio:
         idempotency_key: str,
         current_bid: float,
         current_ask: float,
+        execution_control: Optional[Any] = None,
     ) -> Optional[FillResult]:
         """
         Narrowly audited emergency risk-reduction path: permits only SELL orders that strictly
-        reduce an existing long position without flipping short or increasing exposure.
+        reduce an existing long position without flipping short or increasing exposure,
+        routed through ExecutionControl interlock when provided.
         """
         if order.action != OrderAction.SELL:
             raise ValueError("Risk-reducing path permits SELL orders only.")
-        cur_qty = Decimal(str(self.positions.get(order.symbol.upper(), 0)))
+        sym = order.symbol.upper()
+        cur_qty = Decimal(str(self.positions.get(sym, 0)))
         ord_qty = Decimal(str(order.quantity))
         if cur_qty <= Decimal("0") or ord_qty <= Decimal("0") or ord_qty > cur_qty:
             raise ValueError(f"Order does not strictly reduce existing long position ({cur_qty}) for {order.symbol}.")
-        return self.submit_order(order, idempotency_key, current_bid, current_ask)
+
+        def _do_submit() -> Optional[FillResult]:
+            res = self.submit_order(order, idempotency_key, current_bid, current_ask)
+            new_qty = Decimal(str(self.positions.get(sym, 0)))
+            if new_qty < Decimal("0") or new_qty > cur_qty:
+                raise RuntimeError(f"Post-trade exposure violation for {sym}: prev={cur_qty}, new={new_qty}")
+            return res
+
+        if execution_control is not None and hasattr(execution_control, "execute_risk_reducing_submission"):
+            return execution_control.execute_risk_reducing_submission(_do_submit)
+        return _do_submit()

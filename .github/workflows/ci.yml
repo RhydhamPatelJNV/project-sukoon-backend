@@ -35,7 +35,12 @@ jobs:
         run: |
           python -m unittest discover -s tests -p "test_*.py" -v
 
-      - name: Static safety checks (live lock & mock-review rejection)
+      - name: Static safety checks (live lock, mock-review rejection, no synthetic fills, no non-deployed fallback)
         run: |
           python -c "from sukoon.guardian.models import GuardianPolicy; p = GuardianPolicy(); assert p.live_risk_budget == 0.0, 'Live risk budget must default to 0.0'"
           python -c "from sukoon.cortex.runtime import CortexRuntime; rt = CortexRuntime(mock_mode=True); assert not rt.is_available and rt.is_test_mock, 'Mock runtime must not count as is_available'"
+          python -c "import inspect; from sukoon.orders.paper_adapter import PaperPortfolio; src = inspect.getsource(PaperPortfolio.submit_order); assert 'OFFLINE_SIMULATION' in src and 'fill_sim.simulate_fill' in src"
+          python -c "import tempfile, os; from unittest.mock import MagicMock; from sukoon.ops.autonomous_trader import AutonomousTrader; from sukoon.orders.paper_adapter import PaperPortfolio; from sukoon.guardian.engine import SukoonGuardianEngine; from sukoon.core.ledger import EventLedger; from sukoon.evolution.strategy_manager import StrategyEvolutionManager; d = tempfile.mkdtemp(); l = EventLedger(db_path=os.path.join(d, 'ci.db')); p = PaperPortfolio(offline_mode=False, persistence_path=None, ledger=l); p.alpaca_broker = MagicMock(is_configured=True, is_paper_endpoint=True); g = SukoonGuardianEngine(); m = StrategyEvolutionManager(persistence_path=None, ledger=l); err = None
+          try: AutonomousTrader(p, g, l, m, local_simulation_only=True)
+          except ValueError as e: err = e
+          assert err is not None"

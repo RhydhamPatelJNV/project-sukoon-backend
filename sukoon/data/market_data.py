@@ -6,7 +6,11 @@ and validates every bar through DataQualityEngine.
 """
 from __future__ import annotations
 
+import hashlib
+import json
+import math
 import time
+from dataclasses import dataclass, field
 from datetime import datetime, time as dt_time, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -273,3 +277,243 @@ class TimeframeBarPipeline:
             if age > max_staleness_seconds:
                 reasons.append(f"STALE_BAR_SERIES:{age:.1f}s>{max_staleness_seconds}s")
         return len(reasons) == 0, reasons
+
+
+SUPPORTED_MISSING_BAR_POLICIES = frozenset({
+    "US_EXCHANGE_CALENDAR_AWARE",
+    "STRICT_CONTIGUOUS",
+    "ALLOW_KNOWN_GAPS_WITH_RECORD",
+})
+
+SUPPORTED_ADJUSTMENT_BASES = frozenset({"split", "raw", "all", "dividend_split"})
+
+
+@dataclass(frozen=True)
+class MarketBar:
+    """Canonical immutable market-data bar contract."""
+    symbol: str
+    timeframe: str
+    timestamp_utc: datetime
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float
+    source_feed: str
+    adjustment_basis: str
+    retrieved_at_utc: datetime
+    completed: bool = True
+
+    def __post_init__(self) -> None:
+        if not self.symbol or not isinstance(self.symbol, str):
+            raise ValueError("MarketBar symbol must be a non-empty string")
+        if self.timeframe not in TIMEFRAME_SECONDS:
+            raise ValueError(f"Unsupported timeframe: {self.timeframe}")
+        if not isinstance(self.timestamp_utc, datetime) or self.timestamp_utc.tzinfo is None:
+            raise ValueError("MarketBar timestamp_utc must be a UTC-aware datetime")
+        if not isinstance(self.retrieved_at_utc, datetime) or self.retrieved_at_utc.tzinfo is None:
+            raise ValueError("MarketBar retrieved_at_utc must be a UTC-aware datetime")
+        if not self.source_feed or not isinstance(self.source_feed, str):
+            raise ValueError("MarketBar source_feed must be a non-empty string")
+        if self.adjustment_basis not in SUPPORTED_ADJUSTMENT_BASES:
+            raise ValueError(f"Unsupported adjustment_basis: {self.adjustment_basis}")
+
+        for fname in ("open", "high", "low", "close"):
+            val = getattr(self, fname)
+            if not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0:
+                raise ValueError(f"MarketBar {fname} must be finite and positive, got {val}")
+        if not isinstance(self.volume, (int, float)) or not math.isfinite(self.volume) or self.volume < 0:
+            raise ValueError(f"MarketBar volume must be finite and nonnegative, got {self.volume}")
+        if self.high < max(self.open, self.close) or self.low > min(self.open, self.close) or self.low > self.high:
+            raise ValueError(
+                f"MarketBar OHLC bounds inconsistent for {self.symbol}@{self.timestamp_utc.isoformat()}: "
+                f"O={self.open} H={self.high} L={self.low} C={self.close}"
+            )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "symbol": self.symbol,
+            "timeframe": self.timeframe,
+            "timestamp_utc": self.timestamp_utc.astimezone(timezone.utc).isoformat(),
+            "open": float(self.open),
+            "high": float(self.high),
+            "low": float(self.low),
+            "close": float(self.close),
+            "volume": float(self.volume),
+            "source_feed": self.source_feed,
+            "adjustment_basis": self.adjustment_basis,
+            "retrieved_at_utc": self.retrieved_at_utc.astimezone(timezone.utc).isoformat(),
+            "completed": bool(self.completed),
+        }
+
+
+@dataclass(frozen=True)
+class MarketDataSnapshot:
+    """
+    Canonical immutable, hash-pinned market-data snapshot used across API qualification,
+    research, backtests, paper execution, and recovery.
+    """
+    symbol: str
+    timeframe: str
+    bars: Tuple[MarketBar, ...]
+    source_feed: str
+    adjustment_basis: str
+    retrieved_at_utc: datetime
+    missing_bar_policy: str = "US_EXCHANGE_CALENDAR_AWARE"
+    data_hash: str = ""
+    gap_report: Tuple[str, ...] = field(default_factory=tuple)
+
+    def __post_init__(self) -> None:
+        if not self.bars:
+            raise ValueError("MarketDataSnapshot requires at least one bar")
+        if self.timeframe not in TIMEFRAME_SECONDS:
+            raise ValueError(f"Unsupported timeframe: {self.timeframe}")
+        if self.missing_bar_policy not in SUPPORTED_MISSING_BAR_POLICIES:
+            raise ValueError(f"Unsupported missing_bar_policy: {self.missing_bar_policy}")
+        if self.adjustment_basis not in SUPPORTED_ADJUSTMENT_BASES:
+            raise ValueError(f"Unsupported adjustment_basis: {self.adjustment_basis}")
+        if not isinstance(self.retrieved_at_utc, datetime) or self.retrieved_at_utc.tzinfo is None:
+            raise ValueError("retrieved_at_utc must be UTC-aware")
+
+        prev_ts: Optional[datetime] = None
+        detected_gaps: List[str] = list(self.gap_report)
+        tf_secs = TIMEFRAME_SECONDS[self.timeframe]
+
+        for bar in self.bars:
+            if bar.symbol != self.symbol:
+                raise ValueError(f"Snapshot symbol mismatch: {bar.symbol} != {self.symbol}")
+            if bar.timeframe != self.timeframe:
+                raise ValueError(f"Snapshot timeframe mismatch: {bar.timeframe} != {self.timeframe}")
+            if bar.source_feed != self.source_feed:
+                raise ValueError(f"Snapshot source_feed mismatch: {bar.source_feed} != {self.source_feed}")
+            if bar.adjustment_basis != self.adjustment_basis:
+                raise ValueError(f"Snapshot adjustment_basis mismatch: {bar.adjustment_basis} != {self.adjustment_basis}")
+            if prev_ts is not None:
+                if bar.timestamp_utc <= prev_ts:
+                    raise ValueError(
+                        f"Snapshot timestamps must be strictly increasing: "
+                        f"{bar.timestamp_utc.isoformat()} <= {prev_ts.isoformat()}"
+                    )
+                delta_s = (bar.timestamp_utc - prev_ts).total_seconds()
+                if delta_s > tf_secs * 1.5:
+                    if self.missing_bar_policy == "STRICT_CONTIGUOUS":
+                        raise ValueError(
+                            f"STRICT_CONTIGUOUS gap detected in {self.symbol}@{self.timeframe}: "
+                            f"{prev_ts.isoformat()} -> {bar.timestamp_utc.isoformat()} ({delta_s:.0f}s)"
+                        )
+                    # Record whether gap crosses non-trading / holiday / session boundary
+                    et_tz = USMarketCalendar.get_eastern_tz(bar.timestamp_utc)
+                    prev_et = prev_ts.astimezone(et_tz)
+                    curr_et = bar.timestamp_utc.astimezone(et_tz)
+                    if prev_et.date() == curr_et.date():
+                        bounds = USMarketCalendar.get_session_bounds_et(curr_et.date())
+                        if bounds is not None and bounds[0] <= prev_et.time() < bounds[1] and bounds[0] <= curr_et.time() < bounds[1]:
+                            detected_gaps.append(
+                                f"INTRASESSION_GAP:{prev_ts.isoformat()}->{bar.timestamp_utc.isoformat()}"
+                            )
+            prev_ts = bar.timestamp_utc
+
+        object.__setattr__(self, "gap_report", tuple(detected_gaps))
+        if not self.data_hash:
+            canonical = json.dumps(
+                {
+                    "symbol": self.symbol,
+                    "timeframe": self.timeframe,
+                    "source_feed": self.source_feed,
+                    "adjustment_basis": self.adjustment_basis,
+                    "missing_bar_policy": self.missing_bar_policy,
+                    "bars": [b.to_dict() for b in self.bars],
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            object.__setattr__(self, "data_hash", hashlib.sha256(canonical.encode("utf-8")).hexdigest())
+
+    @classmethod
+    def from_raw_bars(
+        cls,
+        symbol: str,
+        timeframe: str,
+        raw_bars: List[Dict[str, Any]],
+        source_feed: str = "iex",
+        adjustment_basis: str = "split",
+        retrieved_at_utc: Optional[datetime] = None,
+        missing_bar_policy: str = "US_EXCHANGE_CALENDAR_AWARE",
+        now_utc: Optional[datetime] = None,
+    ) -> "MarketDataSnapshot":
+        if not raw_bars:
+            raise ValueError(f"Cannot build MarketDataSnapshot for {symbol}@{timeframe}: empty bars")
+        ret_utc = (retrieved_at_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        ref_now = (now_utc or ret_utc).astimezone(timezone.utc)
+        tf_secs = TIMEFRAME_SECONDS.get(timeframe)
+        if tf_secs is None:
+            raise ValueError(f"Unsupported timeframe: {timeframe}")
+
+        market_bars: List[MarketBar] = []
+        for idx, b in enumerate(raw_bars):
+            raw_ts = b.get("timestamp_utc") or b.get("timestamp") or b.get("t")
+            dt = parse_bar_timestamp(str(raw_ts)) if raw_ts is not None else None
+            if dt is None:
+                raise ValueError(f"Invalid or missing timestamp_utc at bar index {idx} for {symbol}")
+            if dt > ref_now:
+                raise ValueError(f"Future bar detected at {dt.isoformat()} > {ref_now.isoformat()}")
+            bar_feed = str(b.get("feed") or b.get("source_feed") or source_feed)
+            bar_adj = str(b.get("adjustment_basis") or b.get("adjustment") or adjustment_basis)
+            bar_ret = b.get("retrieved_at_utc")
+            if isinstance(bar_ret, str):
+                parsed_ret = parse_bar_timestamp(bar_ret) or ret_utc
+            elif isinstance(bar_ret, datetime) and bar_ret.tzinfo is not None:
+                parsed_ret = bar_ret.astimezone(timezone.utc)
+            else:
+                parsed_ret = ret_utc
+
+            market_bars.append(
+                MarketBar(
+                    symbol=symbol.upper(),
+                    timeframe=timeframe,
+                    timestamp_utc=dt,
+                    open=float(b["open"]),
+                    high=float(b["high"]),
+                    low=float(b["low"]),
+                    close=float(b["close"]),
+                    volume=float(b["volume"]),
+                    source_feed=bar_feed,
+                    adjustment_basis=bar_adj,
+                    retrieved_at_utc=parsed_ret,
+                    completed=bool(b.get("completed", True)),
+                )
+            )
+        return cls(
+            symbol=symbol.upper(),
+            timeframe=timeframe,
+            bars=tuple(market_bars),
+            source_feed=source_feed,
+            adjustment_basis=adjustment_basis,
+            retrieved_at_utc=ret_utc,
+            missing_bar_policy=missing_bar_policy,
+        )
+
+    def to_bar_dicts(self) -> List[Dict[str, Any]]:
+        return [b.to_dict() for b in self.bars]
+
+
+def align_snapshots_by_timestamp(
+    snapshots: Dict[str, MarketDataSnapshot],
+) -> Tuple[List[datetime], Dict[str, Dict[datetime, MarketBar]]]:
+    """
+    Strictly aligns multiple MarketDataSnapshot objects on their shared UTC timestamps.
+    Never shifts indices or forward-fills missing timestamps silently.
+    """
+    if not snapshots:
+        return [], {}
+    by_sym: Dict[str, Dict[datetime, MarketBar]] = {}
+    common_ts: Optional[set[datetime]] = None
+    for sym, snap in snapshots.items():
+        ts_map = {b.timestamp_utc: b for b in snap.bars}
+        by_sym[sym] = ts_map
+        if common_ts is None:
+            common_ts = set(ts_map.keys())
+        else:
+            common_ts &= set(ts_map.keys())
+    sorted_ts = sorted(common_ts or [])
+    return sorted_ts, by_sym

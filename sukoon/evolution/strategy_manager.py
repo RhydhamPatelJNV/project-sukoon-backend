@@ -72,10 +72,33 @@ class StrategyProposal(BaseModel):
 
     @model_validator(mode="after")
     def _validate_params(self) -> "StrategyProposal":
+        from sukoon.data.symbols import SymbolMaster
+        sm = SymbolMaster()
+        for sym in self.universe:
+            ok, msg = sm.is_tradable(sym)
+            if not ok:
+                raise ValueError(f"Symbol '{sym}' rejected by SymbolMaster: {msg}")
+
+        allowed_by_family: Dict[str, set[str]] = {
+            "MOMENTUM": {"fast_period", "slow_period", "rsi_period", "oversold_threshold", "overbought_threshold", "take_profit_pct", "stop_loss_pct", "atr_period", "atr_multiplier", "max_holding_bars"},
+            "MEAN_REVERSION": {"rsi_period", "oversold_threshold", "overbought_threshold", "fast_period", "slow_period", "take_profit_pct", "stop_loss_pct", "atr_period", "atr_multiplier", "max_holding_bars"},
+            "VOLATILITY_BREAKOUT": {"atr_period", "atr_multiplier", "fast_period", "slow_period", "rsi_period", "oversold_threshold", "overbought_threshold", "take_profit_pct", "stop_loss_pct", "max_holding_bars"},
+            "REGIME_ALPHA": {"fast_period", "slow_period", "rsi_period", "atr_period", "atr_multiplier", "oversold_threshold", "overbought_threshold", "take_profit_pct", "stop_loss_pct", "max_holding_bars"},
+        }
+        allowed_keys = allowed_by_family.get(self.factor_type, set())
+        unknown_keys = set(self.parameters.keys()) - allowed_keys
+        if unknown_keys:
+            raise ValueError(f"Unknown parameters for {self.factor_type}: {sorted(unknown_keys)}")
+
         for k, val in self.parameters.items():
             if isinstance(val, (int, float)) and not math.isfinite(float(val)):
                 raise ValueError(f"Non-finite parameter '{k}': {val}")
         self.parameters = normalize_parameters(self.parameters)
+
+        if self.parameters["fast_period"] >= self.parameters["slow_period"]:
+            raise ValueError("fast_period must be strictly less than slow_period")
+        if self.parameters["stop_loss_pct"] >= self.parameters["take_profit_pct"]:
+            raise ValueError("stop_loss_pct must be strictly less than take_profit_pct")
         return self
 
 
@@ -1018,12 +1041,19 @@ class StrategyEvolutionManager:
         market_volatility: Optional[List[float]] = None,
         code_version: str = "1.0.0",
         dataset_manifest_id: str = "",
+        bars_by_symbol: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+        candidate_block_matrix: Optional[Dict[str, List[List[float]]]] = None,
+        benchmark_bars: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """
         Evaluates all mandatory qualification gates on frozen holdout data and persists a
-        reproducible QualificationRecord in SQLite. Rejects MOCK_ONLY reviews and missing regimes.
+        reproducible QualificationRecord in SQLite. Rejects MOCK_ONLY reviews, missing regimes,
+        multi-asset omissions, holdout reuse, and holdout leakage into SAIG/AI reviews.
         """
         import hashlib
+        from sukoon.orders.fill_simulator import FILL_MODEL_VERSION
+        from sukoon.research.strategy_interface import annualization_for_timeframe
+
         strat = self.strategies.get(strategy_id)
         if not strat:
             raise KeyError(f"Strategy {strategy_id} not found.")
@@ -1031,16 +1061,23 @@ class StrategyEvolutionManager:
         gates: Dict[str, Dict[str, Any]] = {}
         failed_gates: List[str] = []
 
-        # 1. Specification & canonical parameter hash
+        # 1. Specification, timeframe annualization, & canonical parameter hash
         try:
+            ann_factor = annualization_for_timeframe(strat.timeframe)
             norm_params = normalize_parameters(strat.parameters)
             param_hash = hashlib.sha256(json.dumps(norm_params, sort_keys=True).encode("utf-8")).hexdigest()[:16]
             spec_ok = bool(strat.hypothesis and strat.universe and strat.timeframe)
         except Exception:
+            ann_factor = 252.0
             norm_params = dict(strat.parameters)
             param_hash = "invalid"
             spec_ok = False
-        gates["complete_specification"] = {"passed": spec_ok, "parameter_hash": param_hash}
+        gates["complete_specification"] = {
+            "passed": spec_ok,
+            "parameter_hash": param_hash,
+            "timeframe": strat.timeframe,
+            "annualization_factor": ann_factor,
+        }
         if not spec_ok:
             failed_gates.append("INCOMPLETE_SPECIFICATION")
 
@@ -1048,15 +1085,58 @@ class StrategyEvolutionManager:
         bt_cfg_hash = strat.backtest_config_hash or "no_backtest"
         windows_meta: Dict[str, Any] = {}
         holdout_bars: List[Dict[str, Any]] = []
+        dev_bars: List[Dict[str, Any]] = []
         holdout_ret: List[float] = []
+        holdout_eq_ts: List[str] = []
         eq_len = 0
         holdout_trades = 0
         ev_status = "INSUFFICIENT_EVIDENCE"
         insufficient_reason = "No historical bars provided"
-        if historical_bars:
+
+        if bars_by_symbol is not None:
+            missing_syms = [s for s in strat.universe if not bars_by_symbol.get(s)]
+            if missing_syms:
+                insufficient_reason = f"Missing bars for universe symbols: {missing_syms}"
+            else:
+                holdout_by_sym: Dict[str, List[Dict[str, Any]]] = {}
+                dev_by_sym: Dict[str, List[Dict[str, Any]]] = {}
+                for sym in strat.universe:
+                    sp = split_chronological_bars(bars_by_symbol[sym])
+                    holdout_by_sym[sym] = sp["holdout"]
+                    dev_by_sym[sym] = sp["train"] + sp["validation"]
+                    if not windows_meta:
+                        windows_meta = sp["windows"]
+                primary_sym = strat.universe[0]
+                holdout_bars = holdout_by_sym[primary_sym]
+                dev_bars = dev_by_sym[primary_sym]
+                if min(len(v) for v in holdout_by_sym.values()) < 25:
+                    insufficient_reason = "Holdout slice has < 25 bars for one or more universe symbols"
+                else:
+                    bt_holdout = BacktestEngine.run_multi_asset_backtest(
+                        bars_by_symbol=holdout_by_sym,
+                        universe=list(strat.universe),
+                        timeframe=strat.timeframe,
+                        factor_type=strat.factor_type.value,
+                        parameters=norm_params,
+                    )
+                    bt_cfg_hash = bt_holdout.get("backtest_config_hash", bt_cfg_hash)
+                    strat.backtest_config_hash = bt_cfg_hash
+                    holdout_ret = bt_holdout["periodic_returns"]
+                    holdout_eq_ts = [str(pt.get("timestamp_utc", "")) for pt in bt_holdout["equity_curve"]]
+                    eq_len = len(bt_holdout["equity_curve"])
+                    holdout_trades = bt_holdout["metrics"].total_trades
+                    ev_status = bt_holdout["metrics"].evidence_status
+                    if eq_len < 15 or ev_status != "SUFFICIENT_EVIDENCE":
+                        insufficient_reason = f"Holdout equity points ({eq_len}) or status ({ev_status}) insufficient"
+                    else:
+                        insufficient_reason = ""
+        elif len(strat.universe) > 1:
+            insufficient_reason = f"Multi-asset strategy ({strat.universe}) requires bars_by_symbol for all symbols"
+        elif historical_bars:
             splits = split_chronological_bars(historical_bars)
             windows_meta = splits["windows"]
             holdout_bars = splits["holdout"]
+            dev_bars = splits["train"] + splits["validation"]
             if len(holdout_bars) < 25:
                 insufficient_reason = f"Holdout slice has {len(holdout_bars)} bars (minimum 25 required); refusing training/validation fallback"
             else:
@@ -1064,10 +1144,12 @@ class StrategyEvolutionManager:
                     bars=holdout_bars,
                     factor_type=strat.factor_type.value,
                     parameters=norm_params,
+                    annualization_factor=ann_factor,
                 )
                 bt_cfg_hash = bt_holdout["backtest_config_hash"]
                 strat.backtest_config_hash = bt_cfg_hash
                 holdout_ret = bt_holdout["periodic_returns"]
+                holdout_eq_ts = [str(pt.get("timestamp_utc", "")) for pt in bt_holdout["equity_curve"]]
                 eq_len = len(bt_holdout["equity_curve"])
                 holdout_trades = bt_holdout["metrics"].total_trades
                 ev_status = bt_holdout["metrics"].evidence_status
@@ -1093,20 +1175,51 @@ class StrategyEvolutionManager:
         if not eq_ok:
             failed_gates.append("INSUFFICIENT_HOLDOUT_EVIDENCE")
 
-        # 3. Independent market-volatility regime robustness
-        rob = ValidationEngine.evaluate_regime_robustness(holdout_ret, market_volatility=market_volatility)
+        # 3. Independent market-volatility regime robustness (UTC-aligned rolling realized vol from benchmark)
+        aligned_market_vol = market_volatility
+        if benchmark_bars and holdout_eq_ts:
+            ordered_bench = sorted(benchmark_bars, key=lambda b: b.get("timestamp_utc", ""))
+            bench_rets: List[Tuple[str, float]] = []
+            for idx in range(1, len(ordered_bench)):
+                c_prev = float(ordered_bench[idx - 1]["close"])
+                c_curr = float(ordered_bench[idx]["close"])
+                if c_prev > 0 and c_curr > 0:
+                    bench_rets.append((str(ordered_bench[idx].get("timestamp_utc", "")), (c_curr - c_prev) / c_prev))
+            vol_by_ts: Dict[str, float] = {}
+            win_len = 10
+            for idx in range(len(bench_rets)):
+                ts_k = bench_rets[idx][0]
+                window_vals = [r for _, r in bench_rets[max(0, idx - win_len + 1) : idx + 1]]
+                if len(window_vals) >= 2:
+                    mean_v = sum(window_vals) / len(window_vals)
+                    var_v = sum((x - mean_v) ** 2 for x in window_vals) / (len(window_vals) - 1)
+                    vol_by_ts[ts_k] = math.sqrt(max(0.0, var_v))
+                else:
+                    vol_by_ts[ts_k] = abs(bench_rets[idx][1])
+            if all(ts_pt in vol_by_ts for ts_pt in holdout_eq_ts):
+                aligned_market_vol = [vol_by_ts[ts_pt] for ts_pt in holdout_eq_ts]
+            else:
+                aligned_market_vol = None
+        rob = ValidationEngine.evaluate_regime_robustness(holdout_ret, market_volatility=aligned_market_vol)
         gates["regime_robustness"] = rob
         if not rob.get("is_valid"):
             failed_gates.append(f"REGIME_ROBUSTNESS:{rob.get('status')}")
 
-        # 4. SAIG deterministic mathematical & cost validation (holdout-only, never training/validation bars)
-        saig_v = self.audit_strategy(strategy_id, historical_bars=holdout_bars if len(holdout_bars) >= 25 else None)
+        # 3b. Optional CSCV/PBO multiple-testing gate when candidate matrix is supplied
+        if candidate_block_matrix is not None:
+            pbo_res = ValidationEngine.evaluate_cscv_pbo(candidate_block_matrix)
+            gates["cscv_pbo"] = pbo_res
+            if not pbo_res.get("is_valid"):
+                failed_gates.append(f"CSCV_PBO_FAILED:{pbo_res.get('status')}")
+
+        # 4. SAIG deterministic mathematical & cost validation (dev-only: NEVER leak raw holdout bars!)
+        saig_v = self.audit_strategy(strategy_id, historical_bars=dev_bars if len(dev_bars) >= 25 else None)
         gates["saig_validation"] = {"passed": saig_v.passed, "verdict": saig_v.verdict}
         if not saig_v.passed:
             failed_gates.append(f"SAIG_FAILED:{saig_v.verdict}")
 
-        # 5. Binding typed AI specialist review: PROPONENT=APPROVE and CRITIC=PASS required
-        review_res = self.run_independent_specialist_review(strategy_id, historical_bars=holdout_bars if len(holdout_bars) >= 25 else None)
+        # 5. Binding typed AI specialist review (dev-only: NEVER leak raw holdout bars!)
+        review_res = self.run_independent_specialist_review(strategy_id, historical_bars=dev_bars if len(dev_bars) >= 25 else None)
         reviews_list = review_res.get("reviews", [])
         prop_rev = next((r for r in reviews_list if r.get("role") == "PROPONENT"), None)
         crit_rev = next((r for r in reviews_list if r.get("role") == "CRITIC"), None)
@@ -1141,6 +1254,11 @@ class StrategyEvolutionManager:
             strategy_family=strat.factor_type.value,
             parameters=norm_params,
             eval_config=bt_cfg_hash,
+            universe=list(strat.universe),
+            timeframe=strat.timeframe,
+            data_hash=dataset_manifest_id,
+            fill_model_version=FILL_MODEL_VERSION,
+            code_revision=code_version,
         )
         qualified = len(failed_gates) == 0
         decision = "PASS" if qualified else "FAIL"
@@ -1182,7 +1300,7 @@ class StrategyEvolutionManager:
                         "SELECT parameter_hash, strategy_version FROM consumed_holdouts WHERE holdout_key = ?",
                         (holdout_key,),
                     ).fetchone()
-                    if ch_row and (ch_row[0] != param_hash or ch_row[1] != strat.version):
+                    if ch_row is not None:
                         failed_gates.append("HOLDOUT_ALREADY_CONSUMED")
                         qualified = False
                         decision = "FAIL"
@@ -1239,6 +1357,7 @@ class StrategyEvolutionManager:
     ) -> Dict[str, Any]:
         """Atomically deploys a qualified strategy version to paper execution via EventLedger (no permissive defaults)."""
         import hashlib
+        from sukoon.orders.fill_simulator import FILL_MODEL_VERSION
         strat = self.strategies.get(strategy_id)
         if not strat:
             raise KeyError(f"Strategy {strategy_id} not found.")
@@ -1246,12 +1365,32 @@ class StrategyEvolutionManager:
             raise ValueError(f"Cannot deploy {strategy_id}: lifecycle is {strat.lifecycle.value}, must be PAPER_QUALIFICATION.")
         norm_params = normalize_parameters(strat.parameters)
         param_hash = hashlib.sha256(json.dumps(norm_params, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+        manifest_id = ""
+        if self.ledger is not None:
+            conn = self.ledger._get_connection()
+            try:
+                q_row = conn.execute(
+                    "SELECT payload_json FROM qualification_records "
+                    "WHERE strategy_id = ? AND strategy_version = ? AND parameter_hash = ? AND decision = 'PASS' "
+                    "ORDER BY evaluated_at_utc DESC LIMIT 1",
+                    (strategy_id, strat.version, param_hash),
+                ).fetchone()
+                if q_row:
+                    manifest_id = json.loads(q_row[0]).get("dataset_manifest_id", "")
+            finally:
+                if getattr(self.ledger, "_shared_conn", None) is None:
+                    conn.close()
         exp_id = self.experiment_registry.compute_experiment_id(
             strategy_id=strategy_id,
             strategy_version=strat.version,
             strategy_family=strat.factor_type.value,
             parameters=norm_params,
             eval_config=strat.backtest_config_hash or "no_backtest",
+            universe=list(strat.universe),
+            timeframe=strat.timeframe,
+            data_hash=manifest_id,
+            fill_model_version=FILL_MODEL_VERSION,
+            code_revision=code_version,
         )
         if self.ledger is not None:
             record = self.ledger.deploy_strategy_to_paper(

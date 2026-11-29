@@ -351,8 +351,35 @@ class EventLedger:
             CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_dep_per_strat
             ON strategy_deployments(strategy_id) WHERE state = 'PAPER_ACTIVE'
         """)
+        # Version 7: Replayable dataset bar snapshots & persisted integrity check records
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS dataset_snapshots (
+                snapshot_id TEXT PRIMARY KEY,
+                manifest_id TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                timeframe TEXT NOT NULL,
+                source_feed TEXT NOT NULL,
+                adjustment_basis TEXT NOT NULL,
+                data_hash TEXT NOT NULL,
+                bars_json TEXT NOT NULL,
+                retrieved_at_utc TEXT NOT NULL,
+                created_at_utc TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_dataset_snapshots_manifest
+            ON dataset_snapshots(manifest_id)
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS integrity_checks (
+                check_id TEXT PRIMARY KEY,
+                intact INTEGER NOT NULL,
+                details_json TEXT NOT NULL,
+                verified_at_utc TEXT NOT NULL
+            )
+        """)
         now_iso = datetime.now(timezone.utc).isoformat()
-        for ver in (1, 2, 3, 4, 5, 6):
+        for ver in (1, 2, 3, 4, 5, 6, 7):
             conn.execute(
                 "INSERT OR IGNORE INTO schema_migrations (version, applied_at_utc) VALUES (?, ?)",
                 (ver, now_iso),
@@ -961,8 +988,80 @@ class EventLedger:
             conn.close()
         return count
 
-    def verify_integrity(self) -> Dict[str, Any]:
-        """Verifies SQLite PRAGMA integrity_check, foreign_key_check, and SHA-256 event hash chain."""
+    def save_dataset_snapshot(
+        self,
+        manifest_id: str,
+        symbol: str,
+        timeframe: str,
+        source_feed: str,
+        adjustment_basis: str,
+        data_hash: str,
+        bars: List[Dict[str, Any]],
+        retrieved_at_utc: str,
+    ) -> str:
+        """Persists a replayable immutable market-data snapshot linked to a dataset manifest."""
+        snapshot_id = f"snap_{manifest_id}_{symbol.upper()}_{data_hash[:12]}"
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self.begin_immediate() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO dataset_snapshots
+                    (snapshot_id, manifest_id, symbol, timeframe, source_feed, adjustment_basis,
+                     data_hash, bars_json, retrieved_at_utc, created_at_utc)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    snapshot_id,
+                    manifest_id,
+                    symbol.upper(),
+                    timeframe,
+                    source_feed,
+                    adjustment_basis,
+                    data_hash,
+                    json.dumps(bars, sort_keys=True),
+                    retrieved_at_utc,
+                    now_iso,
+                ),
+            )
+        return snapshot_id
+
+    def get_dataset_snapshots_for_manifest(self, manifest_id: str) -> Dict[str, List[Dict[str, Any]]]:
+        """Retrieves persisted replayable bar snapshots for a dataset manifest_id."""
+        conn = self._get_connection()
+        try:
+            rows = conn.execute(
+                "SELECT symbol, bars_json FROM dataset_snapshots WHERE manifest_id = ?",
+                (manifest_id,),
+            ).fetchall()
+            return {r["symbol"]: json.loads(r["bars_json"]) for r in rows}
+        finally:
+            if self._shared_conn is None:
+                conn.close()
+
+    def get_latest_integrity_check(self) -> Optional[Dict[str, Any]]:
+        conn = self._get_connection()
+        try:
+            row = conn.execute(
+                "SELECT check_id, intact, details_json, verified_at_utc "
+                "FROM integrity_checks ORDER BY verified_at_utc DESC LIMIT 1"
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "check_id": row["check_id"],
+                "intact": bool(row["intact"]),
+                "details": json.loads(row["details_json"]),
+                "verified_at_utc": row["verified_at_utc"],
+            }
+        finally:
+            if self._shared_conn is None:
+                conn.close()
+
+    def verify_integrity(self, record_result: bool = True) -> Dict[str, Any]:
+        """
+        Verifies SQLite PRAGMA integrity_check, foreign_key_check, SHA-256 event hash chain,
+        and domain invariants (active deployment uniqueness, order-fill links, fill consistency).
+        """
         conn = self._get_connection()
         try:
             ic_row = conn.execute("PRAGMA integrity_check").fetchone()
@@ -976,14 +1075,54 @@ class EventLedger:
                 recomputed = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
                 if recomputed != row["payload_hash"]:
                     corrupted.append(row["event_id"])
-            return {
-                "intact": sqlite_ok and fk_ok and len(corrupted) == 0,
+
+            domain_violations: List[str] = []
+            # 1. Active deployment uniqueness per strategy
+            dup_deps = conn.execute(
+                "SELECT strategy_id, COUNT(*) AS cnt FROM strategy_deployments "
+                "WHERE state = 'PAPER_ACTIVE' GROUP BY strategy_id HAVING cnt > 1"
+            ).fetchall()
+            for r in dup_deps:
+                domain_violations.append(f"DUPLICATE_ACTIVE_DEPLOYMENT:{r['strategy_id']}")
+
+            # 2. Fill events must reference a known order_intents row (unless broker-reconciled or legacy)
+            orphan_fills = conn.execute(
+                "SELECT f.fill_uid, f.order_id FROM fill_events f "
+                "LEFT JOIN order_intents o ON (o.intent_id = f.order_id OR o.broker_order_id = f.order_id) "
+                "WHERE o.intent_id IS NULL AND f.order_id NOT LIKE 'MIGRATION_%' AND f.order_id NOT LIKE 'BROKER_SYNC_%'"
+            ).fetchall()
+            for r in orphan_fills:
+                domain_violations.append(f"ORPHAN_FILL_EVENT:{r['fill_uid']}->{r['order_id']}")
+
+            # 3. Portfolio state consistency: negative cash
+            neg_cash = conn.execute(
+                "SELECT id, cash FROM portfolio_state WHERE CAST(cash AS REAL) < 0"
+            ).fetchall()
+            for r in neg_cash:
+                domain_violations.append(f"NEGATIVE_CASH_STATE:{r['id']}")
+
+            intact = sqlite_ok and fk_ok and len(corrupted) == 0 and len(domain_violations) == 0
+            verified_at = datetime.now(timezone.utc).isoformat()
+            result = {
+                "intact": intact,
                 "sqlite_integrity": "ok" if sqlite_ok else str(ic_row[0] if ic_row else "error"),
                 "foreign_key_violations": len(fk_rows),
                 "total_events": len(rows),
                 "corrupted_event_ids": corrupted,
-                "verified_at_utc": datetime.now(timezone.utc).isoformat(),
+                "domain_violations": domain_violations,
+                "verified_at_utc": verified_at,
             }
+            if record_result:
+                try:
+                    check_id = f"ic_{uuid.uuid4().hex[:12]}"
+                    conn.execute(
+                        "INSERT INTO integrity_checks (check_id, intact, details_json, verified_at_utc) VALUES (?, ?, ?, ?)",
+                        (check_id, 1 if intact else 0, json.dumps(result), verified_at),
+                    )
+                    conn.commit()
+                except Exception:
+                    pass
+            return result
         finally:
             if self._shared_conn is None:
                 conn.close()
