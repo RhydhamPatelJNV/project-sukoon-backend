@@ -10,8 +10,9 @@ import asyncio
 import os
 import random
 import time
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import httpx
 
@@ -33,6 +34,24 @@ from sukoon.research.strategy_interface import (
 )
 
 
+@dataclass(frozen=True)
+class DeployedStrategy:
+    """Immutable, ledger-verified strategy snapshot authorized for PAPER_ACTIVE execution."""
+    deployment_id: str
+    strategy_id: str
+    strategy_version: str
+    parameter_hash: str
+    qualification_id: str
+    experiment_id: str
+    parameters: Dict[str, Any]
+    factor_type: str
+    universe: List[str]
+    timeframe: str
+    confidence_score: float = 75.0
+    name: str = ""
+    lifecycle: StrategyLifecycle = StrategyLifecycle.PAPER_ACTIVE
+
+
 class AutonomousTrader:
     """Autonomous quantitative scanning and execution agent with continuous strategy evolution."""
 
@@ -47,6 +66,8 @@ class AutonomousTrader:
         data_quality_engine: Optional[DataQualityEngine] = None,
         execution_control: Optional[Any] = None,
         specialist_monitor: Optional[Any] = None,
+        deploy_classifier: Optional[Callable[[], str]] = None,
+        local_simulation_only: bool = False,
     ) -> None:
         self.portfolio = portfolio
         self.guardian = guardian
@@ -57,6 +78,8 @@ class AutonomousTrader:
         self.data_quality_engine = data_quality_engine or DataQualityEngine()
         self.execution_control = execution_control
         self.specialist_monitor = specialist_monitor
+        self.deploy_classifier = deploy_classifier
+        self.local_simulation_only = local_simulation_only
         self.bar_pipeline = TimeframeBarPipeline(quality_engine=self.data_quality_engine)
         self.symbol_master = getattr(guardian, "symbol_master", SymbolMaster())
 
@@ -213,6 +236,64 @@ class AutonomousTrader:
             pass
         return f"Quant model affirms {action} on {symbol} via {strat_name} (Confidence: {confidence}%): {reason}."
 
+    def _get_deploy_env(self) -> str:
+        if self.deploy_classifier:
+            return self.deploy_classifier()
+        explicit = os.getenv("SUKOON_DEPLOY_ENV", "").upper()
+        if explicit:
+            return explicit
+        if os.getenv("RENDER", "").lower() == "true":
+            return "DEPLOYED_PAPER"
+        return "LOCAL_DEVELOPMENT"
+
+    def _load_verified_deployments(self) -> List[DeployedStrategy]:
+        """Loads and verifies active PAPER_ACTIVE deployment snapshots against qualification_records in ledger."""
+        if not hasattr(self.ledger, "get_active_deployments"):
+            return []
+        verified: List[DeployedStrategy] = []
+        for dep in self.ledger.get_active_deployments():
+            conn = self.ledger._get_connection()
+            try:
+                q_row = conn.execute(
+                    "SELECT strategy_version, parameter_hash, experiment_id, code_version, decision FROM qualification_records WHERE qualification_id = ?",
+                    (dep.get("qualification_id"),),
+                ).fetchone()
+            finally:
+                if getattr(self.ledger, "_shared_conn", None) is None:
+                    conn.close()
+            if (
+                not q_row
+                or q_row[4] != "PASS"
+                or q_row[0] != dep.get("strategy_version")
+                or q_row[1] != dep.get("parameter_hash")
+                or q_row[2] != dep.get("experiment_id")
+                or q_row[3] != dep.get("code_version")
+            ):
+                self.log("CRITICAL", f"Invalid deployment snapshot {dep.get('deployment_id')} — deactivating and engaging safe mode.")
+                if hasattr(self.ledger, "deactivate_deployments"):
+                    self.ledger.deactivate_deployments("Invalid deployment snapshot", new_state="REVOKED", strategy_id=dep.get("strategy_id"))
+                if self.execution_control:
+                    self.execution_control.state_mgr.engage_safe_mode("Invalid deployment snapshot in trader", triggered_by="AUTONOMOUS_TRADER")
+                    self.guardian.kill_switch.engage("Invalid deployment snapshot in trader", triggered_by="AUTONOMOUS_TRADER")
+                continue
+            verified.append(
+                DeployedStrategy(
+                    deployment_id=dep["deployment_id"],
+                    strategy_id=dep["strategy_id"],
+                    strategy_version=dep["strategy_version"],
+                    parameter_hash=dep["parameter_hash"],
+                    qualification_id=dep["qualification_id"],
+                    experiment_id=dep["experiment_id"],
+                    parameters=dict(dep.get("parameters", {})),
+                    factor_type=str(dep.get("factor_type", "MOMENTUM")),
+                    universe=list(dep.get("universe", [])),
+                    timeframe=str(dep.get("timeframe", "1Day")),
+                    confidence_score=75.0,
+                    name=f"{dep['strategy_id']} (Deployed v{dep['strategy_version']})",
+                )
+            )
+        return verified
+
     async def run_scan_cycle(self) -> None:
         """Executes a single quantitative scanning and multi-strategy execution iteration."""
         if not self.is_running:
@@ -262,33 +343,27 @@ class AutonomousTrader:
             )
             return
 
-        # 1. Retrieve runnable strategies: prefer frozen active deployment snapshots from durable ledger
-        active_strats: List[Any] = []
-        if hasattr(self.ledger, "get_active_deployments"):
-            from sukoon.evolution.strategy_manager import DynamicStrategy, StrategyFactor
-            for dep in self.ledger.get_active_deployments():
-                active_strats.append(
-                    DynamicStrategy(
-                        strategy_id=dep["strategy_id"],
-                        name=f"{dep['strategy_id']} (Deployed v{dep['strategy_version']})",
-                        hypothesis="Frozen deployed paper strategy snapshot",
-                        factor_type=StrategyFactor(dep.get("factor_type", "MOMENTUM")),
-                        universe=list(dep.get("universe", [])),
-                        timeframe=dep.get("timeframe", "1Day"),
-                        parameters=dict(dep.get("parameters", {})),
-                        lifecycle=StrategyLifecycle.PAPER_ACTIVE,
-                        confidence_score=75.0,
-                        version=dep["strategy_version"],
-                    )
-                )
-        if not active_strats:
-            active_strats = self.evolution_mgr.get_runnable_strategies()
-
-        # If pool has dropped too many low-confidence strategies, autonomously discover/synthesize new ones!
-        if len(active_strats) < 2:
-            self.log("INFO", "Active strategy pool below threshold. Autonomously synthesizing new strategy hypothesis...")
-            new_strat = await self.evolution_mgr.generate_autonomous_hypothesis("Maintain minimum pool of concurrent strategies")
-            active_strats.append(new_strat)
+        # 1. Retrieve runnable strategies: DEPLOYED_PAPER requires ledger-backed DeployedStrategy snapshots ONLY
+        deploy_env = self._get_deploy_env()
+        deployed_strats = self._load_verified_deployments()
+        if deploy_env == "DEPLOYED_PAPER" or self.portfolio.execution_mode == "BROKER_CONNECTED_PAPER":
+            active_strats: List[Any] = deployed_strats
+            if not active_strats:
+                self.log("INFO", f"No active ledger deployments in {deploy_env}; skipping scan cycle (zero fallback).")
+                return
+        elif deployed_strats:
+            active_strats = deployed_strats
+        elif self.local_simulation_only or self.weekend_replay_mode:
+            # Explicit local simulation-only mode (cannot submit broker orders)
+            active_strats = [
+                s for s in self.evolution_mgr.get_runnable_strategies()
+                if s.lifecycle != StrategyLifecycle.PAPER_ACTIVE
+            ]
+        else:
+            active_strats = [
+                s for s in self.evolution_mgr.get_runnable_strategies()
+                if s.lifecycle != StrategyLifecycle.PAPER_ACTIVE
+            ]
 
         self.log(
             "INFO",
@@ -302,7 +377,11 @@ class AutonomousTrader:
 
         # 2. Evaluate each strategy simultaneously
         for strat in active_strats:
-            if strat.lifecycle not in (StrategyLifecycle.CONFIDENT_ACTIVE, StrategyLifecycle.INCUBATING, StrategyLifecycle.PROBATION):
+            is_verified_dep = isinstance(strat, DeployedStrategy)
+            if is_verified_dep:
+                if strat.lifecycle != StrategyLifecycle.PAPER_ACTIVE:
+                    continue
+            elif strat.lifecycle not in (StrategyLifecycle.CONFIDENT_ACTIVE, StrategyLifecycle.INCUBATING, StrategyLifecycle.PROBATION):
                 continue
             if not self.evolution_mgr.simultaneous_enabled and executed_this_cycle >= 1:
                 break
@@ -444,7 +523,7 @@ class AutonomousTrader:
                 exec_limit_price = round(q["ask"] * 1.001 if action == OrderAction.BUY else q["bid"] * 0.999, 2)
                 order = Order.create(
                     strategy_id=strat.strategy_id,
-                    strategy_version="1.0.0",
+                    strategy_version=getattr(strat, "strategy_version", getattr(strat, "version", "1.0.0")),
                     symbol=sym,
                     action=action,
                     quantity=qty,

@@ -381,7 +381,7 @@ class TestEndToEndV1Repairs(unittest.TestCase):
 
         # Qualification & Deployment are separate: deploy_to_paper refuses non-qualified strategy
         with self.assertRaises(ValueError):
-            mgr.deploy_to_paper("AUTO_EMA_TREND_MOMENTUM", operator="tester")
+            mgr.deploy_to_paper("AUTO_EMA_TREND_MOMENTUM", operator="tester", deploy_env="DEPLOYED_PAPER", readiness_ok=True, durable_storage_ok=True)
 
         # Illegal lifecycle transition rejected
         with self.assertRaises(ValueError):

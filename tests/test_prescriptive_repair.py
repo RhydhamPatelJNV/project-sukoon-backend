@@ -134,8 +134,8 @@ class TestPrescriptivePersonalTradingRepair(unittest.TestCase):
         self.assertTrue(reg_ok["is_valid"])
 
     def test_4_and_5_and_6_typed_reviews_mock_rejection_qualification_and_atomic_deployment(self):
-        bars = _make_bars(240, start_price=100.0, step=0.45)
-        vols = [0.005 + (i % 5) * 0.005 for i in range(32)]
+        bars = _make_bars(480, start_price=100.0, step=0.45)
+        vols = [0.005 + (i % 5) * 0.005 for i in range(80)]
 
         # 4a. Mock runtime must NOT pass qualification even with favorable verdicts
         mock_rt = CortexRuntime(mock_mode=True)
@@ -209,9 +209,9 @@ class TestPrescriptivePersonalTradingRepair(unittest.TestCase):
 
         # Wrong env or unverified durable storage rejected
         with self.assertRaises(ValueError):
-            mgr.deploy_to_paper("AUTO_EMA_TREND_MOMENTUM", deploy_env="LOCAL_DEVELOPMENT")
+            mgr.deploy_to_paper("AUTO_EMA_TREND_MOMENTUM", operator="owner", deploy_env="LOCAL_DEVELOPMENT", readiness_ok=True, durable_storage_ok=True)
         with self.assertRaises(RuntimeError):
-            mgr.deploy_to_paper("AUTO_EMA_TREND_MOMENTUM", deploy_env="DEPLOYED_PAPER", durable_storage_ok=False)
+            mgr.deploy_to_paper("AUTO_EMA_TREND_MOMENTUM", operator="owner", deploy_env="DEPLOYED_PAPER", readiness_ok=True, durable_storage_ok=False)
 
         # Atomic deploy succeeds in DEPLOYED_PAPER with verified storage
         dep = mgr.deploy_to_paper("AUTO_EMA_TREND_MOMENTUM", operator="owner", deploy_env="DEPLOYED_PAPER", readiness_ok=True, durable_storage_ok=True)

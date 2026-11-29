@@ -131,6 +131,7 @@ autonomous_trader = AutonomousTrader(
     data_quality_engine=data_quality_engine,
     execution_control=execution_control,
     specialist_monitor=specialist_monitor,
+    deploy_classifier=get_deployment_classification,
 )
 
 @app.on_event("startup")
@@ -470,6 +471,10 @@ def get_guardian_status(_auth: str = Depends(require_operator_auth)) -> Dict[str
 def trigger_safe_mode(req: SafeModeRequest, _auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
     state_mgr.engage_safe_mode(reason=req.reason, triggered_by=req.triggered_by)
     guardian.kill_switch.engage(reason=req.reason, triggered_by=req.triggered_by)
+    try:
+        ledger.deactivate_deployments(reason=f"SAFE_MODE: {req.reason}", new_state="SUSPENDED")
+    except Exception:
+        pass
     return {"status": "SAFE_MODE_INVOKED", "reason": req.reason}
 
 @app.post("/api/v1/system/pause")
@@ -888,12 +893,34 @@ def qualify_strategy_for_paper(strategy_id: str, _auth: str = Depends(require_op
 
 @app.post("/api/v1/evolution/strategy/{strategy_id}/deploy-paper")
 def deploy_strategy_to_paper(strategy_id: str, _auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
-    """Explicitly deploys a qualified strategy version to paper execution."""
+    """Explicitly deploys a qualified strategy version to paper execution after real readiness & durable storage checks."""
+    deploy_env = get_deployment_classification()
+    readiness = readiness_gate.evaluate()
+    readiness_ok = bool(readiness.execution_allowed)
+    durable_storage_ok = (readiness.checks.get("durable_storage") == "PASS")
+    if deploy_env != "DEPLOYED_PAPER" or not readiness_ok or not durable_storage_ok:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "message": "Paper deployment blocked by deployment environment, readiness, or durable storage gate.",
+                "deploy_env": deploy_env,
+                "readiness_ok": readiness_ok,
+                "durable_storage_ok": durable_storage_ok,
+                "checks": readiness.checks,
+                "blocking_reasons": readiness.blocking_reasons,
+            },
+        )
     try:
-        return strategy_evolution_mgr.deploy_to_paper(strategy_id, operator=_auth)
+        return strategy_evolution_mgr.deploy_to_paper(
+            strategy_id,
+            operator=_auth,
+            deploy_env=deploy_env,
+            readiness_ok=readiness_ok,
+            durable_storage_ok=durable_storage_ok,
+        )
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
-    except ValueError as e:
+    except (ValueError, RuntimeError) as e:
         raise HTTPException(status_code=409, detail=str(e))
 
 @app.get("/api/v1/evolution/experiments")

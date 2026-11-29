@@ -358,10 +358,17 @@ class EventLedger:
             if not s_row:
                 raise KeyError(f"Strategy {strategy_id} not found in durable ledger.")
             strat_payload = json.loads(s_row[1])
+            from sukoon.research.strategy_interface import normalize_parameters
+            norm_persisted = normalize_parameters(strat_payload.get("parameters", {}))
+            persisted_param_hash = hashlib.sha256(json.dumps(norm_persisted, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+            persisted_version = str(strat_payload.get("version", "1.0.0"))
+            persisted_factor = str(strat_payload.get("factor_type", ""))
+            persisted_universe = list(strat_payload.get("universe", []))
+            persisted_timeframe = str(strat_payload.get("timeframe", ""))
 
             q_row = conn.execute(
                 """
-                SELECT qualification_id, strategy_version, parameter_hash, experiment_id, code_version, decision
+                SELECT qualification_id, strategy_version, parameter_hash, experiment_id, code_version, decision, payload_json
                 FROM qualification_records
                 WHERE strategy_id = ?
                 ORDER BY evaluated_at_utc DESC LIMIT 1
@@ -372,24 +379,32 @@ class EventLedger:
                 raise ValueError(f"No qualification record found for {strategy_id}.")
             if q_row[5] != "PASS":
                 raise ValueError(f"Latest qualification for {strategy_id} did not PASS (decision={q_row[5]}).")
-            if q_row[1] != strategy_version:
-                raise ValueError(f"Version mismatch: qualified={q_row[1]} vs requested={strategy_version}.")
-            if q_row[2] != parameter_hash:
-                raise ValueError(f"Parameter hash mismatch: qualified={q_row[2]} vs requested={parameter_hash}.")
+            if q_row[1] != strategy_version or persisted_version != strategy_version:
+                raise ValueError(f"Version mismatch: qualified={q_row[1]}, persisted={persisted_version}, requested={strategy_version}.")
+            if q_row[2] != parameter_hash or persisted_param_hash != parameter_hash:
+                raise ValueError(f"Parameter hash mismatch: qualified={q_row[2]}, persisted={persisted_param_hash}, requested={parameter_hash}.")
             if q_row[3] != experiment_id:
                 raise ValueError(f"Experiment ID mismatch: qualified={q_row[3]} vs requested={experiment_id}.")
             if q_row[4] != code_version:
                 raise ValueError(f"Code version mismatch: qualified={q_row[4]} vs requested={code_version}.")
 
+            q_payload = json.loads(q_row[6]) if q_row[6] else {}
+            if q_payload.get("factor_type") and persisted_factor != q_payload.get("factor_type"):
+                raise ValueError(f"Factor mismatch: persisted={persisted_factor} vs qualified={q_payload.get('factor_type')}.")
+            if q_payload.get("universe") and persisted_universe != list(q_payload.get("universe")):
+                raise ValueError(f"Universe mismatch: persisted={persisted_universe} vs qualified={q_payload.get('universe')}.")
+            if q_payload.get("timeframe") and persisted_timeframe != q_payload.get("timeframe"):
+                raise ValueError(f"Timeframe mismatch: persisted={persisted_timeframe} vs qualified={q_payload.get('timeframe')}.")
+
             dep_record = {
                 "deployment_id": dep_id,
                 "strategy_id": strategy_id,
-                "strategy_version": strategy_version,
-                "parameter_hash": parameter_hash,
-                "parameters": strat_payload.get("parameters", {}),
-                "factor_type": strat_payload.get("factor_type", "MOMENTUM"),
-                "universe": strat_payload.get("universe", []),
-                "timeframe": strat_payload.get("timeframe", "1Day"),
+                "strategy_version": persisted_version,
+                "parameter_hash": persisted_param_hash,
+                "parameters": norm_persisted,
+                "factor_type": persisted_factor,
+                "universe": persisted_universe,
+                "timeframe": persisted_timeframe,
                 "qualification_id": q_row[0],
                 "experiment_id": experiment_id,
                 "code_version": code_version,
@@ -428,19 +443,46 @@ class EventLedger:
             if self._shared_conn is None:
                 conn.close()
 
-    def deactivate_deployments(self, reason: str, new_state: str = "INACTIVE", strategy_id: Optional[str] = None) -> int:
+    def deactivate_deployments(self, reason: str, new_state: str = "SUSPENDED", strategy_id: Optional[str] = None) -> int:
+        """Atomically deactivates active deployments AND updates strategy_lifecycle_state in one transaction."""
         now_str = datetime.now(timezone.utc).isoformat()
+        target_lifecycle = new_state if new_state in ("PAUSED", "SUSPENDED", "RETIRED", "QUARANTINED") else "SUSPENDED"
         with self.begin_immediate() as conn:
             if strategy_id:
+                rows = conn.execute(
+                    "SELECT strategy_id FROM strategy_deployments WHERE strategy_id = ? AND state = 'PAPER_ACTIVE'",
+                    (strategy_id,),
+                ).fetchall()
                 cur = conn.execute(
                     "UPDATE strategy_deployments SET state = ?, updated_at_utc = ? WHERE strategy_id = ? AND state = 'PAPER_ACTIVE'",
                     (new_state, now_str, strategy_id),
                 )
             else:
+                rows = conn.execute(
+                    "SELECT strategy_id FROM strategy_deployments WHERE state = 'PAPER_ACTIVE'"
+                ).fetchall()
                 cur = conn.execute(
                     "UPDATE strategy_deployments SET state = ?, updated_at_utc = ? WHERE state = 'PAPER_ACTIVE'",
                     (new_state, now_str),
                 )
+            for (sid,) in rows:
+                s_row = conn.execute(
+                    "SELECT payload_json FROM strategy_lifecycle_state WHERE strategy_id = ?",
+                    (sid,),
+                ).fetchone()
+                if s_row:
+                    sp = json.loads(s_row[0])
+                    sp["lifecycle"] = target_lifecycle
+                    sp["last_evaluated_utc"] = now_str
+                    conn.execute(
+                        "UPDATE strategy_lifecycle_state SET lifecycle = ?, payload_json = ?, updated_at_utc = ? WHERE strategy_id = ?",
+                        (target_lifecycle, json.dumps(sp, sort_keys=True), now_str, sid),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE strategy_lifecycle_state SET lifecycle = ?, updated_at_utc = ? WHERE strategy_id = ?",
+                        (target_lifecycle, now_str, sid),
+                    )
             return cur.rowcount
 
     def verify_read_write(self) -> bool:

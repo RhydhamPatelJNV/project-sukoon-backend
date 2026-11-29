@@ -653,12 +653,11 @@ class StrategyEvolutionManager:
         self.evaluate_strategy_confidence(strat)
 
     def get_runnable_strategies(self) -> List[DynamicStrategy]:
-        """Returns strategies eligible for execution. Supports simultaneous execution."""
+        """Returns local/incubating strategies only. PAPER_ACTIVE requires a verified ledger deployment."""
         eligible = [
             s for s in self.strategies.values()
             if s.lifecycle in (
                 StrategyLifecycle.CONFIDENT_ACTIVE,
-                StrategyLifecycle.PAPER_ACTIVE,
                 StrategyLifecycle.INCUBATING,
                 StrategyLifecycle.PROBATION,
             )
@@ -1044,29 +1043,52 @@ class StrategyEvolutionManager:
         if not spec_ok:
             failed_gates.append("INCOMPLETE_SPECIFICATION")
 
-        # 2. Chronological 3-way split & frozen holdout evaluation
+        # 2. Chronological 3-way split & frozen holdout evaluation (NEVER substitute full historical_bars)
         bt_cfg_hash = strat.backtest_config_hash or "no_backtest"
         windows_meta: Dict[str, Any] = {}
+        holdout_bars: List[Dict[str, Any]] = []
         holdout_ret: List[float] = []
         eq_len = 0
+        holdout_trades = 0
         ev_status = "INSUFFICIENT_EVIDENCE"
-        if historical_bars and len(historical_bars) >= 25:
+        insufficient_reason = "No historical bars provided"
+        if historical_bars:
             splits = split_chronological_bars(historical_bars)
             windows_meta = splits["windows"]
             holdout_bars = splits["holdout"]
-            bt_holdout = BacktestEngine.run_historical_backtest(
-                bars=holdout_bars if len(holdout_bars) >= 25 else historical_bars,
-                factor_type=strat.factor_type.value,
-                parameters=norm_params,
-            )
-            bt_cfg_hash = bt_holdout["backtest_config_hash"]
-            strat.backtest_config_hash = bt_cfg_hash
-            holdout_ret = bt_holdout["periodic_returns"]
-            eq_len = len(bt_holdout["equity_curve"])
-            ev_status = bt_holdout["metrics"].evidence_status
+            if len(holdout_bars) < 25:
+                insufficient_reason = f"Holdout slice has {len(holdout_bars)} bars (minimum 25 required); refusing training/validation fallback"
+            else:
+                bt_holdout = BacktestEngine.run_historical_backtest(
+                    bars=holdout_bars,
+                    factor_type=strat.factor_type.value,
+                    parameters=norm_params,
+                )
+                bt_cfg_hash = bt_holdout["backtest_config_hash"]
+                strat.backtest_config_hash = bt_cfg_hash
+                holdout_ret = bt_holdout["periodic_returns"]
+                eq_len = len(bt_holdout["equity_curve"])
+                holdout_trades = bt_holdout["metrics"].total_trades
+                ev_status = bt_holdout["metrics"].evidence_status
+                if eq_len < 15 or ev_status != "SUFFICIENT_EVIDENCE":
+                    insufficient_reason = f"Holdout equity points ({eq_len}) or status ({ev_status}) insufficient"
+                else:
+                    insufficient_reason = ""
 
-        eq_ok = eq_len >= 15 and ev_status == "SUFFICIENT_EVIDENCE"
-        gates["holdout_equity_and_sample_size"] = {"passed": eq_ok, "equity_points": eq_len, "evidence_status": ev_status, "windows": windows_meta}
+        eq_ok = (len(holdout_bars) >= 25 and eq_len >= 15 and ev_status == "SUFFICIENT_EVIDENCE")
+        holdout_win = windows_meta.get("holdout", {})
+        gates["holdout_equity_and_sample_size"] = {
+            "passed": eq_ok,
+            "status": "PASS" if eq_ok else "INSUFFICIENT_EVIDENCE",
+            "reason": insufficient_reason,
+            "equity_points": eq_len,
+            "holdout_trades": holdout_trades,
+            "holdout_start_utc": holdout_win.get("start_utc", ""),
+            "holdout_end_utc": holdout_win.get("end_utc", ""),
+            "holdout_count": holdout_win.get("count", len(holdout_bars)),
+            "evidence_status": ev_status,
+            "windows": windows_meta,
+        }
         if not eq_ok:
             failed_gates.append("INSUFFICIENT_HOLDOUT_EVIDENCE")
 
@@ -1076,31 +1098,41 @@ class StrategyEvolutionManager:
         if not rob.get("is_valid"):
             failed_gates.append(f"REGIME_ROBUSTNESS:{rob.get('status')}")
 
-        # 4. SAIG deterministic mathematical & cost validation
-        saig_v = self.audit_strategy(strategy_id, historical_bars=historical_bars)
+        # 4. SAIG deterministic mathematical & cost validation (holdout-only, never training/validation bars)
+        saig_v = self.audit_strategy(strategy_id, historical_bars=holdout_bars if len(holdout_bars) >= 25 else None)
         gates["saig_validation"] = {"passed": saig_v.passed, "verdict": saig_v.verdict}
         if not saig_v.passed:
             failed_gates.append(f"SAIG_FAILED:{saig_v.verdict}")
 
-        # 5. Genuine non-mock AI specialist review
-        review_res = self.run_independent_specialist_review(strategy_id, historical_bars=historical_bars)
-        rev_ok = (
-            review_res.get("review_status") == "COMPLETED"
-            and not review_res.get("blocked")
-            and not review_res.get("is_mock_only")
-            and not review_res.get("disagreement_preserved")
-        )
+        # 5. Binding typed AI specialist review: PROPONENT=APPROVE and CRITIC=PASS required
+        review_res = self.run_independent_specialist_review(strategy_id, historical_bars=holdout_bars if len(holdout_bars) >= 25 else None)
+        reviews_list = review_res.get("reviews", [])
+        prop_rev = next((r for r in reviews_list if r.get("role") == "PROPONENT"), None)
+        crit_rev = next((r for r in reviews_list if r.get("role") == "CRITIC"), None)
+        prop_verdict = prop_rev.get("verdict") if prop_rev else None
+        crit_verdict = crit_rev.get("verdict") if crit_rev else None
+
+        rev_reasons: List[str] = []
+        if review_res.get("is_mock_only"):
+            rev_reasons.append("MOCK_ONLY_REVIEW_REJECTED")
+        if review_res.get("blocked") or review_res.get("review_status") != "COMPLETED":
+            rev_reasons.append("AI_REVIEW_BLOCKED")
+        if prop_verdict != "APPROVE":
+            rev_reasons.append(f"PROPONENT_VERDICT_INVALID:{prop_verdict}")
+        if crit_verdict != "PASS":
+            rev_reasons.append(f"CRITIC_VERDICT_INVALID:{crit_verdict}")
+
+        rev_ok = len(rev_reasons) == 0
         gates["independent_ai_review"] = {
             "passed": rev_ok,
             "review_status": review_res.get("review_status"),
             "is_mock_only": review_res.get("is_mock_only", False),
+            "proponent_verdict": prop_verdict,
+            "critic_verdict": crit_verdict,
+            "rejection_reasons": rev_reasons,
+            "reviews": reviews_list,
         }
-        if review_res.get("is_mock_only"):
-            failed_gates.append("MOCK_ONLY_REVIEW_REJECTED")
-        elif review_res.get("blocked"):
-            failed_gates.append("AI_REVIEW_BLOCKED")
-        elif review_res.get("disagreement_preserved"):
-            failed_gates.append("UNRESOLVED_SPECIALIST_DISAGREEMENT")
+        failed_gates.extend(rev_reasons)
 
         exp_id = self.experiment_registry.compute_experiment_id(
             strategy_id=strategy_id,
@@ -1118,11 +1150,14 @@ class StrategyEvolutionManager:
             "qualification_id": qual_id,
             "strategy_id": strategy_id,
             "strategy_version": strat.version,
+            "factor_type": strat.factor_type.value,
+            "universe": list(strat.universe),
+            "timeframe": strat.timeframe,
             "parameter_hash": param_hash,
             "experiment_id": exp_id,
             "backtest_config_hash": bt_cfg_hash,
             "code_version": code_version,
-            "review_ids": [r.get("review_id") for r in review_res.get("reviews", [])],
+            "review_ids": [r.get("review_id") for r in reviews_list],
             "gates": gates,
             "failed_gates": failed_gates,
             "qualified": qualified,
@@ -1157,13 +1192,13 @@ class StrategyEvolutionManager:
     def deploy_to_paper(
         self,
         strategy_id: str,
-        operator: str = "operator",
-        deploy_env: str = "DEPLOYED_PAPER",
-        readiness_ok: bool = True,
-        durable_storage_ok: bool = True,
+        operator: str,
+        deploy_env: str,
+        readiness_ok: bool,
+        durable_storage_ok: bool,
         code_version: str = "1.0.0",
     ) -> Dict[str, Any]:
-        """Atomically deploys a qualified strategy version to paper execution via EventLedger."""
+        """Atomically deploys a qualified strategy version to paper execution via EventLedger (no permissive defaults)."""
         import hashlib
         strat = self.strategies.get(strategy_id)
         if not strat:

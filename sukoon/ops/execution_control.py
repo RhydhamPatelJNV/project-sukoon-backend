@@ -287,7 +287,12 @@ class ExecutionControl:
         with self._lock:
             self.state_mgr.pause(reason=reason, authorized_by=actor)
             if hasattr(self.ledger, "deactivate_deployments"):
-                self.ledger.deactivate_deployments(reason=f"SYSTEM_PAUSED: {reason}", new_state="PAUSED")
+                try:
+                    self.ledger.deactivate_deployments(reason=f"SYSTEM_PAUSED: {reason}", new_state="PAUSED")
+                except Exception as exc:
+                    self.state_mgr.engage_safe_mode(f"Failed to deactivate deployments on pause: {exc}", triggered_by="EXECUTION_CONTROL")
+                    self.guardian.kill_switch.engage(f"Failed to deactivate deployments on pause: {exc}", triggered_by="EXECUTION_CONTROL")
+                    raise RuntimeError(f"Deployment deactivation failed during pause (safe mode engaged): {exc}") from exc
             self._generation += 1
             self.ledger.append(EventEnvelope.create(
                 event_type=EventType.SYSTEM_PAUSED,
@@ -397,6 +402,9 @@ class ExecutionControl:
                     if not replay_res.get("verified"):
                         errors.append(f"INTENT_FILL_REPLAY mismatch: {replay_res}")
                 if hasattr(self.ledger, "get_active_deployments"):
+                    import hashlib
+                    import json as _json
+                    from sukoon.research.strategy_interface import normalize_parameters as _norm_params
                     for dep in self.ledger.get_active_deployments():
                         conn = self.ledger._get_connection()
                         try:
@@ -404,18 +412,34 @@ class ExecutionControl:
                                 "SELECT strategy_version, parameter_hash, experiment_id, code_version, decision FROM qualification_records WHERE qualification_id = ?",
                                 (dep.get("qualification_id"),),
                             ).fetchone()
+                            s_row = conn.execute(
+                                "SELECT payload_json FROM strategy_lifecycle_state WHERE strategy_id = ?",
+                                (dep.get("strategy_id"),),
+                            ).fetchone()
                         finally:
                             if self.ledger._shared_conn is None:
                                 conn.close()
+                        persisted_ok = False
+                        if s_row:
+                            sp = _json.loads(s_row[0])
+                            np_hash = hashlib.sha256(_json.dumps(_norm_params(sp.get("parameters", {})), sort_keys=True).encode("utf-8")).hexdigest()[:16]
+                            persisted_ok = (
+                                str(sp.get("version", "1.0.0")) == dep.get("strategy_version")
+                                and np_hash == dep.get("parameter_hash")
+                                and str(sp.get("factor_type", "")) == dep.get("factor_type")
+                                and list(sp.get("universe", [])) == list(dep.get("universe", []))
+                                and str(sp.get("timeframe", "")) == dep.get("timeframe")
+                            )
                         if (
                             not q_row
+                            or not persisted_ok
                             or q_row[4] != "PASS"
                             or q_row[0] != dep.get("strategy_version")
                             or q_row[1] != dep.get("parameter_hash")
                             or q_row[2] != dep.get("experiment_id")
                             or q_row[3] != dep.get("code_version")
                         ):
-                            errors.append(f"Active deployment {dep.get('deployment_id')} inconsistent with qualification record")
+                            errors.append(f"Active deployment {dep.get('deployment_id')} inconsistent with qualification/persisted strategy record")
                             self.ledger.deactivate_deployments("Startup qualification mismatch", new_state="REVOKED", strategy_id=dep.get("strategy_id"))
                             self.state_mgr.engage_safe_mode("Deployment qualification mismatch on startup", triggered_by="STARTUP_RECOVERY")
                             self.guardian.kill_switch.engage("Deployment qualification mismatch on startup", triggered_by="STARTUP_RECOVERY")
