@@ -70,16 +70,33 @@ class ValidationEngine:
         is_metrics = BacktestEngine.calculate_metrics([], periodic_returns=in_sample_returns)
         oos_metrics = BacktestEngine.calculate_metrics([], periodic_returns=out_of_sample_returns)
 
-        is_sr = max(is_metrics.sharpe_ratio, 0.001)
-        oos_sr = oos_metrics.sharpe_ratio
-        wfe = oos_sr / is_sr
+        if is_metrics.evidence_status != "SUFFICIENT_EVIDENCE" or oos_metrics.evidence_status != "SUFFICIENT_EVIDENCE":
+            return WalkForwardResult(
+                is_sharpe=round(is_metrics.sharpe_ratio, 4),
+                oos_sharpe=round(oos_metrics.sharpe_ratio, 4),
+                walk_forward_efficiency=0.0,
+                is_valid=False,
+                rejection_reason=f"Insufficient walk-forward evidence (IS={is_metrics.evidence_status}, OOS={oos_metrics.evidence_status})",
+            )
 
-        passed = (wfe >= min_wfe_threshold) and (oos_metrics.sharpe_ratio > 0.5)
+        is_sr = is_metrics.sharpe_ratio
+        oos_sr = oos_metrics.sharpe_ratio
+        if is_sr <= 0.0:
+            return WalkForwardResult(
+                is_sharpe=round(is_sr, 4),
+                oos_sharpe=round(oos_sr, 4),
+                walk_forward_efficiency=0.0,
+                is_valid=False,
+                rejection_reason=f"Non-positive in-sample Sharpe ({is_sr:.4f}); WFE undefined",
+            )
+
+        wfe = oos_sr / is_sr
+        passed = (wfe >= min_wfe_threshold) and (oos_sr > 0.5)
         reason = "PASSED_WFE_GATE" if passed else f"WFE {wfe:.2f} below threshold {min_wfe_threshold:.2f}"
 
         return WalkForwardResult(
-            is_sharpe=round(is_metrics.sharpe_ratio, 4),
-            oos_sharpe=round(oos_metrics.sharpe_ratio, 4),
+            is_sharpe=round(is_sr, 4),
+            oos_sharpe=round(oos_sr, 4),
             walk_forward_efficiency=round(wfe, 4),
             is_valid=passed,
             rejection_reason=reason
@@ -207,9 +224,11 @@ class ValidationEngine:
                 oos_scores[sid] = _sharpe(oos_vals)
 
             best_is_sid = max(strat_ids, key=lambda s: is_scores[s])
-            # Rank best IS candidate on OOS (1 = worst, N = best)
-            sorted_oos = sorted(strat_ids, key=lambda s: oos_scores[s])
-            rank = sorted_oos.index(best_is_sid) + 1
+            # Deterministic average-rank tie handling (1 = worst, N = best)
+            target_score = oos_scores[best_is_sid]
+            less_count = sum(1 for s in strat_ids if oos_scores[s] < target_score)
+            eq_count = sum(1 for s in strat_ids if oos_scores[s] == target_score)
+            rank = less_count + (eq_count + 1.0) / 2.0
             w = rank / (n_strats + 1.0)
             logit = math.log(w / (1.0 - w))
             logits.append(round(logit, 4))
@@ -275,13 +294,20 @@ class ValidationEngine:
             }
 
         means = {k: round(float(np.mean(v)), 6) for k, v in regimes.items()}
-        valid = all(m > -0.005 for m in means.values())
+        max_dds = {}
+        for k, v in regimes.items():
+            eq = np.cumprod(1.0 + np.array(v, dtype=np.float64))
+            rm = np.maximum.accumulate(eq)
+            dd = float(abs(np.min((eq - rm) / rm))) if len(eq) > 0 else 0.0
+            max_dds[k] = round(dd, 4)
+        valid = all(m > -0.005 for m in means.values()) and all(d <= 0.15 for d in max_dds.values())
         return {
             "status": "EVALUATED",
             "threshold_method": "prior_rolling_terciles",
             "lookback": lookback,
             "regime_counts": counts,
             "regime_means": means,
+            "regime_max_drawdowns": max_dds,
             "is_valid": valid,
         }
 

@@ -313,8 +313,46 @@ class EventLedger:
                 evaluated_at_utc TEXT NOT NULL
             )
         """)
+        # Durable Dataset Manifests, Evaluation Attempts & Consumed Holdouts (Version 6)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS dataset_manifests (
+                manifest_id TEXT PRIMARY KEY,
+                strategy_id TEXT NOT NULL,
+                timeframe TEXT NOT NULL,
+                source_feed TEXT NOT NULL,
+                adjustment TEXT NOT NULL,
+                data_hash TEXT NOT NULL,
+                benchmark_hash TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at_utc TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS evaluation_attempts (
+                attempt_id TEXT PRIMARY KEY,
+                experiment_id TEXT NOT NULL,
+                strategy_id TEXT NOT NULL,
+                strategy_version TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at_utc TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS consumed_holdouts (
+                holdout_key TEXT PRIMARY KEY,
+                strategy_id TEXT NOT NULL,
+                strategy_version TEXT NOT NULL,
+                parameter_hash TEXT NOT NULL,
+                consumed_at_utc TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_dep_per_strat
+            ON strategy_deployments(strategy_id) WHERE state = 'PAPER_ACTIVE'
+        """)
         now_iso = datetime.now(timezone.utc).isoformat()
-        for ver in (1, 2, 3, 4, 5):
+        for ver in (1, 2, 3, 4, 5, 6):
             conn.execute(
                 "INSERT OR IGNORE INTO schema_migrations (version, applied_at_utc) VALUES (?, ?)",
                 (ver, now_iso),
@@ -407,11 +445,21 @@ class EventLedger:
                 "timeframe": persisted_timeframe,
                 "qualification_id": q_row[0],
                 "experiment_id": experiment_id,
+                "dataset_manifest_id": q_payload.get("dataset_manifest_id", ""),
                 "code_version": code_version,
                 "state": "PAPER_ACTIVE",
                 "deployed_by": operator,
                 "deployed_at_utc": now_str,
             }
+            # Enforce at most one active deployment per strategy atomically
+            conn.execute(
+                """
+                UPDATE strategy_deployments
+                SET state = 'REPLACED', updated_at_utc = ?
+                WHERE strategy_id = ? AND state = 'PAPER_ACTIVE'
+                """,
+                (now_str, strategy_id),
+            )
             conn.execute(
                 """
                 INSERT INTO strategy_deployments (
@@ -914,23 +962,31 @@ class EventLedger:
         return count
 
     def verify_integrity(self) -> Dict[str, Any]:
-        """Verifies SHA-256 payload hashes and sequence continuity across all ledger events (Section 18.1)."""
+        """Verifies SQLite PRAGMA integrity_check, foreign_key_check, and SHA-256 event hash chain."""
         conn = self._get_connection()
-        rows = conn.execute("SELECT sequence_id, event_id, payload_hash, payload_json FROM event_ledger ORDER BY sequence_id ASC").fetchall()
-        corrupted: List[str] = []
-        for row in rows:
-            canonical = json.dumps(json.loads(row["payload_json"]), sort_keys=True)
-            recomputed = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-            if recomputed != row["payload_hash"]:
-                corrupted.append(row["event_id"])
-        if self._shared_conn is None:
-            conn.close()
-        return {
-            "intact": len(corrupted) == 0,
-            "total_events": len(rows),
-            "corrupted_event_ids": corrupted,
-            "verified_at_utc": datetime.now(timezone.utc).isoformat()
-        }
+        try:
+            ic_row = conn.execute("PRAGMA integrity_check").fetchone()
+            sqlite_ok = bool(ic_row and str(ic_row[0]).lower() == "ok")
+            fk_rows = conn.execute("PRAGMA foreign_key_check").fetchall()
+            fk_ok = len(fk_rows) == 0
+            rows = conn.execute("SELECT sequence_id, event_id, payload_hash, payload_json FROM event_ledger ORDER BY sequence_id ASC").fetchall()
+            corrupted: List[str] = []
+            for row in rows:
+                canonical = json.dumps(json.loads(row["payload_json"]), sort_keys=True)
+                recomputed = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+                if recomputed != row["payload_hash"]:
+                    corrupted.append(row["event_id"])
+            return {
+                "intact": sqlite_ok and fk_ok and len(corrupted) == 0,
+                "sqlite_integrity": "ok" if sqlite_ok else str(ic_row[0] if ic_row else "error"),
+                "foreign_key_violations": len(fk_rows),
+                "total_events": len(rows),
+                "corrupted_event_ids": corrupted,
+                "verified_at_utc": datetime.now(timezone.utc).isoformat(),
+            }
+        finally:
+            if self._shared_conn is None:
+                conn.close()
 
     def create_backup(self, backup_path: str) -> Dict[str, Any]:
         """Creates an atomic SQLite online backup and verifies its integrity (Section 18.2)."""

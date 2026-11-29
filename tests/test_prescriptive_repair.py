@@ -134,8 +134,8 @@ class TestPrescriptivePersonalTradingRepair(unittest.TestCase):
         self.assertTrue(reg_ok["is_valid"])
 
     def test_4_and_5_and_6_typed_reviews_mock_rejection_qualification_and_atomic_deployment(self):
-        bars = _make_bars(480, start_price=100.0, step=0.45)
-        vols = [0.005 + (i % 5) * 0.005 for i in range(80)]
+        bars = _make_bars(960, start_price=100.0, step=0.45)
+        vols = [0.005 + (i % 5) * 0.005 for i in range(176)]
 
         # 4a. Mock runtime must NOT pass qualification even with favorable verdicts
         mock_rt = CortexRuntime(mock_mode=True)
@@ -193,11 +193,12 @@ class TestPrescriptivePersonalTradingRepair(unittest.TestCase):
             )
 
         live_rt.execute_specialist_task.side_effect = _fake_exec
-        mgr = StrategyEvolutionManager(persistence_path=None, ledger=self.ledger, cortex_runtime=live_rt)
+        l_fresh = EventLedger(db_path=os.path.join(self.tmpdir.name, "fresh_qual.db"))
+        mgr = StrategyEvolutionManager(persistence_path=None, ledger=l_fresh, cortex_runtime=live_rt)
         mgr.strategies["AUTO_EMA_TREND_MOMENTUM"].parameters = {"fast_period": 5, "slow_period": 15, "rsi_min": 40.0, "rsi_max": 95.0, "take_profit_pct": 2.2, "stop_loss_pct": 1.2}
         mgr.save_to_disk()
 
-        # Pass 30 volatility points matching holdout (20% of 150 = 30, minus start_idx)
+        # Pass volatility points matching holdout
         bt_preview = split_chronological_bars(bars)["holdout"]
         from sukoon.research.backtest import BacktestEngine
         bt_len = len(BacktestEngine.run_historical_backtest(bt_preview, factor_type="MOMENTUM", parameters=mgr.strategies["AUTO_EMA_TREND_MOMENTUM"].parameters)["periodic_returns"])
@@ -216,18 +217,18 @@ class TestPrescriptivePersonalTradingRepair(unittest.TestCase):
         # Atomic deploy succeeds in DEPLOYED_PAPER with verified storage
         dep = mgr.deploy_to_paper("AUTO_EMA_TREND_MOMENTUM", operator="owner", deploy_env="DEPLOYED_PAPER", readiness_ok=True, durable_storage_ok=True)
         self.assertEqual(dep["state"], "PAPER_ACTIVE")
-        self.assertEqual(len(self.ledger.get_active_deployments()), 1)
+        self.assertEqual(len(l_fresh.get_active_deployments()), 1)
 
         # AutonomousTrader loads frozen deployment snapshot and executes; pause deactivates it
-        port = PaperPortfolio(initial_cash=100000.0, persistence_path=None, offline_mode=True, ledger=self.ledger)
+        port = PaperPortfolio(initial_cash=100000.0, persistence_path=None, offline_mode=True, ledger=l_fresh)
         guardian = SukoonGuardianEngine()
-        state_mgr = SystemStateManager(persistence_path=None, ledger=self.ledger)
-        tg = TelegramAlertDispatcher(mock_mode=True, outbox_path=None, ledger=self.ledger)
-        gate = ExecutionReadinessGate(state_mgr, port, guardian, self.ledger, tg, lambda: "LOCAL_DEVELOPMENT")
-        ctrl = ExecutionControl(state_mgr, port, guardian, self.ledger, gate)
+        state_mgr = SystemStateManager(persistence_path=None, ledger=l_fresh)
+        tg = TelegramAlertDispatcher(mock_mode=True, outbox_path=None, ledger=l_fresh)
+        gate = ExecutionReadinessGate(state_mgr, port, guardian, l_fresh, tg, lambda: "LOCAL_DEVELOPMENT")
+        ctrl = ExecutionControl(state_mgr, port, guardian, l_fresh, gate)
         ctrl.run_startup_recovery()
         ctrl.request_pause("owner", "test pause")
-        self.assertEqual(len(self.ledger.get_active_deployments()), 0)
+        self.assertEqual(len(l_fresh.get_active_deployments()), 0)
 
     def test_7_and_8_storage_demo_policy_and_strict_legacy_migration(self):
         # DEMO_EPHEMERAL never permits paper execution

@@ -8,6 +8,26 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 
+TIMEFRAME_ANNUALIZATION: Dict[str, float] = {
+    "1m": 252.0 * 390.0, "1Min": 252.0 * 390.0,
+    "2m": 252.0 * 195.0, "2Min": 252.0 * 195.0,
+    "5m": 252.0 * 78.0, "5Min": 252.0 * 78.0,
+    "10m": 252.0 * 39.0, "10Min": 252.0 * 39.0,
+    "15m": 252.0 * 26.0, "15Min": 252.0 * 26.0,
+    "30m": 252.0 * 13.0, "30Min": 252.0 * 13.0,
+    "1h": 252.0 * 6.5, "1Hour": 252.0 * 6.5,
+    "1d": 252.0, "1Day": 252.0,
+    "1w": 52.0, "1Week": 52.0,
+}
+
+
+def annualization_for_timeframe(timeframe: str) -> float:
+    """Returns exact annualization factor for a supported market-calendar timeframe; rejects unknown frequencies."""
+    if timeframe not in TIMEFRAME_ANNUALIZATION:
+        raise ValueError(f"Unsupported or irregular timeframe '{timeframe}' for annualization.")
+    return TIMEFRAME_ANNUALIZATION[timeframe]
+
+
 def normalize_parameters(params: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """
     Normalizes legacy parameter aliases into canonical schema and rejects conflicting aliases.
@@ -233,8 +253,40 @@ class StrategyContract:
     ) -> Any:
         if price <= 0:
             return 0
-        confidence_ratio = max(0.3, float(confidence_score) / 100.0)
+        confidence_ratio = max(0.3, min(1.0, float(confidence_score) / 100.0))
         target_notional = base_notional * confidence_ratio
         if allow_fractional:
             return round(target_notional / price, 6)
-        return max(1, int(target_notional / price))
+        return int(target_notional / price)
+
+    @staticmethod
+    def compute_portfolio_aware_quantity(
+        confidence_score: float,
+        price: float,
+        available_cash: float,
+        portfolio_equity: float,
+        current_symbol_value: float = 0.0,
+        max_position_pct: float = 0.10,
+        max_order_notional: float = 10000.0,
+        risk_budget_notional: float = 3500.0,
+        allow_fractional: bool = False,
+        fee_buffer_pct: float = 0.002,
+    ) -> Any:
+        """
+        Deterministic portfolio-aware sizing shared by backtest and paper execution.
+        Returns 0 (no-trade) when 1 share (or minimum lot) exceeds the permitted budget.
+        """
+        import math
+        if not math.isfinite(price) or price <= 0 or portfolio_equity <= 0 or available_cash <= 0:
+            return 0
+        conf = max(0.3, min(1.0, float(confidence_score) / 100.0))
+        strategy_budget = risk_budget_notional * conf
+        cash_budget = available_cash / (1.0 + max(0.0, fee_buffer_pct))
+        symbol_room = max(0.0, (portfolio_equity * max_position_pct) - max(0.0, current_symbol_value))
+        notional_cap = min(strategy_budget, cash_budget, symbol_room, max_order_notional)
+        if notional_cap <= 0:
+            return 0
+        if allow_fractional:
+            qty = round(notional_cap / price, 6)
+            return qty if qty >= 0.0001 else 0
+        return int(notional_cap // price)

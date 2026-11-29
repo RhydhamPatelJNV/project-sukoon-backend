@@ -12,7 +12,8 @@ import random
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional
+from types import MappingProxyType
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 import httpx
 
@@ -43,9 +44,9 @@ class DeployedStrategy:
     parameter_hash: str
     qualification_id: str
     experiment_id: str
-    parameters: Dict[str, Any]
+    parameters: Mapping[str, Any]
     factor_type: str
-    universe: List[str]
+    universe: Tuple[str, ...]
     timeframe: str
     confidence_score: float = 75.0
     name: str = ""
@@ -284,9 +285,9 @@ class AutonomousTrader:
                     parameter_hash=dep["parameter_hash"],
                     qualification_id=dep["qualification_id"],
                     experiment_id=dep["experiment_id"],
-                    parameters=dict(dep.get("parameters", {})),
+                    parameters=MappingProxyType(dict(dep.get("parameters", {}))),
                     factor_type=str(dep.get("factor_type", "MOMENTUM")),
-                    universe=list(dep.get("universe", [])),
+                    universe=tuple(dep.get("universe", [])),
                     timeframe=str(dep.get("timeframe", "1Day")),
                     confidence_score=75.0,
                     name=f"{dep['strategy_id']} (Deployed v{dep['strategy_version']})",
@@ -464,10 +465,25 @@ class AutonomousTrader:
                 if action is None:
                     continue
 
-                # Scale capital by strategy confidence score via shared StrategyContract sizing
-                qty = StrategyContract.compute_target_quantity(strat.confidence_score, current_price)
+                # Scale capital using shared portfolio-aware sizing (returns 0 if budget < 1 share)
                 if action == OrderAction.SELL:
                     qty = current_pos
+                else:
+                    pending_exp = self.portfolio.get_pending_exposure(sym)
+                    avail_cash = max(0.0, self.portfolio.cash - float(pending_exp.get("pending_buy_notional", 0.0)))
+                    eq = self.portfolio.get_equity({s: q_item["mid"] for s, q_item in quotes.items()})
+                    cur_sym_val = float(current_pos) * current_price
+                    qty = StrategyContract.compute_portfolio_aware_quantity(
+                        confidence_score=strat.confidence_score,
+                        price=current_price,
+                        available_cash=avail_cash,
+                        portfolio_equity=eq,
+                        current_symbol_value=cur_sym_val,
+                        max_position_pct=self.guardian.policy.max_position_pct,
+                        max_order_notional=self.guardian.policy.max_order_notional,
+                    )
+                    if qty <= 0:
+                        continue
 
                 self.last_signal = {
                     "symbol": sym,

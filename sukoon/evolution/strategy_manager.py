@@ -1017,6 +1017,7 @@ class StrategyEvolutionManager:
         historical_bars: Optional[List[Dict[str, Any]]] = None,
         market_volatility: Optional[List[float]] = None,
         code_version: str = "1.0.0",
+        dataset_manifest_id: str = "",
     ) -> Dict[str, Any]:
         """
         Evaluates all mandatory qualification gates on frozen holdout data and persists a
@@ -1155,10 +1156,18 @@ class StrategyEvolutionManager:
             "timeframe": strat.timeframe,
             "parameter_hash": param_hash,
             "experiment_id": exp_id,
+            "dataset_manifest_id": dataset_manifest_id,
             "backtest_config_hash": bt_cfg_hash,
             "code_version": code_version,
             "review_ids": [r.get("review_id") for r in reviews_list],
             "gates": gates,
+            "gate_definitions": {
+                "complete_specification": "Normalized family-specific parameters, valid symbols, supported timeframe.",
+                "holdout_equity_and_sample_size": "Strict 20% chronological holdout (>=25 bars, >=15 equity points) using marked-to-market periodic returns.",
+                "regime_robustness": "Prior-only rolling volatility terciles (calm/normal/volatile) checking mean > -0.005 and max drawdown <= 0.15.",
+                "saig_validation": "15 deterministic adversarial checks including Walk-Forward Efficiency and Deflated Sharpe Ratio.",
+                "independent_ai_review": "Non-mock typed JSON reviews requiring PROPONENT=APPROVE and CRITIC=PASS.",
+            },
             "failed_gates": failed_gates,
             "qualified": qualified,
             "decision": decision,
@@ -1166,7 +1175,29 @@ class StrategyEvolutionManager:
         }
 
         if self.ledger is not None:
+            holdout_key = f"{strategy_id}:{holdout_win.get('start_utc', '')}:{holdout_win.get('end_utc', '')}"
             with self.ledger.begin_immediate() as conn:
+                if holdout_win.get("start_utc") and holdout_win.get("end_utc"):
+                    ch_row = conn.execute(
+                        "SELECT parameter_hash, strategy_version FROM consumed_holdouts WHERE holdout_key = ?",
+                        (holdout_key,),
+                    ).fetchone()
+                    if ch_row and (ch_row[0] != param_hash or ch_row[1] != strat.version):
+                        failed_gates.append("HOLDOUT_ALREADY_CONSUMED")
+                        qualified = False
+                        decision = "FAIL"
+                        record["qualified"] = False
+                        record["decision"] = "FAIL"
+                        record["failed_gates"] = failed_gates
+                    else:
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO consumed_holdouts (holdout_key, strategy_id, strategy_version, parameter_hash, consumed_at_utc)
+                            VALUES (?, ?, ?, ?, ?)
+                            """,
+                            (holdout_key, strategy_id, strat.version, param_hash, now_str),
+                        )
+
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO qualification_records (
@@ -1175,6 +1206,14 @@ class StrategyEvolutionManager:
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (qual_id, strategy_id, strat.version, param_hash, exp_id, bt_cfg_hash, code_version, decision, json.dumps(record, sort_keys=True), now_str),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO evaluation_attempts (
+                        attempt_id, experiment_id, strategy_id, strategy_version, outcome, payload_json, created_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (f"att-{uuid.uuid4().hex[:12]}", exp_id, strategy_id, strat.version, decision, json.dumps(record, sort_keys=True), now_str),
                 )
 
         if qualified and strat.lifecycle != StrategyLifecycle.PAPER_QUALIFICATION:

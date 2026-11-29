@@ -138,8 +138,8 @@ class TestAuditFixesV1(unittest.TestCase):
         self.assertEqual(len(port.orders), 0)
 
     def test_3_paper_active_only_via_deployed_strategy_and_end_to_end_order(self):
-        bars = _make_bars(480, start_price=100.0, step=0.45)
-        vols = [0.005 + (i % 5) * 0.005 for i in range(80)]
+        bars = _make_bars(960, start_price=100.0, step=0.45)
+        vols = [0.005 + (i % 5) * 0.005 for i in range(176)]
         live_rt = _make_live_rt("APPROVE", "PASS")
         mgr = StrategyEvolutionManager(persistence_path=None, ledger=self.ledger, cortex_runtime=live_rt)
         strat = mgr.strategies["AUTO_EMA_TREND_MOMENTUM"]
@@ -218,8 +218,8 @@ class TestAuditFixesV1(unittest.TestCase):
         self.assertNotIn(100, called_lengths)
 
     def test_5_binding_ai_review_verdict_matrix(self):
-        bars = _make_bars(480, start_price=100.0, step=0.45)
-        vols = [0.005 + (i % 5) * 0.005 for i in range(80)]
+        bars = _make_bars(960, start_price=100.0, step=0.45)
+        vols = [0.005 + (i % 5) * 0.005 for i in range(176)]
         for prop_v, crit_v, expected_ok in [
             ("APPROVE", "PASS", True),
             ("APPROVE", "CHALLENGE", False),
@@ -227,15 +227,16 @@ class TestAuditFixesV1(unittest.TestCase):
             ("NEEDS_REVISION", "CHALLENGE", False),
         ]:
             rt = _make_live_rt(prop_v, crit_v)
-            mgr = StrategyEvolutionManager(persistence_path=None, ledger=self.ledger, cortex_runtime=rt)
+            l_case = EventLedger(db_path=os.path.join(self.tmpdir.name, f"case_{prop_v}_{crit_v}.db"))
+            mgr = StrategyEvolutionManager(persistence_path=None, ledger=l_case, cortex_runtime=rt)
             mgr.strategies["AUTO_EMA_TREND_MOMENTUM"].parameters = {"fast_period": 5, "slow_period": 15, "rsi_min": 40.0, "rsi_max": 95.0, "take_profit_pct": 2.2, "stop_loss_pct": 1.2}
             mgr.save_to_disk()
             q = mgr.evaluate_paper_qualification("AUTO_EMA_TREND_MOMENTUM", historical_bars=bars, market_volatility=vols)
             self.assertEqual(q["gates"]["independent_ai_review"]["passed"], expected_ok, f"Failed for ({prop_v}, {crit_v}): {q}")
 
     def test_6_persisted_payload_hash_binding_rejects_post_qual_mutation(self):
-        bars = _make_bars(480, start_price=100.0, step=0.45)
-        vols = [0.005 + (i % 5) * 0.005 for i in range(80)]
+        bars = _make_bars(960, start_price=100.0, step=0.45)
+        vols = [0.005 + (i % 5) * 0.005 for i in range(176)]
         mgr = StrategyEvolutionManager(persistence_path=None, ledger=self.ledger, cortex_runtime=_make_live_rt("APPROVE", "PASS"))
         mgr.strategies["AUTO_EMA_TREND_MOMENTUM"].parameters = {"fast_period": 5, "slow_period": 15, "rsi_min": 40.0, "rsi_max": 95.0, "take_profit_pct": 2.2, "stop_loss_pct": 1.2}
         mgr.save_to_disk()

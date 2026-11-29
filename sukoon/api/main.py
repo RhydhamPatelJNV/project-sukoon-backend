@@ -469,12 +469,15 @@ def get_guardian_status(_auth: str = Depends(require_operator_auth)) -> Dict[str
 
 @app.post("/api/v1/system/safe-mode")
 def trigger_safe_mode(req: SafeModeRequest, _auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
-    state_mgr.engage_safe_mode(reason=req.reason, triggered_by=req.triggered_by)
     guardian.kill_switch.engage(reason=req.reason, triggered_by=req.triggered_by)
     try:
+        state_mgr.engage_safe_mode(reason=req.reason, triggered_by=req.triggered_by)
         ledger.deactivate_deployments(reason=f"SAFE_MODE: {req.reason}", new_state="SUSPENDED")
-    except Exception:
-        pass
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"In-memory kill switch engaged, but durable safe-mode/deployment persistence failed: {exc}",
+        )
     return {"status": "SAFE_MODE_INVOKED", "reason": req.reason}
 
 @app.post("/api/v1/system/pause")
@@ -885,11 +888,74 @@ def review_strategy_independent(strategy_id: str, _auth: str = Depends(require_o
 
 @app.post("/api/v1/evolution/strategy/{strategy_id}/qualify")
 def qualify_strategy_for_paper(strategy_id: str, _auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
-    """Evaluates all mandatory paper-trading qualification gates for a strategy."""
-    try:
-        return strategy_evolution_mgr.evaluate_paper_qualification(strategy_id)
-    except KeyError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+    """
+    Trusted server-side qualification pipeline: fetches completed bars for every universe symbol
+    and an independent benchmark series, pins a durable dataset manifest, and executes qualification.
+    Never accepts client-supplied bars or volatility.
+    """
+    import hashlib
+    import json as _json
+    import uuid as _uuid
+    strat = strategy_evolution_mgr.strategies.get(strategy_id)
+    if not strat:
+        raise HTTPException(status_code=404, detail=f"Strategy {strategy_id} not found.")
+
+    broker = getattr(paper_portfolio, "alpaca_broker", None)
+    bars_by_sym: Dict[str, List[Dict[str, Any]]] = {}
+    for sym in strat.universe:
+        bars = autonomous_trader.bar_pipeline.get_completed_bars(broker=broker, symbol=sym, timeframe=strat.timeframe, days=365)
+        if not bars:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Qualification blocked: missing or unavailable completed bars for universe symbol '{sym}' ({strat.timeframe}).",
+            )
+        bars_by_sym[sym] = bars
+
+    bench_sym = "QQQ" if strat.universe == ["SPY"] else "SPY"
+    bench_bars = autonomous_trader.bar_pipeline.get_completed_bars(broker=broker, symbol=bench_sym, timeframe=strat.timeframe, days=365)
+    if not bench_bars:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Qualification blocked: independent benchmark series '{bench_sym}' unavailable.",
+        )
+
+    data_hash = hashlib.sha256(_json.dumps(bars_by_sym, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    bench_hash = hashlib.sha256(_json.dumps(bench_bars, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    manifest_id = f"mfst-{_uuid.uuid4().hex[:12]}"
+    now_str = datetime.now(timezone.utc).isoformat()
+    manifest_payload = {
+        "manifest_id": manifest_id,
+        "strategy_id": strategy_id,
+        "strategy_version": strat.version,
+        "timeframe": strat.timeframe,
+        "source_feed": "iex",
+        "adjustment": "split",
+        "row_counts": {s: len(b) for s, b in bars_by_sym.items()},
+        "benchmark_symbol": bench_sym,
+        "benchmark_rows": len(bench_bars),
+        "data_hash": data_hash,
+        "benchmark_hash": bench_hash,
+    }
+    with ledger.begin_immediate() as conn:
+        conn.execute(
+            """
+            INSERT INTO dataset_manifests (
+                manifest_id, strategy_id, timeframe, source_feed, adjustment,
+                data_hash, benchmark_hash, payload_json, created_at_utc
+            ) VALUES (?, ?, ?, 'iex', 'split', ?, ?, ?, ?)
+            """,
+            (manifest_id, strategy_id, strat.timeframe, data_hash, bench_hash, _json.dumps(manifest_payload, sort_keys=True), now_str),
+        )
+
+    primary_bars = bars_by_sym[strat.universe[0]]
+    bench_closes = [float(b["close"]) for b in bench_bars]
+    bench_vols = [abs((bench_closes[i] - bench_closes[i - 1]) / bench_closes[i - 1]) for i in range(1, len(bench_closes))]
+    return strategy_evolution_mgr.evaluate_paper_qualification(
+        strategy_id,
+        historical_bars=primary_bars,
+        market_volatility=bench_vols[-len(primary_bars):] if len(bench_vols) >= len(primary_bars) else None,
+        dataset_manifest_id=manifest_id,
+    )
 
 @app.post("/api/v1/evolution/strategy/{strategy_id}/deploy-paper")
 def deploy_strategy_to_paper(strategy_id: str, _auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:

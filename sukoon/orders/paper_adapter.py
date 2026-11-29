@@ -620,12 +620,14 @@ class PaperPortfolio:
             raise PersistenceError(f"SQLite fill_events persistence failed: {e}") from e
 
     def reset(self, initial_cash: float = 100000.0) -> None:
-        """Resets the paper portfolio back to initial state and cancels open Alpaca orders."""
+        """Resets the paper portfolio back to initial state; refuses reset if broker cancel/reconcile fails."""
         if self.alpaca_broker and getattr(self.alpaca_broker, "is_configured", False):
-            try:
-                self.alpaca_broker.cancel_all_orders()
-            except Exception as e:
-                print(f"[PaperPortfolio] Alpaca cancel_all error: {e}")
+            ok = self.alpaca_broker.cancel_all_orders()
+            if not ok:
+                raise RuntimeError("Portfolio reset aborted (fail-closed): broker cancel_all_orders failed.")
+            pos_res = self.alpaca_broker.fetch_positions_checked()
+            if not pos_res.success or len(pos_res.data or []) > 0:
+                raise RuntimeError("Portfolio reset aborted (fail-closed): unresolved broker positions remain.")
 
         self.initial_cash = initial_cash
         self.cash = initial_cash
@@ -1307,3 +1309,22 @@ class PaperPortfolio:
             else:
                 unknown += 1
         return {"checked": checked, "resolved": resolved, "unknown": unknown}
+
+    def submit_risk_reducing_order(
+        self,
+        order: Order,
+        idempotency_key: str,
+        current_bid: float,
+        current_ask: float,
+    ) -> Optional[FillResult]:
+        """
+        Narrowly audited emergency risk-reduction path: permits only SELL orders that strictly
+        reduce an existing long position without flipping short or increasing exposure.
+        """
+        if order.action != OrderAction.SELL:
+            raise ValueError("Risk-reducing path permits SELL orders only.")
+        cur_qty = Decimal(str(self.positions.get(order.symbol.upper(), 0)))
+        ord_qty = Decimal(str(order.quantity))
+        if cur_qty <= Decimal("0") or ord_qty <= Decimal("0") or ord_qty > cur_qty:
+            raise ValueError(f"Order does not strictly reduce existing long position ({cur_qty}) for {order.symbol}.")
+        return self.submit_order(order, idempotency_key, current_bid, current_ask)

@@ -6,8 +6,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Optional
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Optional, Union
 from sukoon.orders.models import Order, OrderAction, OrderState, OrderType
+
+
+FILL_MODEL_VERSION = "fill_cost_v2"
 
 
 @dataclass(frozen=True)
@@ -15,16 +19,17 @@ class FillResult:
     order_id: str
     symbol: str
     action: OrderAction
-    filled_qty: int
+    filled_qty: Union[int, float]
     fill_price: float
     slippage_bps: float
     commission: float
     timestamp_utc: str
     is_complete: bool
+    fill_model_version: str = FILL_MODEL_VERSION
 
 
 class FillSimulator:
-    """Deterministic fill simulator for paper trading and backtesting."""
+    """Deterministic fill simulator for paper trading and backtesting (supports incremental partial fills)."""
 
     def __init__(
         self,
@@ -44,54 +49,64 @@ class FillSimulator:
         bid_price: float,
         ask_price: float
     ) -> Optional[FillResult]:
-        """Simulate order execution against bid/ask quote."""
-        if order.current_state != OrderState.SUBMITTED:
-            raise ValueError(f"Cannot fill order in state {order.current_state}. Must be SUBMITTED.")
+        """Simulate incremental order execution against bid/ask quote without overfilling."""
+        if order.current_state not in (OrderState.SUBMITTED, OrderState.ACKNOWLEDGED, OrderState.PARTIALLY_FILLED):
+            raise ValueError(f"Cannot fill order in state {order.current_state}. Must be SUBMITTED/ACKNOWLEDGED/PARTIALLY_FILLED.")
+        if bid_price <= 0 or ask_price <= 0 or ask_price < bid_price:
+            raise ValueError(f"Invalid bid/ask quote: bid={bid_price}, ask={ask_price}")
 
-        mid_price = (bid_price + ask_price) / 2.0
+        remaining_d = Decimal(str(order.quantity)) - Decimal(str(order.filled_quantity))
+        if remaining_d <= Decimal("0"):
+            raise ValueError(f"Order {order.order_id} already completely filled (filled={order.filled_quantity}, qty={order.quantity}).")
+
         slippage_mult = self.base_slippage_bps / 10000.0
 
         if order.action == OrderAction.BUY:
-            # Buyers pay the ask price + positive slippage
             sim_price = ask_price * (1.0 + slippage_mult)
             if order.order_type == OrderType.LIMIT and order.limit_price is not None:
                 if sim_price > order.limit_price:
-                    # Limit price exceeded; cannot fill
                     return None
         elif order.action == OrderAction.SELL:
-            # Sellers hit the bid price - slippage
             sim_price = bid_price * (1.0 - slippage_mult)
             if order.order_type == OrderType.LIMIT and order.limit_price is not None:
                 if sim_price < order.limit_price:
-                    # Below sell limit; cannot fill
                     return None
         else:
             return None
 
-        # Calculate fill quantity (supporting partial fills and fractional shares)
+        # Incremental fill quantity bounded by remaining quantity
         if self.fill_ratio >= 1.0:
-            fill_qty = order.quantity
+            delta_d = remaining_d
         else:
-            raw_q = order.quantity * self.fill_ratio
-            fill_qty = int(raw_q) if isinstance(order.quantity, int) and int(raw_q) > 0 else round(raw_q, 8)
-            if fill_qty <= 0:
-                fill_qty = order.quantity
+            raw_delta = Decimal(str(order.quantity)) * Decimal(str(self.fill_ratio))
+            if isinstance(order.quantity, int) and remaining_d >= Decimal("1"):
+                step = raw_delta.to_integral_value(rounding=ROUND_HALF_UP)
+                delta_d = min(remaining_d, max(Decimal("1"), step))
+            else:
+                delta_d = min(remaining_d, raw_delta.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP))
+                if delta_d <= Decimal("0"):
+                    delta_d = remaining_d
 
-        commission = max(self.min_commission, fill_qty * self.commission_per_share)
+        fill_qty: Union[int, float] = int(delta_d) if delta_d == delta_d.to_integral_value() else float(delta_d)
+        commission = max(self.min_commission, float(delta_d) * self.commission_per_share)
         now_str = datetime.now(timezone.utc).isoformat()
 
-        is_complete = (fill_qty == order.quantity)
-        
-        # Monotonically transition order state
-        if is_complete:
-            order.transition_to(OrderState.ACKNOWLEDGED, "Simulated broker ACK")
-            order.transition_to(OrderState.FILLED, f"Filled {fill_qty} shares at {sim_price:.4f}")
-        else:
-            order.transition_to(OrderState.ACKNOWLEDGED, "Simulated broker ACK")
-            order.transition_to(OrderState.PARTIALLY_FILLED, f"Partially filled {fill_qty}/{order.quantity} shares")
+        prev_filled_d = Decimal(str(order.filled_quantity))
+        new_cum_d = prev_filled_d + delta_d
+        is_complete = (new_cum_d >= Decimal(str(order.quantity)))
 
-        order.filled_quantity = fill_qty
-        order.filled_avg_price = round(sim_price, 4)
+        if order.current_state == OrderState.SUBMITTED:
+            order.transition_to(OrderState.ACKNOWLEDGED, "Simulated broker ACK")
+        if is_complete:
+            order.transition_to(OrderState.FILLED, f"Filled {new_cum_d}/{order.quantity} shares at {sim_price:.4f}")
+        else:
+            order.transition_to(OrderState.PARTIALLY_FILLED, f"Partially filled {new_cum_d}/{order.quantity} shares")
+
+        # Weighted incremental average fill price
+        prev_notional = prev_filled_d * Decimal(str(order.filled_avg_price or 0.0))
+        new_notional = prev_notional + (delta_d * Decimal(str(round(sim_price, 4))))
+        order.filled_quantity = int(new_cum_d) if new_cum_d == new_cum_d.to_integral_value() else float(new_cum_d)
+        order.filled_avg_price = float((new_notional / new_cum_d).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
 
         return FillResult(
             order_id=order.order_id,
@@ -102,5 +117,6 @@ class FillSimulator:
             slippage_bps=self.base_slippage_bps,
             commission=round(commission, 4),
             timestamp_utc=now_str,
-            is_complete=is_complete
+            is_complete=is_complete,
+            fill_model_version=FILL_MODEL_VERSION,
         )

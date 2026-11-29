@@ -11,8 +11,11 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
+from sukoon.orders.fill_simulator import FILL_MODEL_VERSION, FillSimulator
+from sukoon.orders.models import Order, OrderAction, OrderState, OrderType
 from sukoon.research.strategy_interface import (
     StrategyContract,
+    annualization_for_timeframe,
     compute_ema_series,
     compute_rsi_series,
     normalize_parameters,
@@ -25,10 +28,11 @@ class TradeStatistics:
     winning_trades: int
     losing_trades: int
     win_rate: float
-    profit_factor: float
+    profit_factor: Optional[float]
     expectancy: float
     avg_win: float
     avg_loss: float
+    profit_factor_status: str = "DEFINED"
 
 
 @dataclass(frozen=True)
@@ -46,6 +50,7 @@ class PortfolioPeriodMetrics:
     kurtosis: float
     evidence_status: str = "SUFFICIENT_EVIDENCE"
     undefined_metrics: Tuple[str, ...] = ()
+    invalid_sample_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -59,7 +64,7 @@ class BacktestMetrics:
     annualized_volatility_pct: float
     sharpe_ratio: float
     max_drawdown_pct: float
-    profit_factor: float
+    profit_factor: Optional[float]
     skewness: float
     kurtosis: float
     sortino_ratio: float = 0.0
@@ -67,6 +72,8 @@ class BacktestMetrics:
     expectancy: float = 0.0
     cagr_pct: float = 0.0
     evidence_status: str = "SUFFICIENT_EVIDENCE"
+    profit_factor_status: str = "DEFINED"
+    invalid_sample_count: int = 0
     trade_stats: Optional[TradeStatistics] = None
     period_metrics: Optional[PortfolioPeriodMetrics] = None
 
@@ -79,28 +86,44 @@ def _compute_ema_series(closes: List[float], period: int) -> List[float]:
     return compute_ema_series(closes, period=period)
 
 
-def split_chronological_bars(bars: List[Dict[str, Any]]) -> Dict[str, Any]:
+def validate_bar_series(bars: List[Dict[str, Any]]) -> None:
     """
-    Deterministically splits timestamped bars into three non-overlapping chronological windows:
-    - train: first 60%
-    - validation: next 20%
-    - holdout: final 20%
-    Rejects unordered or duplicate timestamps.
+    Validates bar series: timezone-aware strictly increasing unique UTC timestamps,
+    positive finite OHLC prices, high >= max(open, close), low <= min(open, close), non-negative volume.
+    Never sorts malformed input into apparent validity.
     """
     if not bars:
-        raise ValueError("Cannot split empty bar series.")
+        raise ValueError("Bar series is empty.")
     prev_ts: Optional[datetime] = None
     for idx, b in enumerate(bars):
         raw_ts = b.get("timestamp_utc", "")
         if not raw_ts:
             raise ValueError(f"Bar at index {idx} missing timestamp_utc.")
         dt = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            raise ValueError(f"Timezone-naive timestamp at index {idx}: {raw_ts}")
         if prev_ts is not None:
             if dt == prev_ts:
                 raise ValueError(f"Duplicate bar timestamp detected: {raw_ts}")
             if dt < prev_ts:
                 raise ValueError(f"Unordered bar timestamp detected at index {idx}: {raw_ts} < {prev_ts.isoformat()}")
         prev_ts = dt
+        o, h, l, c = float(b["open"]), float(b["high"]), float(b["low"]), float(b["close"])
+        v = float(b.get("volume", 0))
+        if not all(math.isfinite(x) and x > 0 for x in (o, h, l, c)):
+            raise ValueError(f"Non-positive or non-finite OHLC at index {idx}")
+        if h < max(o, c) or l > min(o, c) or l > h:
+            raise ValueError(f"Inconsistent OHLC bounds at index {idx}: O={o} H={h} L={l} C={c}")
+        if not math.isfinite(v) or v < 0:
+            raise ValueError(f"Invalid volume at index {idx}: {v}")
+
+
+def split_chronological_bars(bars: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    Deterministically splits validated timestamped bars into three non-overlapping chronological windows:
+    - train: first 60%, validation: next 20%, holdout: final 20%.
+    """
+    validate_bar_series(bars)
 
     n = len(bars)
     i1 = int(n * 0.60)
@@ -147,8 +170,17 @@ class BacktestEngine:
         win_rate = (winning / total_trades) if total_trades > 0 else 0.0
 
         gross_profit = float(np.sum(t_arr[t_arr > 0])) if winning > 0 else 0.0
-        gross_loss = float(abs(np.sum(t_arr[t_arr < 0]))) if losing > 0 else 1e-6
-        profit_factor = (gross_profit / gross_loss) if (winning > 0 or losing > 0) else 0.0
+        gross_loss = float(abs(np.sum(t_arr[t_arr < 0]))) if losing > 0 else 0.0
+        if losing > 0:
+            profit_factor: Optional[float] = round(gross_profit / gross_loss, 4)
+            pf_status = "DEFINED"
+        elif winning > 0:
+            profit_factor = None
+            pf_status = "UNDEFINED_NO_LOSSES"
+        else:
+            profit_factor = 0.0
+            pf_status = "NO_TRADES"
+
         avg_win = (gross_profit / winning) if winning > 0 else 0.0
         avg_loss = (gross_loss / losing) if losing > 0 else 0.0
         expectancy = (win_rate * avg_win) - ((1.0 - win_rate) * avg_loss) if total_trades > 0 else 0.0
@@ -158,15 +190,22 @@ class BacktestEngine:
             winning_trades=winning,
             losing_trades=losing,
             win_rate=round(win_rate, 4),
-            profit_factor=round(profit_factor, 4),
+            profit_factor=profit_factor,
             expectancy=round(expectancy, 6),
             avg_win=round(avg_win, 6),
             avg_loss=round(avg_loss, 6),
+            profit_factor_status=pf_status,
         )
 
+        # Reject non-finite or <= -100% periodic returns explicitly instead of silently dropping them
+        invalid_count = 0
+        if periodic_returns is not None:
+            invalid_count = sum(1 for r in periodic_returns if (not math.isfinite(float(r))) or float(r) <= -1.0)
+
         # Strict separation: NEVER substitute trade_returns for periodic_returns
-        series_src = periodic_returns if (periodic_returns is not None and len(periodic_returns) >= 2) else None
+        series_src = periodic_returns if (periodic_returns is not None and len(periodic_returns) >= 2 and invalid_count == 0) else None
         if not series_src:
+            status_str = "INVALID_INPUT" if invalid_count > 0 else "INSUFFICIENT_EVIDENCE"
             empty_pm = PortfolioPeriodMetrics(
                 sample_count=len(periodic_returns or []),
                 total_return_pct=0.0,
@@ -179,8 +218,9 @@ class BacktestEngine:
                 max_drawdown_pct=0.0,
                 skewness=0.0,
                 kurtosis=3.0,
-                evidence_status="INSUFFICIENT_EVIDENCE",
+                evidence_status=status_str,
                 undefined_metrics=("sharpe_ratio", "sortino_ratio", "calmar_ratio", "cagr_pct", "max_drawdown_pct"),
+                invalid_sample_count=invalid_count,
             )
             return BacktestMetrics(
                 total_trades=total_trades,
@@ -192,23 +232,22 @@ class BacktestEngine:
                 annualized_volatility_pct=0.0,
                 sharpe_ratio=0.0,
                 max_drawdown_pct=0.0,
-                profit_factor=round(profit_factor, 4),
+                profit_factor=profit_factor,
                 skewness=0.0,
                 kurtosis=3.0,
                 sortino_ratio=0.0,
                 calmar_ratio=0.0,
                 expectancy=round(expectancy, 6),
                 cagr_pct=0.0,
-                evidence_status="INSUFFICIENT_EVIDENCE",
+                evidence_status=status_str,
+                profit_factor_status=pf_status,
+                invalid_sample_count=invalid_count,
                 trade_stats=trade_stats,
                 period_metrics=empty_pm,
             )
 
         returns = np.array(series_src, dtype=np.float64)
-        returns = returns[np.isfinite(returns)]
         n_samples = len(returns)
-        if n_samples < 2:
-            return BacktestEngine.calculate_metrics([], annualization_factor=annualization_factor, periodic_returns=[])
 
         cum_equity = np.cumprod(1.0 + returns)
         total_return = float(cum_equity[-1] - 1.0)
@@ -283,7 +322,7 @@ class BacktestEngine:
             annualized_volatility_pct=round(ann_vol, 4),
             sharpe_ratio=round(sharpe, 4),
             max_drawdown_pct=round(abs_max_dd, 4),
-            profit_factor=round(profit_factor, 4),
+            profit_factor=profit_factor,
             skewness=round(skewness, 4),
             kurtosis=round(kurtosis, 4),
             sortino_ratio=round(sortino, 4),
@@ -291,6 +330,7 @@ class BacktestEngine:
             expectancy=round(expectancy, 6),
             cagr_pct=round(cagr, 4),
             evidence_status=evidence_status,
+            profit_factor_status=pf_status,
             trade_stats=trade_stats,
             period_metrics=period_metrics,
         )
@@ -456,6 +496,7 @@ class BacktestEngine:
         bt_cfg_hash = hashlib.sha256(json.dumps(bt_cfg, sort_keys=True).encode("utf-8")).hexdigest()[:16]
         return {
             "factor_type": fam,
+            "fill_model_version": FILL_MODEL_VERSION,
             "backtest_config": bt_cfg,
             "backtest_config_hash": bt_cfg_hash,
             "trade_returns": trade_returns,
@@ -471,4 +512,142 @@ class BacktestEngine:
                 elapsed_years=elapsed_years,
             ),
             "information_cutoff_utc": ordered[-1].get("timestamp_utc", ""),
+        }
+
+    @classmethod
+    def run_multi_asset_backtest(
+        cls,
+        bars_by_symbol: Dict[str, List[Dict[str, Any]]],
+        universe: List[str],
+        timeframe: str = "1Day",
+        factor_type: str = "MOMENTUM",
+        parameters: Optional[Dict[str, Any]] = None,
+        initial_capital: float = 100000.0,
+        slippage_bps: float = 2.0,
+        commission_per_share: float = 0.005,
+        max_position_pct: float = 0.10,
+        max_order_notional: float = 10000.0,
+        confidence_score: float = 75.0,
+    ) -> Dict[str, Any]:
+        """
+        Deterministic multi-asset portfolio simulator sharing cash, per-symbol positions,
+        portfolio-aware sizing (StrategyContract.compute_portfolio_aware_quantity), and FillSimulator.
+        Fails closed if any symbol in `universe` is missing.
+        """
+        ann_factor = annualization_for_timeframe(timeframe)
+        if not universe:
+            raise ValueError("Universe cannot be empty.")
+        missing_syms = [s for s in universe if not bars_by_symbol.get(s)]
+        if missing_syms:
+            raise ValueError(f"Missing required bar data for universe symbols: {missing_syms}")
+
+        params = normalize_parameters(parameters or {})
+        fam = factor_type.upper()
+        for sym in universe:
+            validate_bar_series(bars_by_symbol[sym])
+
+        # Align on common sorted timestamps across all universe symbols
+        common_ts = sorted(set.intersection(*[
+            {b["timestamp_utc"] for b in bars_by_symbol[sym]} for sym in universe
+        ]))
+        by_sym_ts = {
+            sym: {b["timestamp_utc"]: b for b in bars_by_symbol[sym]} for sym in universe
+        }
+        start_idx = max(int(params["slow_period"]), int(params["rsi_period"]), int(params["atr_period"]))
+        if len(common_ts) < start_idx + 5:
+            return {
+                "factor_type": fam,
+                "fill_model_version": FILL_MODEL_VERSION,
+                "universe": list(universe),
+                "timeframe": timeframe,
+                "annualization_factor": ann_factor,
+                "trade_returns": [],
+                "periodic_returns": [],
+                "equity_curve": [],
+                "metrics": cls.calculate_metrics([], annualization_factor=ann_factor, periodic_returns=[]),
+            }
+
+        closes_map = {sym: [float(by_sym_ts[sym][t]["close"]) for t in common_ts] for sym in universe}
+        highs_map = {sym: [float(by_sym_ts[sym][t]["high"]) for t in common_ts] for sym in universe}
+        lows_map = {sym: [float(by_sym_ts[sym][t]["low"]) for t in common_ts] for sym in universe}
+        rsis_map = {sym: _compute_rsi_series(closes_map[sym], period=int(params["rsi_period"])) for sym in universe}
+        femas_map = {sym: _compute_ema_series(closes_map[sym], period=int(params["fast_period"])) for sym in universe}
+        semas_map = {sym: _compute_ema_series(closes_map[sym], period=int(params["slow_period"])) for sym in universe}
+
+        fill_sim = FillSimulator(base_slippage_bps=slippage_bps, commission_per_share=commission_per_share)
+        cash = float(initial_capital)
+        positions: Dict[str, float] = {sym: 0.0 for sym in universe}
+        avg_cost: Dict[str, float] = {sym: 0.0 for sym in universe}
+        prev_equity = float(initial_capital)
+        trade_returns: List[float] = []
+        periodic_returns: List[float] = []
+        equity_curve: List[Dict[str, Any]] = []
+
+        for i in range(start_idx, len(common_ts) - 1):
+            t_next = common_ts[i + 1]
+            curr_eq = cash + sum(positions[s] * closes_map[s][i] for s in universe)
+            for sym in universe:
+                next_open = float(by_sym_ts[sym][t_next]["open"])
+                if positions[sym] == 0.0:
+                    sig = StrategyContract.evaluate_entry(
+                        fam, closes_map[sym], highs_map[sym], lows_map[sym], i, params,
+                        femas_map[sym][i], semas_map[sym][i], rsis_map[sym][i],
+                    )
+                    if sig.action == "BUY":
+                        qty = StrategyContract.compute_portfolio_aware_quantity(
+                            confidence_score=confidence_score,
+                            price=next_open,
+                            available_cash=cash,
+                            portfolio_equity=curr_eq,
+                            current_symbol_value=0.0,
+                            max_position_pct=max_position_pct,
+                            max_order_notional=max_order_notional,
+                        )
+                        if qty > 0:
+                            ord_obj = Order.create("bt", "1.0", sym, OrderAction.BUY, qty, OrderType.LIMIT, limit_price=round(next_open * 1.01, 4))
+                            ord_obj.transition_to(OrderState.VALIDATED)
+                            ord_obj.transition_to(OrderState.GUARDIAN_APPROVED)
+                            ord_obj.transition_to(OrderState.SUBMITTED)
+                            fr = fill_sim.simulate_fill(ord_obj, next_open, next_open)
+                            if fr:
+                                cost = (fr.filled_qty * fr.fill_price) + fr.commission
+                                if cost <= cash:
+                                    cash -= cost
+                                    positions[sym] = float(fr.filled_qty)
+                                    avg_cost[sym] = fr.fill_price
+                else:
+                    sig = StrategyContract.evaluate_exit(
+                        fam, closes_map[sym][i], avg_cost[sym], params,
+                        femas_map[sym][i], semas_map[sym][i], rsis_map[sym][i],
+                    )
+                    if sig.action == "SELL":
+                        ord_obj = Order.create("bt", "1.0", sym, OrderAction.SELL, positions[sym], OrderType.LIMIT, limit_price=round(next_open * 0.99, 4))
+                        ord_obj.transition_to(OrderState.VALIDATED)
+                        ord_obj.transition_to(OrderState.GUARDIAN_APPROVED)
+                        ord_obj.transition_to(OrderState.SUBMITTED)
+                        fr = fill_sim.simulate_fill(ord_obj, next_open, next_open)
+                        if fr:
+                            proceeds = (fr.filled_qty * fr.fill_price) - fr.commission
+                            cash += proceeds
+                            ret = (fr.fill_price - avg_cost[sym]) / avg_cost[sym] if avg_cost[sym] > 0 else 0.0
+                            trade_returns.append(round(ret, 6))
+                            positions[sym] = 0.0
+                            avg_cost[sym] = 0.0
+
+            end_eq = cash + sum(positions[s] * closes_map[s][i + 1] for s in universe)
+            per_ret = ((end_eq - prev_equity) / prev_equity) if prev_equity > 0 else 0.0
+            periodic_returns.append(round(per_ret, 8))
+            equity_curve.append({"timestamp_utc": t_next, "equity": round(end_eq, 4), "cash": round(cash, 4)})
+            prev_equity = end_eq
+
+        return {
+            "factor_type": fam,
+            "fill_model_version": FILL_MODEL_VERSION,
+            "universe": list(universe),
+            "timeframe": timeframe,
+            "annualization_factor": ann_factor,
+            "trade_returns": trade_returns,
+            "periodic_returns": periodic_returns,
+            "equity_curve": equity_curve,
+            "metrics": cls.calculate_metrics(trade_returns, annualization_factor=ann_factor, periodic_returns=periodic_returns),
         }
