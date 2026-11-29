@@ -36,15 +36,28 @@ class SukoonGuardianEngine:
         symbol_master: Optional[SymbolMaster] = None,
     ) -> None:
         self.policy = policy or GuardianPolicy()
-        env_key = os.getenv("SUKOON_GUARDIAN_SECRET_KEY") or os.getenv("SUKOON_API_KEY_SECRET")
+        env_key = os.getenv("SUKOON_GUARDIAN_SECRET_KEY")
+        op_key = os.getenv("SUKOON_OPERATOR_API_KEY")
         key = signing_key or env_key or "DEV_TEST_GUARDIAN_SECRET_KEY_MIN_32_BYTES"
 
-        # Enforce Section 8.4: Fail closed if insecure default in production
-        is_prod = os.getenv("SUKOON_ENV", "").upper() in ("LIVE", "PRODUCTION")
-        if is_prod and (not env_key or env_key.startswith("change-me") or len(env_key) < 32):
+        # Enforce Section 7.2-7.4: Independent Guardian signing key in DEPLOYED_PAPER / LIVE / PRODUCTION
+        is_deployed = (
+            os.getenv("SUKOON_ENV", "").upper() in ("LIVE", "PRODUCTION")
+            or os.getenv("SUKOON_DEPLOY_ENV", "").upper() in ("DEPLOYED_PAPER", "LIVE")
+            or os.getenv("RENDER", "").lower() == "true"
+        )
+        if is_deployed and (
+            not env_key
+            or env_key.startswith("change-me")
+            or env_key.startswith("DEV_TEST_")
+            or len(env_key.strip()) < 32
+        ):
             raise RuntimeError(
-                "CRITICAL SECURITY VETO: Insecure or default Guardian signing secret configured in production. "
-                "Set SUKOON_GUARDIAN_SECRET_KEY in environment."
+                "CRITICAL SECURITY VETO: Insecure or missing SUKOON_GUARDIAN_SECRET_KEY in deployed environment."
+            )
+        if env_key and op_key and hmac.compare_digest(env_key.strip(), op_key.strip()):
+            raise RuntimeError(
+                "CRITICAL SECURITY VETO: SUKOON_GUARDIAN_SECRET_KEY must be independent from SUKOON_OPERATOR_API_KEY."
             )
 
         self.signing_key = key
@@ -89,6 +102,8 @@ class SukoonGuardianEngine:
         quote_spread_pct: Optional[float] = None,
         is_paused: bool = False,
         safe_mode: bool = False,
+        pending_buy_qty: int = 0,
+        pending_buy_notional: float = 0.0,
     ) -> GuardianDecision:
         veto_reasons: List[str] = []
         checks: Dict[str, bool] = {}
@@ -135,10 +150,11 @@ class SukoonGuardianEngine:
         if not checks["daily_loss_ok"]:
             veto_reasons.append(f"VETO: Daily loss limit breached ({intraday_loss_pct:.2%}). Trading halted for day.")
 
-        # Interlock 4: India LRS Compliance (Cash-only, no shorting, no leverage)
+        # Interlock 4: India LRS Compliance (Cash-only, no shorting, no leverage; deduct pending buys)
         lrs_ok = True
         if self.policy.cash_only_enforced:
-            lrs_ok, lrs_msg = self.lrs_checker.verify_order_compliance(order, current_cash, current_position_qty)
+            available_cash = max(0.0, current_cash - pending_buy_notional)
+            lrs_ok, lrs_msg = self.lrs_checker.verify_order_compliance(order, available_cash, current_position_qty)
             if not lrs_ok:
                 veto_reasons.append(lrs_msg)
         checks["lrs_cash_only_ok"] = lrs_ok
@@ -176,15 +192,15 @@ class SukoonGuardianEngine:
                 f"VETO: Order notional ${est_notional:,.2f} exceeds cap of ${self.policy.max_order_notional:,.2f}."
             )
 
-        # Interlock 9: Single Stock Portfolio Concentration
+        # Interlock 9: Single Stock Projected Portfolio Concentration (includes pending buys)
         conc_ok = True
         if portfolio_equity > 0:
-            target_pos_val = (current_position_qty + order.quantity) * (order.limit_price or 0.0)
+            target_pos_val = (current_position_qty + pending_buy_qty + order.quantity) * (order.limit_price or 0.0)
             concentration_pct = target_pos_val / portfolio_equity
             if order.action == OrderAction.BUY and concentration_pct > self.policy.max_position_pct:
                 conc_ok = False
                 veto_reasons.append(
-                    f"VETO: Position concentration {concentration_pct:.2%} exceeds max limit of {self.policy.max_position_pct:.2%}."
+                    f"VETO: Projected position concentration {concentration_pct:.2%} (incl. {pending_buy_qty} pending) exceeds max limit of {self.policy.max_position_pct:.2%}."
                 )
         checks["position_concentration_ok"] = conc_ok
 

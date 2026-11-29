@@ -208,10 +208,12 @@ class SAIGEngine:
             else:
                 dsr = self.validation_engine.calculate_deflated_sharpe(
                     observed_sharpe=bm.sharpe_ratio,
-                    trials_count=max(1, strategy_spec.get("trials_count", 5)),
+                    trials_count=max(1, int(strategy_spec.get("trials_count", 1))),
                     sample_length=n_oos,
                     skewness=bm.skewness,
                     kurtosis=bm.kurtosis,
+                    annualized=True,
+                    annualization_factor=ann_factor,
                 )
                 if not dsr.is_statistically_significant:
                     objections.append(SAIGObjection(

@@ -145,10 +145,13 @@ class TestDeployedPaperAuth(unittest.TestCase):
 
 class TestFreshReconciliation(unittest.TestCase):
     def test_stale_reconciliation_triggers_fresh_broker_query(self):
+        from sukoon.orders.alpaca_broker import BrokerQueryResult
         broker = MagicMock()
         broker.is_configured = True
-        broker.get_account.return_value = {"cash": "100000.0"}
-        broker.get_positions.return_value = []
+        broker.is_paper_endpoint = True
+        broker.fetch_account_checked.return_value = BrokerQueryResult(success=True, data={"cash": "100000.0"})
+        broker.fetch_positions_checked.return_value = BrokerQueryResult(success=True, data=[])
+        broker.fetch_orders_checked.return_value = BrokerQueryResult(success=True, data=[])
 
         port = PaperPortfolio(initial_cash=100000.0, persistence_path=None, offline_mode=True)
         port.alpaca_broker = broker
@@ -157,7 +160,7 @@ class TestFreshReconciliation(unittest.TestCase):
         port._last_reconcile_epoch = 1.0
         metrics = port.get_risk_metrics(max_reconcile_age_seconds=5.0)
         self.assertTrue(metrics["is_reconciled"])
-        self.assertEqual(broker.get_account.call_count, 1)
+        self.assertEqual(broker.fetch_account_checked.call_count, 1)
 
 
 class TestStrategyLifecycleAndPause(unittest.TestCase):

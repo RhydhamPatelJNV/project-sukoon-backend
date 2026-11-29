@@ -39,6 +39,7 @@ class AutonomousTrader:
         scan_interval_seconds: int = 30,
         telegram_dispatcher: Optional[Any] = None,
         data_quality_engine: Optional[DataQualityEngine] = None,
+        execution_control: Optional[Any] = None,
     ) -> None:
         self.portfolio = portfolio
         self.guardian = guardian
@@ -47,6 +48,7 @@ class AutonomousTrader:
         self.scan_interval_seconds = scan_interval_seconds
         self.telegram_dispatcher = telegram_dispatcher
         self.data_quality_engine = data_quality_engine or DataQualityEngine()
+        self.execution_control = execution_control
         self.bar_pipeline = TimeframeBarPipeline(quality_engine=self.data_quality_engine)
         self.symbol_master = getattr(guardian, "symbol_master", SymbolMaster())
 
@@ -230,9 +232,16 @@ class AutonomousTrader:
         if not self.is_running:
             return
 
+        # Always poll/reconcile active orders even when system is PAUSED (Section 2.3 & 5.4)
+        try:
+            self.portfolio.poll_active_orders()
+        except Exception as e:
+            self.log("WARNING", f"Active order poll notice: {e}")
+
         self.total_scans += 1
         now_str = datetime.now(timezone.utc).isoformat()
         self.last_scan_utc = now_str
+        scan_gen = self.execution_control.generation if self.execution_control else None
         quotes = self.fetch_market_quotes()
 
         # Check market calendar status (Section 5: separate research availability from order eligibility)
@@ -242,7 +251,10 @@ class AutonomousTrader:
         ist_time = mkt_status.get("indian_standard_time", "")
         us_time = mkt_status.get("us_eastern_time", "")
         research_allowed = market_phase in ("REGULAR_MARKET_OPEN", "PRE_MARKET", "AFTER_HOURS") or self.weekend_replay_mode
-        order_submission_allowed = is_rth or self.weekend_replay_mode
+        exec_ok = True
+        if self.execution_control:
+            exec_ok, _ = self.execution_control.can_submit_order(expected_generation=scan_gen)
+        order_submission_allowed = (is_rth or self.weekend_replay_mode) and exec_ok
 
         if not research_allowed:
             self.last_signal = {
@@ -400,6 +412,10 @@ class AutonomousTrader:
                     )
                     continue
 
+                if self.portfolio.has_active_order(strat.strategy_id, sym, action):
+                    self.log("INFO", f"Duplicate pending intent skipped for ({strat.strategy_id}, {sym}, {action.value}).")
+                    continue
+
                 # AI quantitative rationale
                 ai_rationale = await self._query_groq_rationale(
                     sym, action.value, current_price, rsi, reason, strat.name, strat.confidence_score
@@ -418,8 +434,9 @@ class AutonomousTrader:
                     environment="PAPER"
                 )
 
-                # Guardian Risk Clearance with Real, Verified Risk Inputs
+                # Guardian Risk Clearance with Real, Verified Risk Inputs + Pending Exposure
                 risk_metrics = self.portfolio.get_risk_metrics({s: q_item["mid"] for s, q_item in quotes.items()})
+                pending_exp = self.portfolio.get_pending_exposure(sym)
                 q_epoch = float(q.get("timestamp_epoch", 0.0))
                 quote_age = max(0.0, time.time() - q_epoch) if q_epoch > 0 else 9999.0
                 spread_pct = (q["ask"] - q["bid"]) / q["mid"] if q["mid"] > 0 else 1.0
@@ -435,6 +452,9 @@ class AutonomousTrader:
                     trailing_drawdown_pct=risk_metrics["trailing_drawdown_pct"],
                     active_feed="iex",
                     quote_spread_pct=spread_pct,
+                    is_paused=self.execution_control.is_paused() if self.execution_control else False,
+                    pending_buy_qty=pending_exp["pending_buy_qty"],
+                    pending_buy_notional=pending_exp["pending_buy_notional"],
                 )
 
                 if not decision.approved:
@@ -464,17 +484,48 @@ class AutonomousTrader:
                 order.transition_to(OrderState.VALIDATED, "Pre-trade risk approved")
                 order.transition_to(OrderState.GUARDIAN_APPROVED, f"Guardian Token: {decision.pass_token[:8]}")
 
-                # Deterministic order-intent idempotency key per 60s scan bucket
-                idempotency_key = f"auto-{strat.strategy_id}-{sym}-{action.value}-{int(time.time() // 60)}"
-                fill = self.portfolio.submit_order(
-                    order=order,
-                    idempotency_key=idempotency_key,
-                    current_bid=q["bid"],
-                    current_ask=q["ask"]
-                )
+                # Deterministic order-intent idempotency key bound to signal
+                idempotency_key = f"auto-{strat.strategy_id}-{sym}-{action.value}-{order.limit_price:.2f}-{int(time.time() // 60)}"
+                try:
+                    if self.execution_control:
+                        fill = self.execution_control.execute_atomic_submission(
+                            lambda: self.portfolio.submit_order(
+                                order=order,
+                                idempotency_key=idempotency_key,
+                                current_bid=q["bid"],
+                                current_ask=q["ask"],
+                            ),
+                            expected_generation=scan_gen,
+                        )
+                    else:
+                        fill = self.portfolio.submit_order(
+                            order=order,
+                            idempotency_key=idempotency_key,
+                            current_bid=q["bid"],
+                            current_ask=q["ask"],
+                        )
+                except Exception as sub_err:
+                    self.log("WARNING", f"Order submission blocked or failed for {sym}: {sub_err}")
+                    continue
+
+                executed_this_cycle += 1
+
+                if self.telegram_dispatcher and getattr(self.telegram_dispatcher, "is_configured", False):
+                    try:
+                        self.telegram_dispatcher.dispatch_trade_alert(
+                            action=action.value,
+                            symbol=sym,
+                            quantity=fill.filled_qty if fill else order.quantity,
+                            price=fill.fill_price if fill else exec_limit_price,
+                            strategy_id=strat.strategy_id,
+                            order_id=order.order_id,
+                            status="FILLED" if (fill and fill.is_complete) else ("PARTIALLY_FILLED" if fill else "ACCEPTED_QUEUED"),
+                            alpaca_queued=(fill is None)
+                        )
+                    except Exception:
+                        pass
 
                 if fill:
-                    executed_this_cycle += 1
                     self.last_trade = {
                         "order_id": order.order_id,
                         "symbol": sym,
@@ -488,24 +539,11 @@ class AutonomousTrader:
                         "timestamp_utc": now_str
                     }
 
-                    if self.telegram_dispatcher and getattr(self.telegram_dispatcher, "is_configured", False):
-                        try:
-                            self.telegram_dispatcher.dispatch_trade_alert(
-                                action=action.value,
-                                symbol=sym,
-                                quantity=fill.filled_qty,
-                                price=fill.fill_price,
-                                strategy_id=strat.strategy_id,
-                                order_id=order.order_id,
-                                status="ACCEPTED_QUEUED" if getattr(self.portfolio, "alpaca_broker", None) else "FILLED",
-                                alpaca_queued=bool(getattr(self.portfolio, "alpaca_broker", None) and self.portfolio.alpaca_broker.is_configured)
-                            )
-                        except Exception:
-                            pass
-
-                    # If this was a SELL, record outcome and re-evaluate strategy confidence!
-                    if action == OrderAction.SELL:
-                        self.evolution_mgr.record_trade_outcome(strat.strategy_id, trade_pnl, trade_ret)
+                    # Record strategy outcome only on completed SELL using actual filled quantity & price
+                    if action == OrderAction.SELL and fill.is_complete and avg_cost > 0:
+                        realized_pnl = (fill.fill_price - avg_cost) * fill.filled_qty
+                        realized_ret = (fill.fill_price - avg_cost) / avg_cost
+                        self.evolution_mgr.record_trade_outcome(strat.strategy_id, realized_pnl, realized_ret)
                         if strat.lifecycle == StrategyLifecycle.DROPPED:
                             self.log(
                                 "WARNING",

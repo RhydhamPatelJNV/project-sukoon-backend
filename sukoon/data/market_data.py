@@ -58,31 +58,37 @@ def parse_bar_timestamp(ts_str: str) -> Optional[datetime]:
         return None
 
 
-def _classify_session(dt_et: datetime) -> Tuple[str, datetime]:
-    """Classifies US equity session in America/New_York and returns the session anchor timestamp."""
-    t = dt_et.time()
+def _classify_session(dt_et: datetime) -> Tuple[str, datetime, datetime]:
+    """Classifies US equity session in America/New_York using exchange holiday & early-close calendar."""
     d = dt_et.date()
     tz = dt_et.tzinfo
-    if dt_time(9, 30) <= t < dt_time(16, 0):
-        return "REGULAR_MARKET", datetime.combine(d, dt_time(9, 30), tzinfo=tz)
-    if dt_time(4, 0) <= t < dt_time(9, 30):
-        return "PRE_MARKET", datetime.combine(d, dt_time(4, 0), tzinfo=tz)
-    if dt_time(16, 0) <= t < dt_time(20, 0):
-        return "AFTER_HOURS", datetime.combine(d, dt_time(16, 0), tzinfo=tz)
-    return "CLOSED", datetime.combine(d, dt_time(0, 0), tzinfo=tz)
+    bounds = USMarketCalendar.get_session_bounds_et(d)
+    if bounds is None:
+        return "CLOSED", datetime.combine(d, dt_time(0, 0), tzinfo=tz), datetime.combine(d, dt_time(0, 0), tzinfo=tz)
+
+    rth_open_t, rth_close_t = bounds
+    t = dt_et.time()
+    if rth_open_t <= t < rth_close_t:
+        return "REGULAR_MARKET", datetime.combine(d, rth_open_t, tzinfo=tz), datetime.combine(d, rth_close_t, tzinfo=tz)
+    if dt_time(4, 0) <= t < rth_open_t:
+        return "PRE_MARKET", datetime.combine(d, dt_time(4, 0), tzinfo=tz), datetime.combine(d, rth_open_t, tzinfo=tz)
+    if rth_close_t <= t < dt_time(20, 0):
+        return "AFTER_HOURS", datetime.combine(d, rth_close_t, tzinfo=tz), datetime.combine(d, dt_time(20, 0), tzinfo=tz)
+    return "CLOSED", datetime.combine(d, dt_time(0, 0), tzinfo=tz), datetime.combine(d, dt_time(0, 0), tzinfo=tz)
 
 
 def aggregate_bars(bars: List[Dict[str, Any]], factor: int, target_tf: str) -> List[Dict[str, Any]]:
     """
     Aggregates completed lower-timeframe bars into exact US-exchange-session-aligned
-    higher-timeframe OHLCV candles (anchored to 09:30 America/New_York for RTH).
-    Never mixes regular-session bars with extended-hours bars.
+    higher-timeframe OHLCV candles, respecting holidays, early closes, shortened closing buckets,
+    and exact expected constituent timestamps (Section 16).
     """
     if factor <= 1 or not bars:
         return bars
 
     tf_secs = TIMEFRAME_SECONDS.get(target_tf, 60)
-    buckets: Dict[Tuple[str, int], List[Dict[str, Any]]] = {}
+    src_secs = max(1, tf_secs // factor)
+    buckets: Dict[Tuple[str, int, int], List[Tuple[int, Dict[str, Any]]]] = {}
 
     for b in bars:
         dt_utc = parse_bar_timestamp(b.get("timestamp_utc", ""))
@@ -90,25 +96,33 @@ def aggregate_bars(bars: List[Dict[str, Any]], factor: int, target_tf: str) -> L
             continue
         et_tz = USMarketCalendar.get_eastern_tz(dt_utc)
         dt_et = dt_utc.astimezone(et_tz)
-        session_type, anchor_et = _classify_session(dt_et)
+        session_type, anchor_et, session_end_et = _classify_session(dt_et)
         if session_type == "CLOSED":
             continue
 
         elapsed_secs = max(0, int((dt_et - anchor_et).total_seconds()))
         bucket_idx = elapsed_secs // tf_secs
         bucket_start_et = anchor_et + timedelta(seconds=bucket_idx * tf_secs)
+        bucket_end_et = min(bucket_start_et + timedelta(seconds=tf_secs), session_end_et)
         bucket_start_epoch = int(bucket_start_et.astimezone(timezone.utc).timestamp())
-        buckets.setdefault((session_type, bucket_start_epoch), []).append(b)
+        bucket_end_epoch = int(bucket_end_et.astimezone(timezone.utc).timestamp())
+        bar_epoch = int(dt_utc.timestamp())
+        buckets.setdefault((session_type, bucket_start_epoch, bucket_end_epoch), []).append((bar_epoch, b))
 
     aggregated: List[Dict[str, Any]] = []
-    for (session_type, bucket_epoch) in sorted(buckets.keys(), key=lambda k: k[1]):
-        group = buckets[(session_type, bucket_epoch)]
-        is_complete = len(group) >= factor
+    for (session_type, bucket_epoch, bucket_end_epoch) in sorted(buckets.keys(), key=lambda k: k[1]):
+        items = sorted(buckets[(session_type, bucket_epoch, bucket_end_epoch)], key=lambda x: x[0])
+        unique_epochs = {ep for ep, _ in items}
+        expected_secs = max(src_secs, bucket_end_epoch - bucket_epoch)
+        expected_count = max(1, expected_secs // src_secs)
+        expected_epochs = {bucket_epoch + (k * src_secs) for k in range(expected_count)}
+        is_complete = expected_epochs.issubset(unique_epochs)
         if not is_complete:
-            # Exclude incomplete buckets so unfinished higher-TF candles do not leak
+            # Exclude incomplete buckets with missing constituent intervals
             continue
+        group = [b for _, b in items]
         start_iso = datetime.fromtimestamp(bucket_epoch, tz=timezone.utc).isoformat()
-        end_iso = datetime.fromtimestamp(bucket_epoch + tf_secs, tz=timezone.utc).isoformat()
+        end_iso = datetime.fromtimestamp(bucket_end_epoch, tz=timezone.utc).isoformat()
         aggregated.append({
             "open": group[0]["open"],
             "high": max(x["high"] for x in group),
@@ -120,8 +134,8 @@ def aggregate_bars(bars: List[Dict[str, Any]], factor: int, target_tf: str) -> L
             "end_timestamp_utc": end_iso,
             "timeframe": target_tf,
             "session_type": session_type,
-            "constituent_count": len(group),
-            "expected_constituent_count": factor,
+            "constituent_count": len(unique_epochs),
+            "expected_constituent_count": expected_count,
             "is_complete": is_complete,
             "provider": group[0].get("provider", "alpaca"),
             "feed": group[0].get("feed", "iex"),

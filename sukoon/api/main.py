@@ -34,6 +34,7 @@ from sukoon.data.quality import DataQualityEngine
 from sukoon.guardian.engine import SukoonGuardianEngine
 from sukoon.guardian.models import GuardianPolicy
 from sukoon.ops.autonomous_trader import AutonomousTrader
+from sukoon.ops.execution_control import ExecutionControl, ExecutionReadinessGate, is_placeholder_secret
 from sukoon.ops.telegram import TelegramAlertDispatcher
 from sukoon.ops.safe_mode import SystemStateManager, IncidentClass, SafeModeManager
 from sukoon.adapters.finnhub_news import FinnhubNewsAdapter
@@ -89,41 +90,6 @@ specialist_monitor = SpecialistMonitor()
 telegram_dispatcher = TelegramAlertDispatcher()
 news_adapter = FinnhubNewsAdapter()
 
-# Instantiate Autonomous Trader Agent with Strategy Evolution Manager & Telegram Dispatcher
-autonomous_trader = AutonomousTrader(
-    portfolio=paper_portfolio,
-    guardian=guardian,
-    ledger=ledger,
-    evolution_mgr=strategy_evolution_mgr,
-    scan_interval_seconds=30,
-    telegram_dispatcher=telegram_dispatcher,
-    data_quality_engine=data_quality_engine
-)
-
-@app.on_event("startup")
-async def on_startup() -> None:
-    """Validates mandatory dependencies and activates the autonomous quant scan loop upon service boot."""
-    autonomous_trader.start_background_task()
-    if telegram_dispatcher.is_configured:
-        try:
-            telegram_dispatcher.dispatch(
-                severity="INFO",
-                title="System Startup",
-                body=f"Project Sukoon Control Plane booted in {state_mgr.environment} mode (SafeMode={state_mgr.safe_mode}, Paused={state_mgr.is_paused}).",
-                alert_key="system_startup",
-            )
-        except Exception:
-            pass
-
-@app.on_event("shutdown")
-async def on_shutdown() -> None:
-    """Gracefully halts the autonomous trader loop and persists critical state."""
-    autonomous_trader.stop()
-    paper_portfolio._save_to_disk()
-    strategy_evolution_mgr.save_to_disk()
-    state_mgr._save_to_disk()
-
-# --- Deployment Classification & Server-Side Operator Authorization (Section 4) ---
 def get_deployment_classification() -> str:
     """Classifies runtime into LOCAL_DEVELOPMENT, DEPLOYED_PAPER, or LIVE."""
     env_mode = os.getenv("SUKOON_ENV", "PAPER").upper()
@@ -136,30 +102,89 @@ def get_deployment_classification() -> str:
         return "DEPLOYED_PAPER"
     return "LOCAL_DEVELOPMENT"
 
-def _is_placeholder_secret(val: Optional[str]) -> bool:
-    if not val:
-        return True
-    v = val.strip()
-    return len(v) < 16 or v.startswith("change-me") or v.startswith("DEV_TEST_")
+readiness_gate = ExecutionReadinessGate(
+    state_mgr=state_mgr,
+    portfolio=paper_portfolio,
+    guardian=guardian,
+    ledger=ledger,
+    telegram=telegram_dispatcher,
+    deploy_classifier=get_deployment_classification,
+)
+execution_control = ExecutionControl(
+    state_mgr=state_mgr,
+    portfolio=paper_portfolio,
+    guardian=guardian,
+    ledger=ledger,
+    readiness_gate=readiness_gate,
+)
+
+# Instantiate Autonomous Trader Agent with Strategy Evolution Manager, ExecutionControl & Telegram
+autonomous_trader = AutonomousTrader(
+    portfolio=paper_portfolio,
+    guardian=guardian,
+    ledger=ledger,
+    evolution_mgr=strategy_evolution_mgr,
+    scan_interval_seconds=30,
+    telegram_dispatcher=telegram_dispatcher,
+    data_quality_engine=data_quality_engine,
+    execution_control=execution_control,
+)
+
+@app.on_event("startup")
+async def on_startup() -> None:
+    """Executes startup recovery, reconciliation, Telegram verification, and starts research loop (Section 6.3)."""
+    try:
+        paper_portfolio.poll_active_orders()
+        paper_portfolio.reconcile_with_broker()
+    except Exception as e:
+        print(f"[StartupRecovery] Reconciliation error: {e}")
+
+    if telegram_dispatcher.is_configured:
+        try:
+            alert = telegram_dispatcher.dispatch(
+                severity="INFO",
+                title="System Startup",
+                body=f"Project Sukoon Control Plane booted in {state_mgr.environment} mode (SafeMode={state_mgr.safe_mode}, Paused={state_mgr.is_paused}).",
+                alert_key="system_startup",
+            )
+            readiness_gate.telegram_startup_verified = alert.telegram_dispatched
+        except Exception:
+            readiness_gate.telegram_startup_verified = False
+
+    readiness_gate.startup_recovery_completed = True
+    autonomous_trader.start_background_task()
+
+@app.on_event("shutdown")
+async def on_shutdown() -> None:
+    """Gracefully halts the autonomous trader loop and persists critical state."""
+    autonomous_trader.stop()
+    paper_portfolio._save_to_disk()
+    strategy_evolution_mgr.save_to_disk()
+    state_mgr._save_to_disk()
 
 def require_operator_auth(request: Request) -> str:
     """
-    Enforces strict server-side authentication on sensitive routes (Section 4.1-4.4).
-    PAPER mode is NOT a security exemption in DEPLOYED_PAPER.
-    Guardian signing secret is strictly separated and NEVER accepted as operator auth.
+    Enforces strict server-side authentication on sensitive routes (Section 7 & 8).
+    Uses SUKOON_OPERATOR_API_KEY exclusively (no shared fallback with Guardian secret).
     """
     deploy_env = get_deployment_classification()
-    configured_key = os.getenv("SUKOON_OPERATOR_API_KEY") or os.getenv("SUKOON_API_KEY_SECRET")
+    configured_key = os.getenv("SUKOON_OPERATOR_API_KEY")
+    guardian_key = os.getenv("SUKOON_GUARDIAN_SECRET_KEY", "")
+
+    if configured_key and guardian_key and hmac.compare_digest(configured_key.strip(), guardian_key.strip()):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Security misconfiguration: operator and Guardian secrets must be independent."
+        )
 
     if deploy_env in ("DEPLOYED_PAPER", "LIVE"):
-        if _is_placeholder_secret(configured_key):
+        if is_placeholder_secret(configured_key):
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=f"Operator authentication key missing or insecure in {deploy_env} environment."
+                detail=f"SUKOON_OPERATOR_API_KEY missing or insecure in {deploy_env} environment."
             )
     else:
-        # LOCAL_DEVELOPMENT: only allow bypass if explicitly enabled and no key configured
-        if _is_placeholder_secret(configured_key):
+        if is_placeholder_secret(configured_key):
             if os.getenv("SUKOON_ALLOW_LOCAL_DEV_AUTH_BYPASS") == "1" or os.getenv("SUKOON_TESTING") == "1":
                 return "LOCAL_DEV_EXPLICIT_BYPASS"
             raise HTTPException(
@@ -185,9 +210,7 @@ def require_operator_auth(request: Request) -> str:
             detail="Missing operator authentication credentials."
         )
 
-    # Reject if caller attempts to use Guardian signing key as operator auth
-    guardian_key = os.getenv("SUKOON_GUARDIAN_SECRET_KEY", "")
-    if guardian_key and hmac.compare_digest(provided, guardian_key) and not hmac.compare_digest(guardian_key, configured_key or ""):
+    if guardian_key and hmac.compare_digest(provided, guardian_key):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid operator authentication credentials."
@@ -255,32 +278,23 @@ def get_system_health() -> Dict[str, Any]:
     }
 
 @app.get("/api/v1/system/state")
-def get_system_state() -> Dict[str, Any]:
-    """Returns durable operational state (Section 24.1 & 28.6)."""
+def get_system_state(_auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
+    """Returns durable operational state (authenticated)."""
     return state_mgr.to_dict()
 
 @app.get("/api/v1/system/readiness")
 def get_system_readiness() -> Dict[str, Any]:
-    deploy_env = get_deployment_classification()
-    op_key = os.getenv("SUKOON_OPERATOR_API_KEY") or os.getenv("SUKOON_API_KEY_SECRET")
-    auth_ready = not (deploy_env in ("DEPLOYED_PAPER", "LIVE") and _is_placeholder_secret(op_key))
-    tg_ready = telegram_dispatcher.is_configured or deploy_env == "LOCAL_DEVELOPMENT"
-    ledger_ok = ledger.verify_integrity()["intact"]
-    overall_ready = auth_ready and tg_ready and ledger_ok and (not state_mgr.safe_mode)
-    return {
-        "ready": overall_ready,
-        "deployment_classification": deploy_env,
-        "auth_configured": not _is_placeholder_secret(op_key),
-        "telegram_ready": telegram_dispatcher.is_configured,
-        "ledger_integrity_intact": ledger_ok,
-        "database": "CONNECTED",
+    res = readiness_gate.evaluate().to_dict()
+    res.update({
+        "database": "CONNECTED" if res["checks"].get("ledger_recovery") == "PASS" else "ERROR",
         "sqlite_ledger_path": LEDGER_DB_PATH,
         "portfolio_persistence_path": PORTFOLIO_PATH,
         "groq_cloud_runtime": "ONLINE_READY" if os.getenv("GROQ_API_KEY") else "OFFLINE",
         "symbol_master": "READY",
-        "guardian_engine": "OPERATIONAL",
+        "guardian_engine": "OPERATIONAL" if not guardian.kill_switch.is_active else "KILL_SWITCH_ENGAGED",
         "autonomous_trader": "ACTIVE" if autonomous_trader.is_running else "PAUSED",
-    }
+    })
+    return res
 
 @app.get("/api/v1/system/resources")
 def get_system_resources() -> Dict[str, Any]:
@@ -336,13 +350,16 @@ def get_system_resources() -> Dict[str, Any]:
 # 2. Specialist Intelligence Catalog & Inference
 # ==========================================
 class CortexChatRequest(BaseModel):
-    prompt: str
-    system_prompt: Optional[str] = "You are Project Sukoon Quantitative Risk & Market Specialist. Respond in 1-2 concise sentences."
-    max_tokens: Optional[int] = 120
-    temperature: Optional[float] = 0.2
+    prompt: str = Field(..., min_length=1, max_length=2000)
+    system_prompt: Optional[str] = Field(
+        default="You are Project Sukoon Quantitative Risk & Market Specialist. Respond in 1-2 concise sentences.",
+        max_length=500,
+    )
+    max_tokens: Optional[int] = Field(default=120, ge=1, le=250)
+    temperature: Optional[float] = Field(default=0.2, ge=0.0, le=1.0)
 
 @app.post("/api/v1/cortex/chat")
-def cortex_chat(req: CortexChatRequest) -> Dict[str, Any]:
+def cortex_chat(req: CortexChatRequest, _auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
     groq_api_key = os.getenv("GROQ_API_KEY", "")
     if groq_api_key:
         url = "https://api.groq.com/openai/v1/chat/completions"
@@ -354,17 +371,20 @@ def cortex_chat(req: CortexChatRequest) -> Dict[str, Any]:
         model_name = "qwen2.5-7b"
         headers = {}
 
+    bounded_tokens = min(req.max_tokens or 120, 250)
     payload = {
         "model": model_name,
         "messages": [
             {"role": "system", "content": req.system_prompt},
             {"role": "user", "content": req.prompt}
         ],
-        "max_tokens": req.max_tokens or 120,
+        "max_tokens": bounded_tokens,
         "temperature": req.temperature
     }
     try:
-        resp = httpx.post(url, json=payload, headers=headers, timeout=60.0)
+        resp = httpx.post(url, json=payload, headers=headers, timeout=30.0)
+        if resp.status_code != 200:
+            raise HTTPException(status_code=502, detail="Inference provider returned an error.")
         data = resp.json()
         content = data["choices"][0]["message"]["content"]
         tokens = data.get("usage", {}).get("total_tokens", 0)
@@ -376,17 +396,18 @@ def cortex_chat(req: CortexChatRequest) -> Dict[str, Any]:
             "response": content.strip(),
             "tokens_used": tokens
         }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Inference failed: {str(e)}")
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=502, detail="Inference request failed safely.")
 
 @app.get("/api/v1/agents")
-def list_agents(group_id: Optional[str] = None) -> List[Dict[str, Any]]:
-    """Returns all 100 specialist roles enriched with real-time cognitive states and streaming chain-of-thought."""
-    specialist_monitor.update_thoughts_cycle()
+def list_agents(group_id: Optional[str] = None, _auth: str = Depends(require_operator_auth)) -> List[Dict[str, Any]]:
+    """Returns all 100 specialist roles with genuine execution telemetry."""
     return specialist_monitor.get_all_specialists(group_id)
 
 @app.get("/api/v1/agents/{agent_id}")
-def get_agent_card(agent_id: str) -> Dict[str, Any]:
+def get_agent_card(agent_id: str, _auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
     agent = specialist_monitor.get_specialist_detail(agent_id)
     if not agent:
         raise HTTPException(status_code=404, detail=f"Specialist {agent_id} not found.")
@@ -415,7 +436,7 @@ def get_data_quality() -> Dict[str, Any]:
 # ==========================================
 
 @app.get("/api/v1/guardian/status")
-def get_guardian_status() -> Dict[str, Any]:
+def get_guardian_status(_auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
     return {
         "policy_id": guardian.policy.policy_id,
         "policy_version": guardian.policy.policy_version,
@@ -442,12 +463,14 @@ def trigger_safe_mode(req: SafeModeRequest, _auth: str = Depends(require_operato
 
 @app.post("/api/v1/system/pause")
 def pause_system(req: SystemPauseRequest, _auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
-    state_mgr.pause(reason=req.reason, authorized_by=req.authorized_by)
-    return {"status": "SYSTEM_PAUSED", "by": req.authorized_by}
+    gen = execution_control.request_pause(actor=req.authorized_by, reason=req.reason)
+    return {"status": "SYSTEM_PAUSED", "by": req.authorized_by, "generation": gen}
 
 @app.post("/api/v1/system/resume")
 def resume_system(_auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
-    state_mgr.resume()
+    ok, msg = execution_control.request_resume(actor=_auth)
+    if not ok:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=msg)
     return {"status": "SYSTEM_RESUMED"}
 
 # ==========================================
@@ -529,8 +552,9 @@ def submit_paper_order(req: PaperOrderRequest, _auth: str = Depends(require_oper
         environment="PAPER"
     )
 
-    # 3. Evaluate with Sukoon Guardian using verified, un-fabricated risk inputs
+    # 3. Evaluate with Sukoon Guardian using verified risk inputs + open-order exposure
     risk_metrics = paper_portfolio.get_risk_metrics({sym_upper: (market_bid + market_ask) / 2.0})
+    pending_exp = paper_portfolio.get_pending_exposure(sym_upper)
     decision = guardian.evaluate_order(
         order=order,
         current_cash=risk_metrics["cash"],
@@ -544,6 +568,8 @@ def submit_paper_order(req: PaperOrderRequest, _auth: str = Depends(require_oper
         quote_spread_pct=spread_pct,
         is_paused=state_mgr.is_paused,
         safe_mode=state_mgr.safe_mode,
+        pending_buy_qty=pending_exp["pending_buy_qty"],
+        pending_buy_notional=pending_exp["pending_buy_notional"],
     )
 
     if not decision.approved:
@@ -572,13 +598,20 @@ def submit_paper_order(req: PaperOrderRequest, _auth: str = Depends(require_oper
     order.transition_to(order.current_state.__class__.VALIDATED)
     order.transition_to(order.current_state.__class__.GUARDIAN_APPROVED)
 
-    # 5. Dispatch to Paper Adapter with real market quote
-    fill = paper_portfolio.submit_order(
-        order=order,
-        idempotency_key=req.idempotency_key,
-        current_bid=market_bid,
-        current_ask=market_ask
-    )
+    # 5. Dispatch atomically under ExecutionControl lock
+    try:
+        fill = execution_control.execute_atomic_submission(
+            lambda: paper_portfolio.submit_order(
+                order=order,
+                idempotency_key=req.idempotency_key,
+                current_bid=market_bid,
+                current_ask=market_ask
+            )
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
     # Dispatch live Telegram trade alert
     if telegram_dispatcher.is_configured:
@@ -645,12 +678,12 @@ class StrategyActionRequest(BaseModel):
     action: str  # ACTIVATE, PAUSE, DROP, AUTO
 
 @app.get("/api/v1/strategies")
-def list_strategies() -> List[Dict[str, Any]]:
+def list_strategies(_auth: str = Depends(require_operator_auth)) -> List[Dict[str, Any]]:
     """Returns all dynamically evolved quantitative strategies with confidence & lifecycle."""
     return strategy_evolution_mgr.list_all_strategies()
 
 @app.get("/api/v1/evolution/strategies")
-def get_evolution_strategies() -> List[Dict[str, Any]]:
+def get_evolution_strategies(_auth: str = Depends(require_operator_auth)) -> List[Dict[str, Any]]:
     """Returns all dynamically evolved strategies with confidence scores and telemetry."""
     return strategy_evolution_mgr.list_all_strategies()
 
@@ -686,7 +719,7 @@ def mutate_strategy_lifecycle(strategy_id: str, req: StrategyActionRequest, _aut
 
 @app.post("/api/v1/evolution/strategy/{strategy_id}/saig-audit")
 @app.get("/api/v1/evolution/strategy/{strategy_id}/saig-audit")
-def audit_strategy_saig(strategy_id: str) -> Dict[str, Any]:
+def audit_strategy_saig(strategy_id: str, _auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
     """Subject strategy to 15 concrete adversarial attacks by SAIG (Group 15)."""
     try:
         verdict = strategy_evolution_mgr.audit_strategy(strategy_id)
@@ -705,7 +738,7 @@ def toggle_simultaneous_execution(_auth: str = Depends(require_operator_auth)) -
     }
 
 @app.get("/api/v1/autonomous/status")
-def get_autonomous_status() -> Dict[str, Any]:
+def get_autonomous_status(_auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
     """Returns live autonomous scanning and trading loop status."""
     return autonomous_trader.get_status()
 
@@ -800,17 +833,18 @@ class TelegramTestAlertRequest(BaseModel):
     message: Optional[str] = "Manual operational test ping from Sukoon Control Plane."
 
 @app.get("/api/v1/telegram/status")
-def get_telegram_status() -> Dict[str, Any]:
+def get_telegram_status(_auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
     return {
         "configured": telegram_dispatcher.is_configured,
         "chat_id": telegram_dispatcher.chat_id,
         "has_token": bool(telegram_dispatcher.bot_token),
-        "dispatched_count": len(telegram_dispatcher._sent_alerts)
+        "dispatched_count": len(telegram_dispatcher._sent_alerts),
+        "outbox": telegram_dispatcher.outbox_summary(),
     }
 
 @app.get("/api/v1/telegram/alerts")
-def get_telegram_alerts(limit: int = Query(50, le=200)) -> List[Dict[str, Any]]:
-    return telegram_dispatcher.get_dispatched_alerts(limit=limit)
+def get_telegram_alerts(limit: int = Query(50, le=200), _auth: str = Depends(require_operator_auth)) -> List[Dict[str, Any]]:
+    return [a.to_dict() if hasattr(a, "to_dict") else a for a in telegram_dispatcher.get_dispatched_alerts(limit=limit)]
 
 @app.post("/api/v1/telegram/test")
 def send_telegram_test(req: TelegramTestAlertRequest, _auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:

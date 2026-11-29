@@ -5,6 +5,8 @@
   "positions": {},
   "cost_basis": {},
   "idempotency_keys": {},
+  "processed_fill_ids": [],
+  "order_intents": {},
   "history": [],
-  "last_updated_utc": "2026-11-29T06:00:43.441490+00:00"
+  "last_updated_utc": "2026-11-29T06:38:28.827590+00:00"
 }

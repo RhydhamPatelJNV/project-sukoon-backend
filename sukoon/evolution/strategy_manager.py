@@ -389,18 +389,20 @@ class StrategyEvolutionManager:
             params = strat.parameters
             bt = BacktestEngine.run_historical_backtest(
                 bars=historical_bars,
-                fast_period=int(params.get("fast_period", 9)),
-                slow_period=int(params.get("slow_period", 21)),
-                rsi_period=int(params.get("rsi_period", 14)),
-                rsi_oversold=float(params.get("oversold_threshold", params.get("rsi_threshold", 32.0))),
-                take_profit_pct=float(params.get("take_profit_pct", 2.2)),
-                stop_loss_pct=float(params.get("stop_loss_pct", 1.2)),
+                factor_type=strat.factor_type.value,
+                parameters=params,
             )
             is_ret = bt["in_sample_returns"]
             oos_ret = bt["out_of_sample_returns"]
 
+        spec_dict = asdict(strat)
+        # Count total attempted hypotheses in this strategy's factor family as empirical trials_count (Section 11.6)
+        spec_dict["trials_count"] = max(
+            1,
+            sum(1 for s in self.strategies.values() if s.factor_type == strat.factor_type),
+        )
         return self.saig_engine.evaluate_strategy_candidate(
-            strategy_spec=asdict(strat),
+            strategy_spec=spec_dict,
             in_sample_returns=is_ret,
             out_of_sample_returns=oos_ret,
             historical_trades=[]

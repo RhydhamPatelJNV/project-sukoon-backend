@@ -6,9 +6,24 @@ and synchronizes account cash, equity, positions, and live order queues with Alp
 from __future__ import annotations
 
 import os
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 import httpx
 from sukoon.orders.models import OrderAction, OrderType
+
+
+@dataclass(frozen=True)
+class BrokerQueryResult:
+    """Structured fail-closed broker read envelope (Section 3.2)."""
+    success: bool
+    data: Any
+    error_code: Optional[str] = None
+    error_message: Optional[str] = None
+    retrieved_at: Optional[datetime] = None
+    source: str = "alpaca_paper_rest"
+    request_id: Optional[str] = None
 
 try:
     from dotenv import load_dotenv
@@ -47,44 +62,104 @@ class AlpacaPaperBroker:
     def is_configured(self) -> bool:
         return bool(self.api_key and self.secret_key and not self.api_key.startswith("MOCK"))
 
-    def get_account(self) -> Optional[Dict[str, Any]]:
-        """Fetches live paper trading account balance directly from Alpaca."""
+    @property
+    def is_paper_endpoint(self) -> bool:
+        """Verifies configured endpoint is Alpaca paper API, never live (Section 21.1)."""
+        return "paper-api.alpaca.markets" in self.base_url.lower()
+
+    def _checked_get(self, path: str, expect_type: type = dict) -> BrokerQueryResult:
+        req_id = f"req-{uuid.uuid4().hex[:10]}"
         if not self.is_configured:
-            return None
-        url = f"{self.base_url}/v2/account"
+            return BrokerQueryResult(
+                success=False,
+                data=None,
+                error_code="NOT_CONFIGURED",
+                error_message="Alpaca Paper API credentials not configured.",
+                retrieved_at=datetime.now(timezone.utc),
+                request_id=req_id,
+            )
+        if not self.is_paper_endpoint:
+            return BrokerQueryResult(
+                success=False,
+                data=None,
+                error_code="WRONG_ENDPOINT_ENVIRONMENT",
+                error_message=f"Refusing non-paper endpoint in paper adapter: {self.base_url}",
+                retrieved_at=datetime.now(timezone.utc),
+                request_id=req_id,
+            )
+        url = f"{self.base_url}{path}"
         try:
             resp = httpx.get(url, headers=self.headers, timeout=10.0)
+            now_dt = datetime.now(timezone.utc)
             if resp.status_code == 200:
-                return resp.json()
+                parsed = resp.json()
+                if not isinstance(parsed, expect_type):
+                    return BrokerQueryResult(
+                        success=False,
+                        data=None,
+                        error_code="MALFORMED_RESPONSE",
+                        error_message=f"Expected {expect_type.__name__}, got {type(parsed).__name__}",
+                        retrieved_at=now_dt,
+                        request_id=req_id,
+                    )
+                return BrokerQueryResult(success=True, data=parsed, retrieved_at=now_dt, request_id=req_id)
+            code_map = {401: "AUTH_ERROR", 403: "PERMISSION_ERROR", 429: "RATE_LIMIT"}
+            err_code = code_map.get(resp.status_code, f"HTTP_{resp.status_code}")
+            return BrokerQueryResult(
+                success=False,
+                data=None,
+                error_code=err_code,
+                error_message=f"Alpaca returned {resp.status_code}: {resp.text[:200]}",
+                retrieved_at=now_dt,
+                request_id=req_id,
+            )
+        except httpx.TimeoutException as e:
+            return BrokerQueryResult(
+                success=False,
+                data=None,
+                error_code="TIMEOUT",
+                error_message=str(e),
+                retrieved_at=datetime.now(timezone.utc),
+                request_id=req_id,
+            )
         except Exception as e:
-            print(f"[AlpacaBroker] get_account error: {e}")
-        return None
+            return BrokerQueryResult(
+                success=False,
+                data=None,
+                error_code="NETWORK_OR_PARSE_ERROR",
+                error_message=str(e),
+                retrieved_at=datetime.now(timezone.utc),
+                request_id=req_id,
+            )
+
+    def fetch_account_checked(self) -> BrokerQueryResult:
+        return self._checked_get("/v2/account", expect_type=dict)
+
+    def fetch_positions_checked(self) -> BrokerQueryResult:
+        return self._checked_get("/v2/positions", expect_type=list)
+
+    def fetch_orders_checked(self, status: str = "all", limit: int = 100) -> BrokerQueryResult:
+        return self._checked_get(f"/v2/orders?status={status}&limit={limit}&direction=desc", expect_type=list)
+
+    def fetch_order_by_client_id_checked(self, client_order_id: str) -> BrokerQueryResult:
+        if not client_order_id:
+            return BrokerQueryResult(success=False, data=None, error_code="INVALID_ARG", error_message="Missing client_order_id")
+        return self._checked_get(f"/v2/orders:by_client_order_id?client_order_id={client_order_id}", expect_type=dict)
+
+    def get_account(self) -> Optional[Dict[str, Any]]:
+        """Fetches live paper trading account balance directly from Alpaca."""
+        res = self.fetch_account_checked()
+        return res.data if res.success else None
 
     def get_positions(self) -> List[Dict[str, Any]]:
         """Fetches open equity positions directly from Alpaca."""
-        if not self.is_configured:
-            return []
-        url = f"{self.base_url}/v2/positions"
-        try:
-            resp = httpx.get(url, headers=self.headers, timeout=10.0)
-            if resp.status_code == 200:
-                return resp.json()
-        except Exception as e:
-            print(f"[AlpacaBroker] get_positions error: {e}")
-        return []
+        res = self.fetch_positions_checked()
+        return res.data if res.success else []
 
     def get_orders(self, status: str = "all", limit: int = 50) -> List[Dict[str, Any]]:
         """Fetches live and queued orders directly from Alpaca."""
-        if not self.is_configured:
-            return []
-        url = f"{self.base_url}/v2/orders?status={status}&limit={limit}&direction=desc"
-        try:
-            resp = httpx.get(url, headers=self.headers, timeout=10.0)
-            if resp.status_code == 200:
-                return resp.json()
-        except Exception as e:
-            print(f"[AlpacaBroker] get_orders error: {e}")
-        return []
+        res = self.fetch_orders_checked(status=status, limit=limit)
+        return res.data if res.success else []
 
     def submit_order(
         self,
@@ -225,6 +300,115 @@ class AlpacaPaperBroker:
             print(f"[AlpacaBroker] get_latest_quote error for {symbol}: {e}")
         return None
 
+    def fetch_bars_checked(
+        self,
+        symbol: str,
+        days: int = 30,
+        timeframe: str = "1Day",
+        limit: int = 1000,
+        max_pages: int = 50,
+    ) -> BrokerQueryResult:
+        """
+        Paginated historical bar retrieval with explicit completeness reporting (Section 17).
+        Sets complete=False on page failure, repeated page token, or max_pages exhaustion.
+        """
+        req_id = f"bars-{uuid.uuid4().hex[:8]}"
+        if not self.is_configured:
+            return BrokerQueryResult(
+                success=False,
+                data={"bars": [], "complete": False, "page_count": 0},
+                error_code="NOT_CONFIGURED",
+                error_message="Alpaca credentials not configured",
+                retrieved_at=datetime.now(timezone.utc),
+                request_id=req_id,
+            )
+
+        import datetime as dt_mod
+        now = dt_mod.datetime.now(dt_mod.timezone.utc)
+        start_dt = now - dt_mod.timedelta(days=max(days, 7))
+        start_str = start_dt.strftime("%Y-%m-%dT00:00:00Z")
+        base_url = (
+            f"https://data.alpaca.markets/v2/stocks/{symbol.upper()}/bars"
+            f"?timeframe={timeframe}&start={start_str}&limit={min(limit, 1000)}&adjustment=split&feed=iex"
+        )
+        bars: List[Dict[str, Any]] = []
+        seen_ts: set[str] = set()
+        seen_tokens: set[str] = set()
+        page_token: Optional[str] = None
+        pages = 0
+        complete = False
+        err_code: Optional[str] = None
+        err_msg: Optional[str] = None
+
+        try:
+            while pages < max_pages:
+                url = f"{base_url}&page_token={page_token}" if page_token else base_url
+                resp = httpx.get(url, headers=self.headers, timeout=10.0)
+                if resp.status_code != 200:
+                    err_code = f"HTTP_{resp.status_code}"
+                    err_msg = f"Bars page {pages + 1} failed with {resp.status_code}"
+                    complete = False
+                    break
+                body = resp.json()
+                raw_bars = body.get("bars") or []
+                for b in raw_bars:
+                    ts = b.get("t", "")
+                    if ts and ts in seen_ts:
+                        continue
+                    if ts:
+                        seen_ts.add(ts)
+                    bars.append({
+                        "open": float(b.get("o", 0.0)),
+                        "high": float(b.get("h", 0.0)),
+                        "low": float(b.get("l", 0.0)),
+                        "close": float(b.get("c", 0.0)),
+                        "volume": int(b.get("v", 0)),
+                        "vwap": float(b.get("vw", 0.0)),
+                        "timestamp_utc": ts,
+                        "timeframe": timeframe,
+                        "provider": "alpaca",
+                        "feed": "iex",
+                        "adjustment": "split",
+                    })
+                pages += 1
+                next_tok = body.get("next_page_token")
+                if not next_tok:
+                    complete = True
+                    page_token = None
+                    break
+                if next_tok in seen_tokens:
+                    err_code = "REPEATED_PAGE_TOKEN"
+                    err_msg = f"Pagination loop detected on token {next_tok}"
+                    complete = False
+                    break
+                seen_tokens.add(next_tok)
+                page_token = next_tok
+            else:
+                # Reached max_pages while next_page_token still exists
+                err_code = "MAX_PAGES_EXHAUSTED"
+                err_msg = f"Pagination reached max_pages={max_pages} with remaining pages"
+                complete = False
+        except Exception as e:
+            err_code = "NETWORK_ERROR"
+            err_msg = str(e)
+            complete = False
+
+        return BrokerQueryResult(
+            success=(err_code is None),
+            data={
+                "bars": bars,
+                "complete": complete,
+                "page_count": pages,
+                "next_page_token": page_token,
+                "requested_start": start_str,
+                "timeframe": timeframe,
+            },
+            error_code=err_code,
+            error_message=err_msg,
+            retrieved_at=datetime.now(timezone.utc),
+            request_id=req_id,
+        )
+
     def get_latest_bars(
         self,
         symbol: str,
@@ -233,48 +417,6 @@ class AlpacaPaperBroker:
         limit: int = 1000,
         max_pages: int = 50,
     ) -> List[Dict[str, Any]]:
-        """
-        Fetches genuine historical bars from Alpaca Data API with pagination support (Section 4.1 & 4.2).
-        """
-        if not self.is_configured:
-            return []
-        import datetime
-        now = datetime.datetime.now(datetime.timezone.utc)
-        start_dt = now - datetime.timedelta(days=max(days, 7))
-        start_str = start_dt.strftime("%Y-%m-%dT00:00:00Z")
-        base_url = (
-            f"https://data.alpaca.markets/v2/stocks/{symbol.upper()}/bars"
-            f"?timeframe={timeframe}&start={start_str}&limit={min(limit, 1000)}&adjustment=split&feed=iex"
-        )
-        bars: List[Dict[str, Any]] = []
-        page_token: Optional[str] = None
-        pages = 0
-        try:
-            while pages < max_pages:
-                url = f"{base_url}&page_token={page_token}" if page_token else base_url
-                resp = httpx.get(url, headers=self.headers, timeout=10.0)
-                if resp.status_code != 200:
-                    break
-                body = resp.json()
-                raw_bars = body.get("bars") or []
-                for b in raw_bars:
-                    bars.append({
-                        "open": float(b.get("o", 0.0)),
-                        "high": float(b.get("h", 0.0)),
-                        "low": float(b.get("l", 0.0)),
-                        "close": float(b.get("c", 0.0)),
-                        "volume": int(b.get("v", 0)),
-                        "vwap": float(b.get("vw", 0.0)),
-                        "timestamp_utc": b.get("t", ""),
-                        "timeframe": timeframe,
-                        "provider": "alpaca",
-                        "feed": "iex",
-                        "adjustment": "split",
-                    })
-                page_token = body.get("next_page_token")
-                pages += 1
-                if not page_token:
-                    break
-        except Exception as e:
-            print(f"[AlpacaBroker] get_latest_bars error for {symbol}: {e}")
-        return bars
+        """Backward-compatible wrapper returning bars list from fetch_bars_checked."""
+        res = self.fetch_bars_checked(symbol=symbol, days=days, timeframe=timeframe, limit=limit, max_pages=max_pages)
+        return (res.data or {}).get("bars", []) if res.data else []

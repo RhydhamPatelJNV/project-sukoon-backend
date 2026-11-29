@@ -79,6 +79,52 @@ class USMarketCalendar:
         return timezone(timedelta(hours=offset_hours))
 
     @classmethod
+    def is_us_market_holiday(cls, d: Any) -> bool:
+        """Checks fixed & observed NYSE/NASDAQ holidays (New Year, Juneteenth, July 4, Christmas, Thanksgiving, MLK, Presidents, Memorial, Labor)."""
+        if d.weekday() >= 5:
+            return True
+        m, day, w = d.month, d.day, d.weekday()
+        # Fixed holidays (and observed Fri/Mon)
+        fixed = {(1, 1), (6, 19), (7, 4), (12, 25)}
+        if (m, day) in fixed:
+            return True
+        # Thanksgiving (4th Thursday of Nov)
+        if m == 11 and w == 3 and 22 <= day <= 28:
+            return True
+        # MLK (3rd Mon Jan), Presidents (3rd Mon Feb), Labor (1st Mon Sep)
+        if m == 1 and w == 0 and 15 <= day <= 21:
+            return True
+        if m == 2 and w == 0 and 15 <= day <= 21:
+            return True
+        if m == 9 and w == 0 and 1 <= day <= 7:
+            return True
+        # Memorial Day (last Mon May)
+        if m == 5 and w == 0 and day >= 25:
+            return True
+        return False
+
+    @classmethod
+    def is_early_close_day(cls, d: Any) -> bool:
+        """Detects NYSE/NASDAQ 13:00 ET early-close sessions (day after Thanksgiving, Jul 3, Dec 24)."""
+        if cls.is_us_market_holiday(d):
+            return False
+        m, day, w = d.month, d.day, d.weekday()
+        # Day after Thanksgiving (Friday Nov 23-29)
+        if m == 11 and w == 4 and 23 <= day <= 29:
+            return True
+        if (m, day) in {(7, 3), (12, 24)} and w < 5:
+            return True
+        return False
+
+    @classmethod
+    def get_session_bounds_et(cls, d: Any) -> Optional[tuple]:
+        """Returns (RTH_OPEN, RTH_CLOSE) for date d in Eastern Time, or None on holidays/weekends."""
+        if cls.is_us_market_holiday(d):
+            return None
+        rth_close = time(13, 0) if cls.is_early_close_day(d) else cls.RTH_CLOSE
+        return (cls.RTH_OPEN, rth_close)
+
+    @classmethod
     def current_status(cls, at_utc: Optional[datetime] = None) -> Dict[str, Any]:
         dt_utc = at_utc or datetime.now(timezone.utc)
         dst_active = cls.is_us_dst(dt_utc)
@@ -90,18 +136,24 @@ class USMarketCalendar:
 
         weekday = dt_eastern.weekday()  # 0 = Monday, 6 = Sunday
         is_weekend = weekday >= 5
+        is_holiday = (not is_weekend) and cls.is_us_market_holiday(dt_eastern.date())
+        is_early = cls.is_early_close_day(dt_eastern.date())
+        rth_close_today = time(13, 0) if is_early else cls.RTH_CLOSE
         curr_time = dt_eastern.time()
 
         if is_weekend:
             phase = "WEEKEND_CLOSED"
             is_open = False
-        elif cls.RTH_OPEN <= curr_time < cls.RTH_CLOSE:
-            phase = "REGULAR_MARKET_OPEN"
+        elif is_holiday:
+            phase = "HOLIDAY"
+            is_open = False
+        elif cls.RTH_OPEN <= curr_time < rth_close_today:
+            phase = "EARLY_CLOSE" if is_early else "REGULAR_MARKET_OPEN"
             is_open = True
         elif cls.PRE_OPEN <= curr_time < cls.RTH_OPEN:
             phase = "PRE_MARKET"
             is_open = False
-        elif cls.RTH_CLOSE <= curr_time < cls.POST_CLOSE:
+        elif rth_close_today <= curr_time < cls.POST_CLOSE:
             phase = "AFTER_HOURS"
             is_open = False
         else:

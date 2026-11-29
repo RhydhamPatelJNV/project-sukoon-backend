@@ -6,8 +6,10 @@ Guardian risk evaluations, strategy evolutions, and high-impact breaking news.
 from __future__ import annotations
 
 import collections
+import json
 import os
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Deque, Dict, List, Optional
@@ -57,17 +59,100 @@ class TelegramAlertDispatcher:
         self,
         bot_token: Optional[str] = None,
         chat_id: Optional[str] = None,
-        mock_mode: bool = False
+        mock_mode: bool = False,
+        outbox_path: Optional[str] = "data/telegram_outbox.json",
     ) -> None:
         self.mock_mode = mock_mode
         self.bot_token = bot_token or os.getenv("TELEGRAM_BOT_TOKEN", "")
         self.chat_id = chat_id or os.getenv("TELEGRAM_CHAT_ID", "")
+        self.outbox_path = None if (mock_mode or os.getenv("SUKOON_TESTING") == "1") else outbox_path
         self._sent_alerts: List[AlertMessage] = []
         self._offline_queue: Deque[AlertMessage] = collections.deque(maxlen=100)
+        self._outbox: List[Dict[str, Any]] = []
         self._last_alert_by_key: Dict[str, float] = {}
         self.delivered_count: int = 0
         self.failed_count: int = 0
         self.suppressed_count: int = 0
+        self._load_outbox()
+
+    def _load_outbox(self) -> None:
+        if not self.outbox_path or not os.path.exists(self.outbox_path):
+            return
+        try:
+            with open(self.outbox_path, "r", encoding="utf-8") as f:
+                self._outbox = json.load(f)
+        except Exception:
+            self._outbox = []
+
+    def _save_outbox(self) -> None:
+        if not self.outbox_path:
+            return
+        try:
+            os.makedirs(os.path.dirname(self.outbox_path), exist_ok=True)
+            tmp = self.outbox_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self._outbox[-200:], f, indent=2)
+            os.replace(tmp, self.outbox_path)
+        except Exception:
+            pass
+
+    def _send_http(self, formatted_text: str) -> tuple[bool, Optional[str]]:
+        if self.mock_mode:
+            return True, None
+        if not self.is_configured:
+            return False, "Telegram credentials not configured"
+        url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
+        payload = {
+            "chat_id": self.chat_id,
+            "text": formatted_text,
+            "parse_mode": "Markdown",
+            "disable_web_page_preview": True,
+        }
+        try:
+            with httpx.Client(timeout=8.0) as client:
+                resp = client.post(url, json=payload)
+                if resp.status_code == 200:
+                    return True, None
+                return False, f"HTTP {resp.status_code}: {resp.text[:150]}"
+        except Exception as e:
+            return False, str(e)
+
+    def retry_pending(self, max_attempts: int = 5) -> Dict[str, int]:
+        """Retries RETRY_WAIT outbox entries with bounded attempts and dead-lettering (Section 14.4)."""
+        delivered = 0
+        dead_lettered = 0
+        now_epoch = time.time()
+        for item in self._outbox:
+            if item.get("delivery_state") != "RETRY_WAIT":
+                continue
+            if now_epoch < float(item.get("next_attempt_epoch", 0.0)):
+                continue
+            ok, err = self._send_http(item["formatted_text"])
+            item["attempt_count"] = int(item.get("attempt_count", 0)) + 1
+            item["last_attempt_at"] = datetime.now(timezone.utc).isoformat()
+            if ok:
+                item["delivery_state"] = "DELIVERED"
+                item["delivered_at"] = item["last_attempt_at"]
+                item["last_error"] = None
+                self.delivered_count += 1
+                delivered += 1
+            else:
+                item["last_error"] = err
+                if item["attempt_count"] >= max_attempts:
+                    item["delivery_state"] = "DEAD_LETTER"
+                    dead_lettered += 1
+                else:
+                    backoff = min(300.0, 2.0 ** item["attempt_count"])
+                    item["next_attempt_epoch"] = now_epoch + backoff
+        self._save_outbox()
+        return {"delivered": delivered, "dead_lettered": dead_lettered}
+
+    def outbox_summary(self) -> Dict[str, int]:
+        return {
+            "pending_retry": sum(1 for x in self._outbox if x.get("delivery_state") == "RETRY_WAIT"),
+            "dead_letter": sum(1 for x in self._outbox if x.get("delivery_state") == "DEAD_LETTER"),
+            "delivered_outbox": sum(1 for x in self._outbox if x.get("delivery_state") == "DELIVERED"),
+        }
 
     def validate_startup_config(self) -> Dict[str, Any]:
         """Validates mandatory Telegram notification readiness (Section 20)."""
@@ -127,30 +212,26 @@ class TelegramAlertDispatcher:
 
         formatted_text = f"{emoji} *[Project Sukoon — {title}]*\n\n{body}\n\n_Timestamp: {now_str}_"
 
-        if self.is_configured and not self.mock_mode:
-            url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
-            payload = {
-                "chat_id": self.chat_id,
-                "text": formatted_text,
-                "parse_mode": "Markdown",
-                "disable_web_page_preview": True
-            }
-            try:
-                with httpx.Client(timeout=8.0) as client:
-                    resp = client.post(url, json=payload)
-                    if resp.status_code == 200:
-                        dispatched = True
-                    else:
-                        print(f"[TelegramDispatcher] Telegram API returned {resp.status_code}: {resp.text}")
-            except Exception as e:
-                print(f"[TelegramDispatcher] Notice: Live Telegram dispatch error: {e}")
-        elif self.mock_mode:
-            dispatched = True
+        dispatched, err_msg = self._send_http(formatted_text)
 
         if dispatched:
             self.delivered_count += 1
         else:
             self.failed_count += 1
+            self._outbox.append({
+                "notification_id": f"tg-{uuid.uuid4().hex[:12]}",
+                "severity": severity_clean,
+                "title": title,
+                "formatted_text": formatted_text,
+                "created_at": now_str,
+                "attempt_count": 1,
+                "next_attempt_epoch": now_epoch + 5.0,
+                "last_attempt_at": now_str,
+                "last_error": err_msg,
+                "delivery_state": "RETRY_WAIT",
+                "delivered_at": None,
+            })
+            self._save_outbox()
 
         msg = AlertMessage(
             severity=severity_clean,

@@ -156,14 +156,35 @@ class BacktestEngine:
         take_profit_pct: float = 2.2,
         stop_loss_pct: float = 1.2,
         slippage_bps: float = 5.0,
+        factor_type: str = "MOMENTUM",
+        parameters: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
-        Executes a strict chronological, leak-free backtest on genuine OHLCV bars (Section 12.1 & 12.2).
+        Executes a strict chronological, leak-free backtest using the actual strategy family rules (Section 13).
         Signals evaluated at bar[i] close enter at bar[i+1] open with adverse slippage.
         """
-        if not bars or len(bars) < max(slow_period, rsi_period) + 5:
+        fam = factor_type.upper()
+        supported_families = {"MOMENTUM", "MEAN_REVERSION", "VOLATILITY_BREAKOUT", "REGIME_ALPHA"}
+        if fam not in supported_families:
+            raise ValueError(f"Strategy family '{factor_type}' is not implemented in deterministic backtester.")
+
+        params = parameters or {}
+        fast_period = int(params.get("fast_period", fast_period))
+        slow_period = int(params.get("slow_period", slow_period))
+        rsi_period = int(params.get("rsi_period", rsi_period))
+        rsi_oversold = float(params.get("oversold_threshold", params.get("rsi_threshold", rsi_oversold)))
+        overbought = float(params.get("overbought_threshold", 72.0))
+        atr_period = int(params.get("atr_period", 14))
+        expansion_mult = float(params.get("expansion_mult", 1.8))
+        take_profit_pct = float(params.get("take_profit_pct", take_profit_pct))
+        stop_loss_pct = float(params.get("stop_loss_pct", stop_loss_pct))
+
+        start_idx = max(slow_period, rsi_period, atr_period)
+        if not bars or len(bars) < start_idx + 5:
             return {
+                "factor_type": fam,
                 "trade_returns": [],
+                "periodic_returns": [],
                 "in_sample_returns": [],
                 "out_of_sample_returns": [],
                 "metrics": cls.calculate_metrics([]),
@@ -172,6 +193,8 @@ class BacktestEngine:
 
         ordered = sorted(bars, key=lambda b: b.get("timestamp_utc", ""))
         closes = [float(b["close"]) for b in ordered]
+        highs = [float(b["high"]) for b in ordered]
+        lows = [float(b["low"]) for b in ordered]
         rsis = _compute_rsi_series(closes, period=rsi_period)
         fast_emas = _compute_ema_series(closes, period=fast_period)
         slow_emas = _compute_ema_series(closes, period=slow_period)
@@ -181,35 +204,62 @@ class BacktestEngine:
         sl = stop_loss_pct / 100.0
 
         trade_returns: List[float] = []
+        periodic_returns: List[float] = []
         in_position = False
         entry_price = 0.0
-        start_idx = max(slow_period, rsi_period)
 
         for i in range(start_idx, len(ordered) - 1):
             next_open = float(ordered[i + 1]["open"])
             if next_open <= 0:
                 continue
 
+            # Track bar-by-bar portfolio periodic return
+            if in_position and i > start_idx and closes[i - 1] > 0:
+                periodic_returns.append(round((closes[i] - closes[i - 1]) / closes[i - 1], 6))
+            else:
+                periodic_returns.append(0.0)
+
             if not in_position:
-                buy_signal = (rsis[i] < rsi_oversold) or (fast_emas[i] > slow_emas[i] and 48.0 < rsis[i] < 65.0)
+                buy_signal = False
+                if fam == "MOMENTUM":
+                    buy_signal = fast_emas[i] > slow_emas[i] and 48.0 < rsis[i] < 65.0
+                elif fam == "MEAN_REVERSION":
+                    buy_signal = rsis[i] < rsi_oversold
+                elif fam == "VOLATILITY_BREAKOUT":
+                    ranges = [highs[k] - lows[k] for k in range(max(0, i - atr_period), i)]
+                    avg_rng = (sum(ranges) / len(ranges)) if ranges else 0.0
+                    curr_rng = highs[i] - lows[i]
+                    buy_signal = avg_rng > 0 and curr_rng > (expansion_mult * avg_rng) and closes[i] > highs[i - 1]
+                elif fam == "REGIME_ALPHA":
+                    buy_signal = closes[i] > slow_emas[i] and fast_emas[i] > slow_emas[i] and rsis[i] < overbought
+
                 if buy_signal:
                     entry_price = next_open * (1.0 + slip)
                     in_position = True
             else:
                 curr_close = closes[i]
                 unrealized = (curr_close - entry_price) / entry_price
-                if unrealized >= tp or unrealized <= -sl or rsis[i] > 72.0:
+                exit_signal = unrealized >= tp or unrealized <= -sl
+                if fam == "MEAN_REVERSION":
+                    exit_signal = exit_signal or (rsis[i] > overbought)
+                elif fam == "MOMENTUM":
+                    exit_signal = exit_signal or (fast_emas[i] < slow_emas[i])
+
+                if exit_signal:
                     exit_price = next_open * (1.0 - slip)
                     net_ret = (exit_price - entry_price) / entry_price
                     trade_returns.append(round(net_ret, 6))
                     in_position = False
                     entry_price = 0.0
 
-        split_idx = int(len(trade_returns) * 0.6)
+        split_idx = int(len(periodic_returns) * 0.6)
+        trade_split = int(len(trade_returns) * 0.6)
         return {
+            "factor_type": fam,
             "trade_returns": trade_returns,
-            "in_sample_returns": trade_returns[:split_idx],
-            "out_of_sample_returns": trade_returns[split_idx:],
+            "periodic_returns": periodic_returns,
+            "in_sample_returns": periodic_returns[:split_idx] if len(periodic_returns) >= 30 else trade_returns[:trade_split],
+            "out_of_sample_returns": periodic_returns[split_idx:] if len(periodic_returns) >= 30 else trade_returns[trade_split:],
             "metrics": cls.calculate_metrics(trade_returns),
             "information_cutoff_utc": ordered[-1].get("timestamp_utc", ""),
         }

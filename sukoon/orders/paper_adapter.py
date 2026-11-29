@@ -62,19 +62,23 @@ class PaperPortfolio:
             return "BROKER_CONNECTED_PAPER"
         return "OFFLINE_SIMULATION"
 
-    def sync_with_alpaca(self) -> None:
-        """Pulls real-time equity, cash, and positions from Alpaca Paper Account."""
-        if not self.alpaca_broker or not self.alpaca_broker.is_configured:
-            return
+    def sync_with_alpaca(self) -> bool:
+        """Pulls real-time equity, cash, and positions from Alpaca Paper Account (fail-closed)."""
+        if self.execution_mode != "BROKER_CONNECTED_PAPER":
+            return True
         try:
-            acc = self.alpaca_broker.get_account()
-            if acc:
-                self.cash = float(acc.get("cash", self.cash))
+            acc_res = self.alpaca_broker.fetch_account_checked()
+            pos_res = self.alpaca_broker.fetch_positions_checked()
+            if not acc_res.success or not pos_res.success:
+                print(f"[PaperPortfolio] Alpaca sync aborted (fail-closed): acc={acc_res.error_code}, pos={pos_res.error_code}")
+                return False
 
-            pos_list = self.alpaca_broker.get_positions()
+            acc = acc_res.data or {}
+            self.cash = float(acc.get("cash", self.cash))
+
             new_positions = {}
             new_cost_basis = {}
-            for p in pos_list:
+            for p in (pos_res.data or []):
                 sym = p.get("symbol")
                 qty = int(float(p.get("qty", 0)))
                 cost = float(p.get("avg_entry_price", 0.0))
@@ -84,11 +88,56 @@ class PaperPortfolio:
             self.positions = new_positions
             self.cost_basis = new_cost_basis
             self._save_to_disk()
+            return True
         except Exception as e:
             print(f"[PaperPortfolio] Alpaca sync error: {e}")
+            return False
+
+    def _serialize_order(self, o: Order) -> Dict[str, Any]:
+        return {
+            "order_id": o.order_id,
+            "client_order_id": o.client_order_id,
+            "strategy_id": o.strategy_id,
+            "strategy_version": o.strategy_version,
+            "symbol": o.symbol,
+            "action": o.action.value if hasattr(o.action, "value") else str(o.action),
+            "order_type": o.order_type.value if hasattr(o.order_type, "value") else str(o.order_type),
+            "quantity": o.quantity,
+            "limit_price": o.limit_price,
+            "time_in_force": o.time_in_force.value if hasattr(o.time_in_force, "value") else str(o.time_in_force),
+            "environment": o.environment,
+            "created_at_utc": o.created_at_utc,
+            "current_state": o.current_state.value if hasattr(o.current_state, "value") else str(o.current_state),
+            "filled_quantity": o.filled_quantity,
+            "filled_avg_price": o.filled_avg_price,
+            "guardian_token": o.guardian_token,
+            "state_history": o.state_history,
+        }
+
+    def _deserialize_order(self, item: Dict[str, Any]) -> Order:
+        from sukoon.orders.models import TimeInForce
+        return Order(
+            order_id=item["order_id"],
+            client_order_id=item["client_order_id"],
+            strategy_id=item["strategy_id"],
+            strategy_version=item.get("strategy_version", "1.0.0"),
+            symbol=item["symbol"],
+            action=OrderAction(item["action"]),
+            order_type=OrderType(item["order_type"]),
+            quantity=int(item["quantity"]),
+            limit_price=item.get("limit_price"),
+            time_in_force=TimeInForce(item.get("time_in_force", "DAY")),
+            environment=item.get("environment", "PAPER"),
+            created_at_utc=item.get("created_at_utc", ""),
+            current_state=OrderState(item["current_state"]),
+            filled_quantity=int(item.get("filled_quantity", 0)),
+            filled_avg_price=float(item.get("filled_avg_price", 0.0)),
+            guardian_token=item.get("guardian_token"),
+            state_history=item.get("state_history", []),
+        )
 
     def _load_from_disk(self) -> None:
-        """Restores cash balance, positions, cost basis, risk watermarks, and trade history from disk."""
+        """Restores cash balance, positions, cost basis, active order intents, and trade history from disk."""
         if not self.persistence_path or not os.path.exists(self.persistence_path):
             return
         try:
@@ -100,16 +149,26 @@ class PaperPortfolio:
             self.positions = {k: int(v) for k, v in data.get("positions", {}).items()}
             self.cost_basis = {k: float(v) for k, v in data.get("cost_basis", {}).items()}
             self.idempotency_keys = data.get("idempotency_keys", {})
+            self._processed_fill_ids = set(data.get("processed_fill_ids", []))
+            for oid, odict in data.get("order_intents", {}).items():
+                try:
+                    self.orders[oid] = self._deserialize_order(odict)
+                except Exception:
+                    pass
             self.history = data.get("history", [])
         except Exception as e:
             print(f"[PaperPortfolio] Notice: Failed to load persistence file ({e}), starting fresh.")
 
     def _save_to_disk(self) -> None:
-        """Atomically saves portfolio state to disk."""
+        """Atomically saves portfolio state and active/recent order intents to disk."""
         if not self.persistence_path:
             return
         try:
             os.makedirs(os.path.dirname(self.persistence_path), exist_ok=True)
+            serialized_orders = {
+                oid: self._serialize_order(o)
+                for oid, o in list(self.orders.items())[-500:]
+            }
             data = {
                 "cash": round(self.cash, 2),
                 "start_of_day_equity": round(self.start_of_day_equity, 2),
@@ -117,6 +176,8 @@ class PaperPortfolio:
                 "positions": self.positions,
                 "cost_basis": {k: round(v, 4) for k, v in self.cost_basis.items()},
                 "idempotency_keys": self.idempotency_keys,
+                "processed_fill_ids": sorted(list(self._processed_fill_ids))[-1000:],
+                "order_intents": serialized_orders,
                 "history": self.history[-500:],
                 "last_updated_utc": datetime.now(timezone.utc).isoformat()
             }
@@ -155,10 +216,151 @@ class PaperPortfolio:
         )
         return self.cash + pos_val
 
+    NON_TERMINAL_STATES = (
+        OrderState.CREATED,
+        OrderState.VALIDATED,
+        OrderState.GUARDIAN_APPROVED,
+        OrderState.SUBMITTED,
+        OrderState.ACKNOWLEDGED,
+        OrderState.PARTIALLY_FILLED,
+        OrderState.UNKNOWN_REQUIRES_RECONCILIATION,
+    )
+
+    def get_pending_exposure(self, symbol: Optional[str] = None) -> Dict[str, Any]:
+        """Calculates open-order remaining quantities and notional for exposure & risk checks (Section 4.3)."""
+        pending_buy_qty = 0
+        pending_sell_qty = 0
+        pending_buy_notional = 0.0
+        for o in self.orders.values():
+            if o.current_state not in self.NON_TERMINAL_STATES:
+                continue
+            if symbol and o.symbol.upper() != symbol.upper():
+                continue
+            rem = max(0, o.quantity - o.filled_quantity)
+            if o.action == OrderAction.BUY:
+                pending_buy_qty += rem
+                pending_buy_notional += rem * float(o.limit_price or 0.0)
+            elif o.action == OrderAction.SELL:
+                pending_sell_qty += rem
+        return {
+            "pending_buy_qty": pending_buy_qty,
+            "pending_sell_qty": pending_sell_qty,
+            "pending_buy_notional": round(pending_buy_notional, 2),
+        }
+
+    def has_active_order(self, strategy_id: str, symbol: str, action: OrderAction) -> bool:
+        """Prevents duplicate pending orders for the same (strategy_id, symbol, action) (Section 4.4)."""
+        sym_u = symbol.upper()
+        for o in self.orders.values():
+            if (
+                o.current_state in self.NON_TERMINAL_STATES
+                and o.strategy_id == strategy_id
+                and o.symbol.upper() == sym_u
+                and o.action == action
+            ):
+                return True
+        return False
+
+    def has_unresolved_unknown_orders(self) -> bool:
+        return any(
+            o.current_state == OrderState.UNKNOWN_REQUIRES_RECONCILIATION
+            for o in self.orders.values()
+        )
+
+    def _apply_broker_order_update(self, ord_obj: Order, broker_data: Dict[str, Any]) -> Optional[FillResult]:
+        """Applies fill-delta accounting (Delta Q = max(0, Qt - Qt_prev)) monotonically (Section 5.5)."""
+        b_stat = (broker_data.get("status") or "").upper()
+        b_filled_qty = int(float(broker_data.get("filled_qty") or 0))
+        b_avg_price = float(broker_data.get("filled_avg_price") or ord_obj.limit_price or 0.0)
+
+        if b_filled_qty < ord_obj.filled_quantity:
+            if ord_obj.current_state != OrderState.UNKNOWN_REQUIRES_RECONCILIATION:
+                ord_obj.transition_to(
+                    OrderState.UNKNOWN_REQUIRES_RECONCILIATION,
+                    f"Cumulative fill regression: broker={b_filled_qty} < local={ord_obj.filled_quantity}",
+                )
+            return None
+
+        delta_qty = min(ord_obj.quantity - ord_obj.filled_quantity, max(0, b_filled_qty - ord_obj.filled_quantity))
+        new_fill: Optional[FillResult] = None
+
+        if b_stat in ("ACCEPTED", "PENDING_NEW", "NEW", "HELD"):
+            if ord_obj.current_state in (OrderState.SUBMITTED, OrderState.UNKNOWN_REQUIRES_RECONCILIATION):
+                ord_obj.transition_to(OrderState.ACKNOWLEDGED, f"Reconciled {b_stat} on Alpaca")
+        elif b_stat == "PARTIALLY_FILLED":
+            if ord_obj.current_state in (OrderState.SUBMITTED, OrderState.UNKNOWN_REQUIRES_RECONCILIATION):
+                ord_obj.transition_to(OrderState.ACKNOWLEDGED, "Reconciled ACK on Alpaca")
+            if ord_obj.current_state in (OrderState.ACKNOWLEDGED, OrderState.PARTIALLY_FILLED):
+                ord_obj.transition_to(OrderState.PARTIALLY_FILLED, f"Partial fill {b_filled_qty}/{ord_obj.quantity}")
+        elif b_stat == "FILLED":
+            if ord_obj.current_state == OrderState.SUBMITTED:
+                ord_obj.transition_to(OrderState.ACKNOWLEDGED, "Reconciled ACK on Alpaca")
+            if ord_obj.current_state in (OrderState.ACKNOWLEDGED, OrderState.PARTIALLY_FILLED, OrderState.UNKNOWN_REQUIRES_RECONCILIATION):
+                ord_obj.transition_to(OrderState.FILLED, "Filled on Alpaca")
+        elif b_stat in ("CANCELED", "CANCELLED"):
+            if ord_obj.current_state in (OrderState.GUARDIAN_APPROVED, OrderState.ACKNOWLEDGED, OrderState.PARTIALLY_FILLED, OrderState.UNKNOWN_REQUIRES_RECONCILIATION):
+                ord_obj.transition_to(OrderState.CANCELED, f"Reconciled {b_stat} on Alpaca")
+        elif b_stat == "REJECTED":
+            if ord_obj.current_state in (OrderState.CREATED, OrderState.VALIDATED, OrderState.SUBMITTED):
+                ord_obj.transition_to(OrderState.REJECTED, "Reconciled REJECTED on Alpaca")
+        elif b_stat == "EXPIRED":
+            if ord_obj.current_state == OrderState.ACKNOWLEDGED:
+                ord_obj.transition_to(OrderState.EXPIRED, "Reconciled EXPIRED on Alpaca")
+
+        if delta_qty > 0 and b_avg_price > 0:
+            fill_uid = f"{ord_obj.order_id}:cum:{b_filled_qty}"
+            if fill_uid not in self._processed_fill_ids:
+                self._processed_fill_ids.add(fill_uid)
+                ord_obj.filled_quantity = b_filled_qty
+                ord_obj.filled_avg_price = b_avg_price
+                new_fill = FillResult(
+                    order_id=ord_obj.order_id,
+                    symbol=ord_obj.symbol,
+                    action=ord_obj.action,
+                    filled_qty=delta_qty,
+                    fill_price=b_avg_price,
+                    commission=0.0,
+                    slippage_bps=0.0,
+                    is_complete=(b_stat == "FILLED" or b_filled_qty >= ord_obj.quantity),
+                    timestamp_utc=datetime.now(timezone.utc).isoformat(),
+                )
+                self._update_position(new_fill)
+
+        return new_fill
+
+    def poll_active_orders(self) -> List[FillResult]:
+        """Polls Alpaca for all non-terminal orders and applies fill deltas (works even when paused)."""
+        if self.execution_mode != "BROKER_CONNECTED_PAPER":
+            return []
+        new_fills: List[FillResult] = []
+        orders_res = self.alpaca_broker.fetch_orders_checked(status="all", limit=100)
+        if not orders_res.success:
+            return []
+
+        by_id = {o.get("id"): o for o in (orders_res.data or []) if o.get("id")}
+        by_cid = {o.get("client_order_id"): o for o in (orders_res.data or []) if o.get("client_order_id")}
+
+        for ord_obj in list(self.orders.values()):
+            if ord_obj.current_state not in self.NON_TERMINAL_STATES:
+                continue
+            b_data = by_id.get(ord_obj.order_id) or by_cid.get(ord_obj.client_order_id)
+            if not b_data and ord_obj.client_order_id:
+                res_cid = self.alpaca_broker.fetch_order_by_client_id_checked(ord_obj.client_order_id)
+                if res_cid.success:
+                    b_data = res_cid.data
+            if b_data:
+                fill = self._apply_broker_order_update(ord_obj, b_data)
+                if fill:
+                    new_fills.append(fill)
+
+        if new_fills:
+            self._save_to_disk()
+        return new_fills
+
     def reconcile_with_broker(self) -> ReconciliationReport:
         """
-        Runs fresh deterministic reconciliation between internal ledger and broker state (Section 5).
-        Resolves unknown orders via client_order_id lookup and detects cash/position drift.
+        Runs fresh deterministic reconciliation between internal ledger and broker state (Section 3.4 & 5).
+        Every required broker read (account, positions, orders) must succeed; failures NEVER return empty account state.
         """
         started_str = datetime.now(timezone.utc).isoformat()
         reconciler = OrderReconciler()
@@ -178,12 +380,23 @@ class PaperPortfolio:
             return report
 
         try:
-            acc = self.alpaca_broker.get_account()
-            if not acc:
+            acc_res = self.alpaca_broker.fetch_account_checked()
+            pos_res = self.alpaca_broker.fetch_positions_checked()
+            ord_res = self.alpaca_broker.fetch_orders_checked(status="all", limit=100)
+
+            failed_parts = []
+            if not acc_res.success:
+                failed_parts.append(f"account({acc_res.error_code})")
+            if not pos_res.success:
+                failed_parts.append(f"positions({pos_res.error_code})")
+            if not ord_res.success:
+                failed_parts.append(f"orders({ord_res.error_code})")
+
+            if failed_parts:
                 report = ReconciliationReport(
                     is_synchronized=False,
                     cash_delta=0.0,
-                    position_mismatches=["Broker account unavailable or API unreachable"],
+                    position_mismatches=[f"Broker query failure (fail-closed): {', '.join(failed_parts)}"],
                     unknown_orders=[],
                     action_required="INVOKE_SAFE_MODE_SUSPEND_TRADING",
                     started_at_utc=started_str,
@@ -193,34 +406,23 @@ class PaperPortfolio:
                 self._last_reconcile_epoch = time.time()
                 return report
 
+            self.poll_active_orders()
+
+            acc = acc_res.data or {}
             broker_cash = float(acc.get("cash", 0.0))
-            broker_pos_raw = self.alpaca_broker.get_positions()
             broker_positions = {
                 p.get("symbol", ""): int(float(p.get("qty", 0)))
-                for p in broker_pos_raw if p.get("symbol")
+                for p in (pos_res.data or []) if p.get("symbol")
             }
 
-            # Attempt resolution of unknown/submitted orders by client_order_id before flagging
-            unack: List[str] = []
-            for oid, ord_obj in self.orders.items():
+            unack = [
+                oid for oid, ord_obj in self.orders.items()
                 if ord_obj.current_state in (
                     OrderState.SUBMITTED,
                     OrderState.VALIDATING,
                     OrderState.UNKNOWN_REQUIRES_RECONCILIATION,
-                ):
-                    if getattr(ord_obj, "client_order_id", None):
-                        found = self.alpaca_broker.get_order_by_client_id(ord_obj.client_order_id)
-                        if found:
-                            b_stat = (found.get("status") or "").upper()
-                            if b_stat in ("ACCEPTED", "PENDING_NEW", "NEW", "HELD"):
-                                if ord_obj.current_state == OrderState.SUBMITTED:
-                                    ord_obj.transition_to(OrderState.ACKNOWLEDGED, "Reconciled on Alpaca")
-                                continue
-                            elif b_stat == "CANCELED":
-                                if ord_obj.current_state in (OrderState.ACKNOWLEDGED, OrderState.UNKNOWN_REQUIRES_RECONCILIATION):
-                                    ord_obj.transition_to(OrderState.CANCELED, "Reconciled CANCELED on Alpaca")
-                                continue
-                    unack.append(oid)
+                )
+            ]
 
             report = reconciler.reconcile(
                 internal_cash=self.cash,
@@ -231,6 +433,7 @@ class PaperPortfolio:
             )
             self.last_reconciliation_report = report
             self._last_reconcile_epoch = time.time()
+            self._save_to_disk()
             return report
         except Exception as e:
             report = ReconciliationReport(
@@ -309,6 +512,12 @@ class PaperPortfolio:
             existing_id = self.idempotency_keys[idempotency_key]
             raise ValueError(f"Duplicate order submission blocked by idempotency key: {idempotency_key} (Order {existing_id})")
 
+        if self.has_unresolved_unknown_orders():
+            raise RuntimeError("Execution blocked: unresolved UNKNOWN_REQUIRES_RECONCILIATION order exists.")
+
+        if self.has_active_order(order.strategy_id, order.symbol, order.action):
+            raise ValueError(f"Duplicate pending order blocked for ({order.strategy_id}, {order.symbol}, {order.action.value}).")
+
         # Deterministic collision-resistant client_order_id bound to canonical order identity
         action_val = order.action.value if hasattr(order.action, "value") else str(order.action)
         det_cid = f"suk-{hashlib.sha256(f'{order.environment}|{order.strategy_id}|{order.symbol}|{action_val}|{order.quantity}|{idempotency_key}'.encode()).hexdigest()[:24]}"
@@ -355,7 +564,8 @@ class PaperPortfolio:
                     raise RuntimeError(f"Broker submission failed (no synthetic fill generated): {exc}") from exc
 
             alpaca_id = alpaca_order.get("id")
-            if alpaca_id:
+            if alpaca_id and alpaca_id != order.order_id:
+                self.orders.pop(order.order_id, None)
                 order.order_id = alpaca_id
                 self.idempotency_keys[idempotency_key] = alpaca_id
                 self.orders[alpaca_id] = order

@@ -44,13 +44,15 @@ class TestFastApiEndpoints(unittest.TestCase):
         self.assertEqual(data["llama_concurrency_slots"], 1)
 
     def test_agents_catalog_endpoint(self):
-        res = self.client.get("/api/v1/agents")
+        op_key = os.getenv("SUKOON_OPERATOR_API_KEY", "")
+        headers = {"X-Sukoon-Operator-Key": op_key} if op_key else {}
+        res = self.client.get("/api/v1/agents", headers=headers)
         self.assertEqual(res.status_code, 200)
         agents = res.json()
         self.assertEqual(len(agents), 100)
 
         # Filter by group G15
-        res_g15 = self.client.get("/api/v1/agents?group_id=G15")
+        res_g15 = self.client.get("/api/v1/agents?group_id=G15", headers=headers)
         self.assertEqual(res_g15.status_code, 200)
         self.assertEqual(len(res_g15.json()), 15)
 
