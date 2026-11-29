@@ -24,11 +24,16 @@ from sukoon.research.saig import SAIGEngine, SAIGVerdict, AdversarialSeverity
 
 
 class StrategyLifecycle(str, Enum):
-    DISCOVERED = "DISCOVERED"                   # Newly synthesized hypothesis
-    INCUBATING = "INCUBATING"                   # Shadow/Paper incubating, accumulating samples
-    CONFIDENT_ACTIVE = "CONFIDENT_ACTIVE"       # Confidence >= 75%, upheld for real money / live paper
-    PROBATION = "PROBATION"                     # Confidence 45-74%, position size halved
-    DROPPED = "DROPPED"                         # Confidence < 45%, alpha decayed, retired by system
+    DISCOVERED = "DISCOVERED"                   # Newly synthesized hypothesis (non-runnable)
+    RESEARCH = "RESEARCH"                       # Quantitative research phase (non-runnable)
+    BACKTESTING = "BACKTESTING"                 # Historical backtest phase (non-runnable)
+    INCUBATING = "INCUBATING"                   # Paper incubating, accumulating >=20 trades & >=7d
+    CONFIDENT_ACTIVE = "CONFIDENT_ACTIVE"       # Statistically verified & SAIG PASS
+    PROBATION = "PROBATION"                     # Paper-only restricted sizing
+    PAUSED = "PAUSED"                           # Operator-paused: strictly non-runnable
+    REJECTED = "REJECTED"                       # Failed SAIG / validation: non-runnable
+    RETIRED = "RETIRED"                         # Retired: non-runnable
+    DROPPED = "DROPPED"                         # Legacy alias for retired: non-runnable
 
 
 class StrategyFactor(str, Enum):
@@ -169,43 +174,43 @@ class StrategyEvolutionManager:
             print(f"[StrategyEvolution] Warning: failed to save persistence: {e}")
 
     def bootstrap_initial_strategies(self) -> None:
-        """Autonomously seeds diverse multi-factor hypotheses across the universe."""
+        """Autonomously seeds diverse initial candidate hypotheses in INCUBATING state (Section 6)."""
         seeds = [
             DynamicStrategy(
                 strategy_id="AUTO_EMA_TREND_MOMENTUM",
                 name="Adaptive Dual EMA Momentum Crossover",
-                hypothesis="System detected persistent upward trend continuation in Mega-cap US Equities during regular market hours when Fast EMA(9) crosses above Slow EMA(21) with positive momentum.",
+                hypothesis="Dual EMA(9/21) trend continuation hypothesis in liquid US Equities during regular market hours.",
                 factor_type=StrategyFactor.MOMENTUM,
                 universe=["SPY", "QQQ", "AAPL", "MSFT", "NVDA"],
-                timeframe="1m",
+                timeframe="1Day",
                 parameters={"fast_period": 9, "slow_period": 21, "rsi_min": 48.0, "rsi_max": 65.0, "take_profit_pct": 2.2, "stop_loss_pct": 1.2},
-                lifecycle=StrategyLifecycle.CONFIDENT_ACTIVE,
-                confidence_score=78.5,
-                confidence_rationale="Upheld: Strong historical Sharpe ratio (2.1) and high trend resilience across liquid ETF benchmarks."
+                lifecycle=StrategyLifecycle.INCUBATING,
+                confidence_score=55.0,
+                confidence_rationale="Incubating: Awaiting 7-day and 20-trade empirical paper validation and SAIG PASS."
             ),
             DynamicStrategy(
                 strategy_id="AUTO_RSI_VOL_REVERSION",
                 name="RSI Liquidity Sweep Mean Reversion",
-                hypothesis="Oversold intraday cascades (RSI < 30) exhibit rapid mean-reversion bounces when broader index volatility remains bounded.",
+                hypothesis="Oversold intraday cascades (RSI < 32) mean-reversion hypothesis when index volatility remains bounded.",
                 factor_type=StrategyFactor.MEAN_REVERSION,
                 universe=["SPY", "QQQ", "AAPL", "NVDA"],
-                timeframe="1m",
+                timeframe="5Min",
                 parameters={"rsi_period": 14, "oversold_threshold": 32.0, "overbought_threshold": 70.0, "take_profit_pct": 2.0, "stop_loss_pct": 1.5},
                 lifecycle=StrategyLifecycle.INCUBATING,
-                confidence_score=68.0,
-                confidence_rationale="Incubating: Promising statistical edge on mean reversion; accumulating live execution fill samples."
+                confidence_score=55.0,
+                confidence_rationale="Incubating: Awaiting 7-day and 20-trade empirical paper validation and SAIG PASS."
             ),
             DynamicStrategy(
                 strategy_id="AUTO_VOLATILITY_EXPANSION",
                 name="ATR Volatility Expansion Breakout",
-                hypothesis="Compression in ATR followed by high-volume range breakout creates directional continuation for liquid tech equities.",
+                hypothesis="Compression in ATR followed by high-volume range breakout hypothesis for liquid tech equities.",
                 factor_type=StrategyFactor.VOLATILITY_BREAKOUT,
                 universe=["NVDA", "AAPL", "QQQ"],
-                timeframe="5m",
+                timeframe="5Min",
                 parameters={"atr_period": 14, "expansion_mult": 1.8, "take_profit_pct": 3.0, "stop_loss_pct": 1.8},
-                lifecycle=StrategyLifecycle.PROBATION,
-                confidence_score=58.0,
-                confidence_rationale="Probationary: Parameter sensitivity observed in high-drawdown sessions; sizing restrained to 50%."
+                lifecycle=StrategyLifecycle.RESEARCH,
+                confidence_score=50.0,
+                confidence_rationale="Research: Pending historical backtest and SAIG adversarial review before incubation."
             )
         ]
         for s in seeds:
@@ -335,19 +340,19 @@ class StrategyEvolutionManager:
         else:
             # Full statistical evaluation after BOTH minimum trades and 7-day duration achieved
             if final_score >= self.confidence_threshold_high:
-                if saig_verdict.critical_objections_count == 0:
+                if saig_verdict.passed and saig_verdict.verdict in ("PASS", "CLEARED_FOR_PAPER"):
                     strat.lifecycle = StrategyLifecycle.CONFIDENT_ACTIVE
                     strat.confidence_rationale = (
-                        f"UPHELD FOR REAL MONEY: Confidence {final_score}% statistically verified over {strat.total_trades} trades "
+                        f"UPHELD FOR PAPER/VALIDATION: Confidence {final_score}% statistically verified over {strat.total_trades} trades "
                         f"and {elapsed_days:.1f} days. Win rate {strat.win_rate}%, Sharpe {strat.sharpe_ratio:.2f}. "
-                        f"Cleared SAIG ({saig_verdict.verdict})."
+                        f"SAIG Verdict: {saig_verdict.verdict}."
                     )
                 else:
-                    crit_reasons = [o.objection_title for o in saig_verdict.objections if o.severity == AdversarialSeverity.P0_CRITICAL]
+                    block_reasons = [o.objection_title for o in saig_verdict.objections]
                     strat.lifecycle = StrategyLifecycle.PROBATION
                     strat.confidence_rationale = (
-                        f"SAIG PROBATION: High confidence ({final_score}%) blocked from production by critical objection: "
-                        f"{', '.join(crit_reasons[:2])}."
+                        f"SAIG HOLD ({saig_verdict.verdict}): High confidence ({final_score}%) cannot promote until SAIG passes: "
+                        f"{', '.join(block_reasons[:2])}."
                     )
             elif final_score < self.confidence_threshold_drop:
                 strat.lifecycle = StrategyLifecycle.DROPPED
@@ -421,27 +426,31 @@ class StrategyEvolutionManager:
             return eligible[:1]  # Only champion
         return eligible[:self.max_concurrent_active]
 
-    def set_user_action(self, strategy_id: str, action: str) -> DynamicStrategy:
-        """Handles manual dashboard override actions: ACTIVATE, PAUSE, DROP, PROMOTE."""
+    def set_user_action(self, strategy_id: str, action: str, operator: str = "dashboard_operator") -> DynamicStrategy:
+        """Handles manual dashboard lifecycle transitions with SAIG promotion gate and true PAUSED state."""
         strat = self.strategies.get(strategy_id)
         if not strat:
             raise KeyError(f"Strategy {strategy_id} not found.")
 
         act = action.upper()
         if act == "ACTIVATE" or act == "PROMOTE":
+            saig_verdict = self.audit_strategy(strategy_id)
+            if not saig_verdict.passed or saig_verdict.verdict not in ("PASS", "CLEARED_FOR_PAPER"):
+                raise ValueError(
+                    f"SAIG gate blocked manual promotion of {strategy_id}: verdict={saig_verdict.verdict}, "
+                    f"objections={[o.objection_title for o in saig_verdict.objections[:2]]}"
+                )
             strat.lifecycle = StrategyLifecycle.CONFIDENT_ACTIVE
             strat.is_user_overridden = True
-            strat.confidence_score = max(strat.confidence_score, 80.0)
-            strat.confidence_rationale = "Manually promoted and upheld by operator from dashboard."
+            strat.confidence_rationale = f"Promoted by {operator} after passing SAIG ({saig_verdict.verdict})."
         elif act == "DROP" or act == "RETIRE":
-            strat.lifecycle = StrategyLifecycle.DROPPED
+            strat.lifecycle = StrategyLifecycle.RETIRED
             strat.is_user_overridden = True
-            strat.confidence_score = min(strat.confidence_score, 30.0)
-            strat.confidence_rationale = "Manually dropped and retired by operator from dashboard."
+            strat.confidence_rationale = f"Retired by {operator} from dashboard."
         elif act == "PAUSE":
-            strat.lifecycle = StrategyLifecycle.PROBATION
+            strat.lifecycle = StrategyLifecycle.PAUSED
             strat.is_user_overridden = True
-            strat.confidence_rationale = "Execution temporarily paused by operator."
+            strat.confidence_rationale = f"PAUSED by {operator} at {datetime.now(timezone.utc).isoformat()}."
         elif act == "AUTO":
             strat.is_user_overridden = False
             self.evaluate_strategy_confidence(strat)

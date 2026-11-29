@@ -285,6 +285,8 @@ class AutonomousTrader:
 
         # 2. Evaluate each strategy simultaneously
         for strat in active_strats:
+            if strat.lifecycle not in (StrategyLifecycle.CONFIDENT_ACTIVE, StrategyLifecycle.INCUBATING, StrategyLifecycle.PROBATION):
+                continue
             if not self.evolution_mgr.simultaneous_enabled and executed_this_cycle >= 1:
                 break
 
@@ -388,6 +390,13 @@ class AutonomousTrader:
                     self.log(
                         "WARNING",
                         f"Skipping order submission for {sym}: NBBO bid/ask unavailable (feed={q.get('feed')}).",
+                    )
+                    continue
+
+                if q.get("feed") == "REPLAY_DEMO" and self.portfolio.execution_mode == "BROKER_CONNECTED_PAPER":
+                    self.log(
+                        "WARNING",
+                        f"Weekend replay isolation: blocked REPLAY_DEMO quote for {sym} from BROKER_CONNECTED_PAPER.",
                     )
                     continue
 

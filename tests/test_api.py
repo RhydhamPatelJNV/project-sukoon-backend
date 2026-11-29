@@ -76,8 +76,8 @@ class TestFastApiEndpoints(unittest.TestCase):
         self.assertEqual(data["status"], "EXECUTED")
         self.assertTrue(data["order_id"])
 
-        # Check portfolio endpoint
-        res_p = self.client.get("/api/v1/portfolio/paper")
+        # Check portfolio endpoint (now requires operator auth)
+        res_p = self.client.get("/api/v1/portfolio/paper", headers=headers)
         self.assertEqual(res_p.status_code, 200)
         p_data = res_p.json()
         self.assertEqual(p_data["positions"].get("SPY"), 5)

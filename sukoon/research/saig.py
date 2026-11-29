@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, List, Optional
+from sukoon.research.backtest import BacktestEngine
 from sukoon.research.validation import ValidationEngine
 
 
@@ -171,23 +172,57 @@ class SAIGEngine:
             ))
 
         # 8. G15-R08: Statistical Significance Challenger
-        # Deflated Sharpe Ratio calculation
-        if n_oos >= 10:
-            dsr = self.validation_engine.calculate_deflated_sharpe(
-                observed_sharpe=max(0.1, sum(out_of_sample_returns) / (len(out_of_sample_returns) or 1) * math.sqrt(252)),
-                trials_count=max(1, strategy_spec.get("trials_count", 5)),
-                sample_length=n_oos
-            )
-            if not dsr.is_statistically_significant and dsr.deflated_sharpe_p_value < 0.60:
+        # Genuine Sharpe & Deflated Sharpe Ratio using volatility and sampling frequency
+        tf_ann_map = {
+            "1m": 252.0 * 390.0, "1Min": 252.0 * 390.0,
+            "2m": 252.0 * 195.0, "2Min": 252.0 * 195.0,
+            "5m": 252.0 * 78.0, "5Min": 252.0 * 78.0,
+            "15m": 252.0 * 26.0, "15Min": 252.0 * 26.0,
+            "30m": 252.0 * 13.0, "30Min": 252.0 * 13.0,
+            "1h": 252.0 * 6.5, "1Hour": 252.0 * 6.5,
+            "1d": 252.0, "1Day": 252.0,
+        }
+        ann_factor = tf_ann_map.get(strategy_spec.get("timeframe", "1Day"), 252.0)
+        if n_oos < 15:
+            objections.append(SAIGObjection(
+                specialist_id="G15-R08",
+                role_name="Statistical Significance Challenger",
+                severity=AdversarialSeverity.P1_HIGH,
+                objection_title="Insufficient OOS Observations for DSR",
+                failure_mode=f"INSUFFICIENT_DATA: Only {n_oos} OOS observations (minimum 15 required).",
+                evidence={"oos_samples": n_oos, "status": "INSUFFICIENT_DATA"},
+                required_remediation="Accumulate at least 15 independent out-of-sample return observations."
+            ))
+        else:
+            bm = BacktestEngine.calculate_metrics(out_of_sample_returns, annualization_factor=ann_factor)
+            if bm.annualized_volatility_pct <= 1e-8 or bm.sharpe_ratio <= 0.0:
                 objections.append(SAIGObjection(
                     specialist_id="G15-R08",
                     role_name="Statistical Significance Challenger",
                     severity=AdversarialSeverity.P1_HIGH,
-                    objection_title="Deflated Sharpe Ratio Below Significance Threshold",
-                    failure_mode=f"Observed performance may reflect multiple-testing data mining (DSR p-val: {dsr.deflated_sharpe_p_value:.2f}).",
-                    evidence={"observed_sharpe": dsr.observed_sharpe, "dsr_p_value": dsr.deflated_sharpe_p_value},
-                    required_remediation="Subject strategy to additional independent out-of-sample testing."
+                    objection_title="Non-Positive or Zero-Volatility Sharpe Ratio",
+                    failure_mode=f"Observed OOS Sharpe ({bm.sharpe_ratio:.2f}) or volatility ({bm.annualized_volatility_pct:.4f}) fails significance.",
+                    evidence={"observed_sharpe": bm.sharpe_ratio, "ann_vol": bm.annualized_volatility_pct, "ann_factor": ann_factor},
+                    required_remediation="Demonstrate positive risk-adjusted excess return over out-of-sample window."
                 ))
+            else:
+                dsr = self.validation_engine.calculate_deflated_sharpe(
+                    observed_sharpe=bm.sharpe_ratio,
+                    trials_count=max(1, strategy_spec.get("trials_count", 5)),
+                    sample_length=n_oos,
+                    skewness=bm.skewness,
+                    kurtosis=bm.kurtosis,
+                )
+                if not dsr.is_statistically_significant:
+                    objections.append(SAIGObjection(
+                        specialist_id="G15-R08",
+                        role_name="Statistical Significance Challenger",
+                        severity=AdversarialSeverity.P1_HIGH,
+                        objection_title="Deflated Sharpe Ratio Below Significance Threshold",
+                        failure_mode=f"Observed performance may reflect multiple-testing data mining (DSR p-val: {dsr.deflated_sharpe_p_value:.2f}).",
+                        evidence={"observed_sharpe": dsr.observed_sharpe, "dsr_p_value": dsr.deflated_sharpe_p_value, "ann_factor": ann_factor},
+                        required_remediation="Subject strategy to additional independent out-of-sample testing."
+                    ))
 
         # 9. G15-R09: Parameter Fragility Investigator
         fast = params.get("fast_period", 9)
@@ -272,7 +307,7 @@ class SAIGEngine:
         if critical_count > 0:
             verdict = "BLOCKED"
             passed = False
-        elif high_count > 1:
+        elif high_count > 0:
             verdict = "CONDITIONAL_PASS"
             passed = False
         else:

@@ -203,12 +203,12 @@ class TestIncubationAndBacktestIntegrity(unittest.TestCase):
             timeframe="1Day",
             parameters={"fast_period": 9, "slow_period": 21, "take_profit_pct": 2.2, "stop_loss_pct": 1.2},
             created_at_utc=(datetime.now(timezone.utc) - timedelta(days=8)).isoformat(),
-            total_trades=30,
-            winning_trades=20,
-            losing_trades=10,
+            total_trades=42,
+            winning_trades=28,
+            losing_trades=14,
             win_rate=66.7,
             sharpe_ratio=2.1,
-            trade_returns=[0.02, 0.02, -0.01, 0.02, 0.02, -0.01] * 5,
+            trade_returns=[0.02, 0.02, -0.01, 0.02, 0.02, -0.01] * 7,
         )
         mgr.strategies[strat_ready.strategy_id] = strat_ready
         mgr.evaluate_strategy_confidence(strat_ready)

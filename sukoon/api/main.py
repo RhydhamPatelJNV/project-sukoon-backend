@@ -48,18 +48,21 @@ app = FastAPI(
     description="Deterministic Quantitative Research, Risk Governance, and Paper Trading Platform"
 )
 
-# Enable Hardened CORS for React Dashboard (Section 19.2)
+# Explicit CORS allowlist (Section 4.4: no broad wildcard/subdomain regex in deployed environments)
+_extra_origins = [o.strip() for o in os.getenv("SUKOON_CORS_ORIGINS", "").split(",") if o.strip()]
+ALLOWED_CORS_ORIGINS = [
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "https://sukoon-m98f.onrender.com",
+    *_extra_origins,
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "https://sukoon-m98f.onrender.com"
-    ],
-    allow_origin_regex=r"https://.*\.netlify\.app|https://.*\.onrender\.com|http://localhost:\d+",
+    allow_origins=ALLOWED_CORS_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-Sukoon-Operator-Key"],
 )
 
 # Persistent storage configuration
@@ -120,23 +123,49 @@ async def on_shutdown() -> None:
     strategy_evolution_mgr.save_to_disk()
     state_mgr._save_to_disk()
 
-# --- Server-Side Operator Authorization (Section 19) ---
+# --- Deployment Classification & Server-Side Operator Authorization (Section 4) ---
+def get_deployment_classification() -> str:
+    """Classifies runtime into LOCAL_DEVELOPMENT, DEPLOYED_PAPER, or LIVE."""
+    env_mode = os.getenv("SUKOON_ENV", "PAPER").upper()
+    if env_mode in ("LIVE", "PRODUCTION"):
+        return "LIVE"
+    explicit_deploy = os.getenv("SUKOON_DEPLOY_ENV", "").upper()
+    if explicit_deploy in ("DEPLOYED_PAPER", "LIVE", "LOCAL_DEVELOPMENT"):
+        return explicit_deploy
+    if os.getenv("RENDER", "").lower() == "true" or os.getenv("SUKOON_DEPLOYED", "").lower() == "true":
+        return "DEPLOYED_PAPER"
+    return "LOCAL_DEVELOPMENT"
+
+def _is_placeholder_secret(val: Optional[str]) -> bool:
+    if not val:
+        return True
+    v = val.strip()
+    return len(v) < 16 or v.startswith("change-me") or v.startswith("DEV_TEST_")
+
 def require_operator_auth(request: Request) -> str:
     """
-    Enforces server-side authentication on sensitive mutating endpoints (Section 19).
-    Checks X-Sukoon-Operator-Key or Authorization: Bearer <token> against SUKOON_OPERATOR_API_KEY.
+    Enforces strict server-side authentication on sensitive routes (Section 4.1-4.4).
+    PAPER mode is NOT a security exemption in DEPLOYED_PAPER.
+    Guardian signing secret is strictly separated and NEVER accepted as operator auth.
     """
+    deploy_env = get_deployment_classification()
     configured_key = os.getenv("SUKOON_OPERATOR_API_KEY") or os.getenv("SUKOON_API_KEY_SECRET")
-    is_prod = os.getenv("SUKOON_ENV", "").upper() in ("LIVE", "PRODUCTION")
 
-    if is_prod and (not configured_key or configured_key.startswith("change-me")):
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Operator authentication key not configured in production environment."
-        )
-
-    if not configured_key or configured_key.startswith("change-me"):
-        return "PAPER_LOCAL_OPERATOR"
+    if deploy_env in ("DEPLOYED_PAPER", "LIVE"):
+        if _is_placeholder_secret(configured_key):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Operator authentication key missing or insecure in {deploy_env} environment."
+            )
+    else:
+        # LOCAL_DEVELOPMENT: only allow bypass if explicitly enabled and no key configured
+        if _is_placeholder_secret(configured_key):
+            if os.getenv("SUKOON_ALLOW_LOCAL_DEV_AUTH_BYPASS") == "1" or os.getenv("SUKOON_TESTING") == "1":
+                return "LOCAL_DEV_EXPLICIT_BYPASS"
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Operator authentication required (set SUKOON_OPERATOR_API_KEY)."
+            )
 
     provided = request.headers.get("X-Sukoon-Operator-Key", "")
     if not provided:
@@ -153,10 +182,18 @@ def require_operator_auth(request: Request) -> str:
         ))
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing operator authentication header (X-Sukoon-Operator-Key or Bearer token)."
+            detail="Missing operator authentication credentials."
         )
 
-    if not hmac.compare_digest(provided, configured_key):
+    # Reject if caller attempts to use Guardian signing key as operator auth
+    guardian_key = os.getenv("SUKOON_GUARDIAN_SECRET_KEY", "")
+    if guardian_key and hmac.compare_digest(provided, guardian_key) and not hmac.compare_digest(guardian_key, configured_key or ""):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid operator authentication credentials."
+        )
+
+    if not hmac.compare_digest(provided, configured_key or ""):
         ledger.append(EventEnvelope.create(
             event_type=EventType.GUARDIAN_VETOED,
             source="api_auth_gate",
@@ -224,15 +261,25 @@ def get_system_state() -> Dict[str, Any]:
 
 @app.get("/api/v1/system/readiness")
 def get_system_readiness() -> Dict[str, Any]:
+    deploy_env = get_deployment_classification()
+    op_key = os.getenv("SUKOON_OPERATOR_API_KEY") or os.getenv("SUKOON_API_KEY_SECRET")
+    auth_ready = not (deploy_env in ("DEPLOYED_PAPER", "LIVE") and _is_placeholder_secret(op_key))
+    tg_ready = telegram_dispatcher.is_configured or deploy_env == "LOCAL_DEVELOPMENT"
+    ledger_ok = ledger.verify_integrity()["intact"]
+    overall_ready = auth_ready and tg_ready and ledger_ok and (not state_mgr.safe_mode)
     return {
-        "ready": True,
+        "ready": overall_ready,
+        "deployment_classification": deploy_env,
+        "auth_configured": not _is_placeholder_secret(op_key),
+        "telegram_ready": telegram_dispatcher.is_configured,
+        "ledger_integrity_intact": ledger_ok,
         "database": "CONNECTED",
         "sqlite_ledger_path": LEDGER_DB_PATH,
         "portfolio_persistence_path": PORTFOLIO_PATH,
         "groq_cloud_runtime": "ONLINE_READY" if os.getenv("GROQ_API_KEY") else "OFFLINE",
         "symbol_master": "READY",
         "guardian_engine": "OPERATIONAL",
-        "autonomous_trader": "ACTIVE"
+        "autonomous_trader": "ACTIVE" if autonomous_trader.is_running else "PAUSED",
     }
 
 @app.get("/api/v1/system/resources")
@@ -408,7 +455,7 @@ def resume_system(_auth: str = Depends(require_operator_auth)) -> Dict[str, Any]
 # ==========================================
 
 @app.get("/api/v1/portfolio/{environment}")
-def get_portfolio(environment: str) -> Dict[str, Any]:
+def get_portfolio(environment: str, _auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
     env_clean = environment.upper()
     if env_clean == "LIVE":
         return {
@@ -575,7 +622,7 @@ def submit_paper_order(req: PaperOrderRequest, _auth: str = Depends(require_oper
     }
 
 @app.get("/api/v1/orders/history")
-def get_order_history(limit: int = Query(100, le=500)) -> List[Dict[str, Any]]:
+def get_order_history(limit: int = Query(100, le=500), _auth: str = Depends(require_operator_auth)) -> List[Dict[str, Any]]:
     """Returns persistent order execution history."""
     return paper_portfolio.get_order_history(limit=limit)
 
@@ -628,12 +675,14 @@ async def generate_autonomous_hypothesis(_auth: str = Depends(require_operator_a
 
 @app.post("/api/v1/evolution/strategy/{strategy_id}/action")
 def mutate_strategy_lifecycle(strategy_id: str, req: StrategyActionRequest, _auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
-    """Operator manual run change: ACTIVATE, PAUSE, DROP, or restore AUTO."""
+    """Operator manual lifecycle change: ACTIVATE, PAUSE, DROP, or restore AUTO."""
     try:
-        strat = strategy_evolution_mgr.set_user_action(strategy_id, req.action)
+        strat = strategy_evolution_mgr.set_user_action(strategy_id, req.action, operator=_auth)
         return asdict(strat)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 @app.post("/api/v1/evolution/strategy/{strategy_id}/saig-audit")
 @app.get("/api/v1/evolution/strategy/{strategy_id}/saig-audit")
@@ -686,7 +735,7 @@ def toggle_weekend_replay_demo(_auth: str = Depends(require_operator_auth)) -> D
 # ==========================================
 
 @app.get("/api/v1/events")
-def get_events(limit: int = Query(50, le=200)) -> List[Dict[str, Any]]:
+def get_events(limit: int = Query(50, le=200), _auth: str = Depends(require_operator_auth)) -> List[Dict[str, Any]]:
     events = ledger.get_events(limit=limit)
     return [e.to_dict() for e in events]
 

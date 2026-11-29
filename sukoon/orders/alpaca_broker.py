@@ -231,6 +231,7 @@ class AlpacaPaperBroker:
         days: int = 30,
         timeframe: str = "1Day",
         limit: int = 1000,
+        max_pages: int = 50,
     ) -> List[Dict[str, Any]]:
         """
         Fetches genuine historical bars from Alpaca Data API with pagination support (Section 4.1 & 4.2).
@@ -249,7 +250,7 @@ class AlpacaPaperBroker:
         page_token: Optional[str] = None
         pages = 0
         try:
-            while pages < 5:
+            while pages < max_pages:
                 url = f"{base_url}&page_token={page_token}" if page_token else base_url
                 resp = httpx.get(url, headers=self.headers, timeout=10.0)
                 if resp.status_code != 200:

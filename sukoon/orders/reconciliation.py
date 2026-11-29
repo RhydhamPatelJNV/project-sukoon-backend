@@ -4,8 +4,10 @@ Detects state drift between internal ledger and broker; triggers safe mode on mi
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Dict, List, Tuple
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Dict, List, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -15,6 +17,12 @@ class ReconciliationReport:
     position_mismatches: List[str]
     unknown_orders: List[str]
     action_required: str
+    reconciliation_id: str = field(default_factory=lambda: f"rec-{uuid.uuid4().hex[:12]}")
+    environment: str = "PAPER"
+    started_at_utc: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    completed_at_utc: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    status: str = "MATCHED"
+    data_age_seconds: float = 0.0
 
 
 class OrderReconciler:
@@ -54,5 +62,7 @@ class OrderReconciler:
             cash_delta=round(cash_delta, 4),
             position_mismatches=mismatches,
             unknown_orders=unacknowledged_orders,
-            action_required=action
+            action_required=action,
+            status="MATCHED" if is_synced else "MISMATCH",
+            data_age_seconds=0.0,
         )

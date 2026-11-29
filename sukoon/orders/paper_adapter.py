@@ -6,8 +6,10 @@ synchronize live account balances, and display queued weekend orders.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 from sukoon.orders.models import Order, OrderAction, OrderState, OrderType
@@ -32,6 +34,8 @@ class PaperPortfolio:
         self.start_of_day_equity = initial_cash
         self.peak_equity = initial_cash
         self.last_reconciliation_report: Optional[ReconciliationReport] = None
+        self._last_reconcile_epoch: float = 0.0
+        self._processed_fill_ids: set[str] = set()
         self.positions: Dict[str, int] = {}          # symbol -> quantity
         self.cost_basis: Dict[str, float] = {}       # symbol -> avg_cost
         self.orders: Dict[str, Order] = {}           # order_id -> Order
@@ -48,8 +52,15 @@ class PaperPortfolio:
             self._load_from_disk()
 
         # Sync with live Alpaca paper account if configured
-        if self.alpaca_broker and getattr(self.alpaca_broker, "is_configured", False):
+        if self.execution_mode == "BROKER_CONNECTED_PAPER":
             self.sync_with_alpaca()
+
+    @property
+    def execution_mode(self) -> str:
+        """Strictly separates BROKER_CONNECTED_PAPER from OFFLINE_SIMULATION (Section 3.1)."""
+        if self.alpaca_broker and getattr(self.alpaca_broker, "is_configured", False):
+            return "BROKER_CONNECTED_PAPER"
+        return "OFFLINE_SIMULATION"
 
     def sync_with_alpaca(self) -> None:
         """Pulls real-time equity, cash, and positions from Alpaca Paper Account."""
@@ -146,19 +157,24 @@ class PaperPortfolio:
 
     def reconcile_with_broker(self) -> ReconciliationReport:
         """
-        Runs deterministic reconciliation between internal ledger and broker state (Section 10.3 & 11).
-        Detects drift in cash, positions, or unacknowledged orders.
+        Runs fresh deterministic reconciliation between internal ledger and broker state (Section 5).
+        Resolves unknown orders via client_order_id lookup and detects cash/position drift.
         """
+        started_str = datetime.now(timezone.utc).isoformat()
         reconciler = OrderReconciler()
-        if not self.alpaca_broker or not getattr(self.alpaca_broker, "is_configured", False):
+        if self.execution_mode != "BROKER_CONNECTED_PAPER":
             report = ReconciliationReport(
                 is_synchronized=True,
                 cash_delta=0.0,
                 position_mismatches=[],
                 unknown_orders=[],
-                action_required="CONTINUE"
+                action_required="CONTINUE",
+                started_at_utc=started_str,
+                status="OFFLINE",
+                data_age_seconds=0.0,
             )
             self.last_reconciliation_report = report
+            self._last_reconcile_epoch = time.time()
             return report
 
         try:
@@ -169,9 +185,12 @@ class PaperPortfolio:
                     cash_delta=0.0,
                     position_mismatches=["Broker account unavailable or API unreachable"],
                     unknown_orders=[],
-                    action_required="INVOKE_SAFE_MODE_SUSPEND_TRADING"
+                    action_required="INVOKE_SAFE_MODE_SUSPEND_TRADING",
+                    started_at_utc=started_str,
+                    status="FAILED",
                 )
                 self.last_reconciliation_report = report
+                self._last_reconcile_epoch = time.time()
                 return report
 
             broker_cash = float(acc.get("cash", 0.0))
@@ -181,10 +200,27 @@ class PaperPortfolio:
                 for p in broker_pos_raw if p.get("symbol")
             }
 
-            unack = [
-                oid for oid, ord_obj in self.orders.items()
-                if ord_obj.current_state in (OrderState.SUBMITTED, OrderState.VALIDATING)
-            ]
+            # Attempt resolution of unknown/submitted orders by client_order_id before flagging
+            unack: List[str] = []
+            for oid, ord_obj in self.orders.items():
+                if ord_obj.current_state in (
+                    OrderState.SUBMITTED,
+                    OrderState.VALIDATING,
+                    OrderState.UNKNOWN_REQUIRES_RECONCILIATION,
+                ):
+                    if getattr(ord_obj, "client_order_id", None):
+                        found = self.alpaca_broker.get_order_by_client_id(ord_obj.client_order_id)
+                        if found:
+                            b_stat = (found.get("status") or "").upper()
+                            if b_stat in ("ACCEPTED", "PENDING_NEW", "NEW", "HELD"):
+                                if ord_obj.current_state == OrderState.SUBMITTED:
+                                    ord_obj.transition_to(OrderState.ACKNOWLEDGED, "Reconciled on Alpaca")
+                                continue
+                            elif b_stat == "CANCELED":
+                                if ord_obj.current_state in (OrderState.ACKNOWLEDGED, OrderState.UNKNOWN_REQUIRES_RECONCILIATION):
+                                    ord_obj.transition_to(OrderState.CANCELED, "Reconciled CANCELED on Alpaca")
+                                continue
+                    unack.append(oid)
 
             report = reconciler.reconcile(
                 internal_cash=self.cash,
@@ -194,6 +230,7 @@ class PaperPortfolio:
                 unacknowledged_orders=unack
             )
             self.last_reconciliation_report = report
+            self._last_reconcile_epoch = time.time()
             return report
         except Exception as e:
             report = ReconciliationReport(
@@ -201,38 +238,48 @@ class PaperPortfolio:
                 cash_delta=0.0,
                 position_mismatches=[f"Reconciliation check exception: {str(e)}"],
                 unknown_orders=[],
-                action_required="INVOKE_SAFE_MODE_SUSPEND_TRADING"
+                action_required="INVOKE_SAFE_MODE_SUSPEND_TRADING",
+                started_at_utc=started_str,
+                status="FAILED",
             )
             self.last_reconciliation_report = report
+            self._last_reconcile_epoch = time.time()
             return report
 
-    def get_risk_metrics(self, current_prices: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
+    def get_risk_metrics(
+        self,
+        current_prices: Optional[Dict[str, float]] = None,
+        max_reconcile_age_seconds: float = 15.0,
+    ) -> Dict[str, Any]:
         """
-        Calculates verified, un-fabricated risk inputs for Sukoon Guardian (Section 11 & 28.3).
-        Computes real equity, real intraday loss, real trailing drawdown, and broker reconciliation.
+        Calculates verified, un-fabricated risk inputs for Sukoon Guardian (Section 5 & 8.2).
+        Never reuses stale broker reconciliation in BROKER_CONNECTED_PAPER mode.
         """
         prices = current_prices or {}
         equity = self.get_equity(prices)
         if equity > self.peak_equity:
             self.peak_equity = equity
 
-        # Real intraday loss calculation: (start_of_day_equity - equity) / start_of_day_equity
         intraday_loss_pct = 0.0
         if self.start_of_day_equity > 0 and equity < self.start_of_day_equity:
             intraday_loss_pct = round((self.start_of_day_equity - equity) / self.start_of_day_equity, 4)
 
-        # Real trailing drawdown calculation: (peak_equity - equity) / peak_equity
         trailing_drawdown_pct = 0.0
         if self.peak_equity > 0 and equity < self.peak_equity:
             trailing_drawdown_pct = round((self.peak_equity - equity) / self.peak_equity, 4)
 
-        # Real reconciliation status
         is_reconciled = True
-        if self.last_reconciliation_report is not None:
-            is_reconciled = self.last_reconciliation_report.is_synchronized
-        elif self.alpaca_broker and getattr(self.alpaca_broker, "is_configured", False):
-            report = self.reconcile_with_broker()
+        reconcile_age = 0.0
+        if self.execution_mode == "BROKER_CONNECTED_PAPER":
+            reconcile_age = time.time() - self._last_reconcile_epoch
+            if self.last_reconciliation_report is None or reconcile_age > max_reconcile_age_seconds:
+                report = self.reconcile_with_broker()
+                reconcile_age = 0.0
+            else:
+                report = self.last_reconciliation_report
             is_reconciled = report.is_synchronized
+        elif self.last_reconciliation_report is not None:
+            is_reconciled = self.last_reconciliation_report.is_synchronized
 
         return {
             "portfolio_equity": round(equity, 2),
@@ -241,7 +288,9 @@ class PaperPortfolio:
             "peak_equity": round(self.peak_equity, 2),
             "intraday_loss_pct": intraday_loss_pct,
             "trailing_drawdown_pct": trailing_drawdown_pct,
-            "is_reconciled": is_reconciled
+            "is_reconciled": is_reconciled,
+            "reconciliation_age_seconds": round(reconcile_age, 2),
+            "execution_mode": self.execution_mode,
         }
 
     def submit_order(
@@ -251,20 +300,31 @@ class PaperPortfolio:
         current_bid: float,
         current_ask: float
     ) -> Optional[FillResult]:
-        """Submit paper order with duplicate-prevention idempotency check and dispatch to Alpaca Paper API."""
+        """
+        Submits paper order with deterministic idempotency and strict isolation between
+        BROKER_CONNECTED_PAPER and OFFLINE_SIMULATION (Section 3.1).
+        Broker failures/timeouts NEVER fall back to synthetic fill simulation.
+        """
         if idempotency_key in self.idempotency_keys:
             existing_id = self.idempotency_keys[idempotency_key]
             raise ValueError(f"Duplicate order submission blocked by idempotency key: {idempotency_key} (Order {existing_id})")
 
+        # Deterministic collision-resistant client_order_id bound to canonical order identity
+        action_val = order.action.value if hasattr(order.action, "value") else str(order.action)
+        det_cid = f"suk-{hashlib.sha256(f'{order.environment}|{order.strategy_id}|{order.symbol}|{action_val}|{order.quantity}|{idempotency_key}'.encode()).hexdigest()[:24]}"
+        order.client_order_id = det_cid
+
+        # Persist intent BEFORE external broker submission (restart-safe idempotency)
         self.idempotency_keys[idempotency_key] = order.order_id
         self.orders[order.order_id] = order
+        self._save_to_disk()
 
-        # Transition to SUBMITTED
-        order.transition_to(OrderState.SUBMITTED, "Dispatched to execution engine")
+        order.transition_to(OrderState.SUBMITTED, f"Dispatched in {self.execution_mode} mode")
 
-        alpaca_order = None
-        # 1. Dispatch real order to Alpaca Paper Trading API
-        if self.alpaca_broker and self.alpaca_broker.is_configured:
+        fill: Optional[FillResult] = None
+
+        if self.execution_mode == "BROKER_CONNECTED_PAPER":
+            # Mode A: BROKER_CONNECTED_PAPER — zero synthetic fills permitted
             try:
                 alpaca_order = self.alpaca_broker.submit_order(
                     symbol=order.symbol,
@@ -275,52 +335,86 @@ class PaperPortfolio:
                     client_order_id=order.client_order_id,
                     time_in_force="day"
                 )
-                if alpaca_order:
-                    alpaca_id = alpaca_order.get("id")
-                    alpaca_status = (alpaca_order.get("status") or "accepted").upper()
-                    print(f"[PaperPortfolio] Order successfully placed on Alpaca: {alpaca_id} (Status: {alpaca_status})")
-                    
-                    if alpaca_id:
-                        order.order_id = alpaca_id
-                    
-                    if alpaca_status in ("ACCEPTED", "PENDING_NEW", "NEW", "HELD"):
-                        order.transition_to(OrderState.ACKNOWLEDGED, f"Alpaca Order Queued ({alpaca_status})")
-                    elif alpaca_status == "FILLED":
-                        order.transition_to(OrderState.ACKNOWLEDGED, "Alpaca broker ACK")
-                        order.transition_to(OrderState.FILLED, "Filled on Alpaca Exchange")
-            except Exception as e:
-                print(f"[PaperPortfolio] Warning: Alpaca dispatch failed, falling back to local fill simulator: {e}")
+            except Exception as exc:
+                # Lookup by client_order_id before declaring state
+                recovered = None
+                try:
+                    recovered = self.alpaca_broker.get_order_by_client_id(order.client_order_id)
+                except Exception:
+                    recovered = None
 
-        # 2. Execution Confirmation (Section 10.1 & 10.2 Execution Realism)
-        fill = None
-        if alpaca_order:
-            alpaca_status = (alpaca_order.get("status") or "").upper()
-            if alpaca_status == "FILLED":
-                filled_qty = int(float(alpaca_order.get("filled_qty", order.quantity)))
-                fill_price = float(alpaca_order.get("filled_avg_price", order.limit_price or current_ask))
-                fill = FillResult(
-                    order_id=order.order_id,
-                    symbol=order.symbol,
-                    action=order.action,
-                    filled_qty=filled_qty,
-                    fill_price=fill_price,
-                    commission=0.0,
-                    slippage_bps=0.0,
-                    timestamp_utc=datetime.now(timezone.utc).isoformat()
-                )
-                self._update_position(fill)
-            else:
-                # Order is queued on exchange (e.g. status ACCEPTED / HELD for session open).
-                # Do NOT fabricate a synthetic instant fill.
-                fill = None
-        else:
-            # Offline test & simulation execution path
-            try:
-                fill = self.fill_sim.simulate_fill(order, current_bid, current_ask)
-                if fill:
+                if recovered:
+                    alpaca_order = recovered
+                else:
+                    err_lower = str(exc).lower()
+                    if "timeout" in err_lower or "connection" in err_lower or "unknown" in err_lower:
+                        order.transition_to(OrderState.UNKNOWN_REQUIRES_RECONCILIATION, f"Ambiguous broker response: {exc}")
+                    else:
+                        order.transition_to(OrderState.REJECTED, f"Broker rejected order: {exc}")
+                    self._save_to_disk()
+                    raise RuntimeError(f"Broker submission failed (no synthetic fill generated): {exc}") from exc
+
+            alpaca_id = alpaca_order.get("id")
+            if alpaca_id:
+                order.order_id = alpaca_id
+                self.idempotency_keys[idempotency_key] = alpaca_id
+                self.orders[alpaca_id] = order
+
+            alpaca_status = (alpaca_order.get("status") or "accepted").upper()
+            filled_qty = min(order.quantity, int(float(alpaca_order.get("filled_qty") or 0)))
+            fill_price = float(alpaca_order.get("filled_avg_price") or order.limit_price or current_ask or 0.0)
+
+            if alpaca_status in ("ACCEPTED", "PENDING_NEW", "NEW", "HELD"):
+                order.transition_to(OrderState.ACKNOWLEDGED, f"Alpaca Order Queued ({alpaca_status})")
+            elif alpaca_status == "PARTIALLY_FILLED" and filled_qty > 0:
+                order.transition_to(OrderState.ACKNOWLEDGED, "Alpaca broker ACK")
+                order.transition_to(OrderState.PARTIALLY_FILLED, f"Partial fill {filled_qty}/{order.quantity}")
+                fill_uid = f"{order.order_id}:partial:{filled_qty}"
+                if fill_uid not in self._processed_fill_ids:
+                    self._processed_fill_ids.add(fill_uid)
+                    order.filled_quantity = filled_qty
+                    order.filled_avg_price = fill_price
+                    fill = FillResult(
+                        order_id=order.order_id,
+                        symbol=order.symbol,
+                        action=order.action,
+                        filled_qty=filled_qty,
+                        fill_price=fill_price,
+                        commission=0.0,
+                        slippage_bps=0.0,
+                        is_complete=False,
+                        timestamp_utc=datetime.now(timezone.utc).isoformat()
+                    )
                     self._update_position(fill)
-            except Exception as e:
-                print(f"[PaperPortfolio] Fill simulator exception: {e}")
+            elif alpaca_status == "FILLED" and filled_qty > 0:
+                order.transition_to(OrderState.ACKNOWLEDGED, "Alpaca broker ACK")
+                order.transition_to(OrderState.FILLED, "Filled on Alpaca Exchange")
+                fill_uid = f"{order.order_id}:filled:{filled_qty}"
+                if fill_uid not in self._processed_fill_ids:
+                    self._processed_fill_ids.add(fill_uid)
+                    order.filled_quantity = filled_qty
+                    order.filled_avg_price = fill_price
+                    fill = FillResult(
+                        order_id=order.order_id,
+                        symbol=order.symbol,
+                        action=order.action,
+                        filled_qty=filled_qty,
+                        fill_price=fill_price,
+                        commission=0.0,
+                        slippage_bps=0.0,
+                        is_complete=True,
+                        timestamp_utc=datetime.now(timezone.utc).isoformat()
+                    )
+                    self._update_position(fill)
+            elif alpaca_status in ("REJECTED", "CANCELED", "EXPIRED"):
+                order.transition_to(OrderState.REJECTED if alpaca_status == "REJECTED" else OrderState.CANCELED, f"Alpaca status: {alpaca_status}")
+            else:
+                order.transition_to(OrderState.ACKNOWLEDGED, f"Alpaca Order ({alpaca_status})")
+        else:
+            # Mode B: OFFLINE_SIMULATION — isolated local simulator only
+            fill = self.fill_sim.simulate_fill(order, current_bid, current_ask)
+            if fill:
+                self._update_position(fill)
 
         # 3. Record in persistent history
         action_val = order.action.value if hasattr(order.action, "value") else str(order.action)
