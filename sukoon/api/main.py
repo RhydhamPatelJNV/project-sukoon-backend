@@ -28,7 +28,7 @@ from sukoon.core.clock import USMarketCalendar
 from sukoon.core.events import EventEnvelope, EventType
 from sukoon.core.ledger import EventLedger
 from sukoon.cortex.catalog import get_specialist, list_all_specialists
-from sukoon.cortex.runtime import CortexRuntime
+from sukoon.cortex.runtime import CortexRuntime, CortexRuntimeError
 from sukoon.cortex.specialist_monitor import SpecialistMonitor
 from sukoon.data.symbols import SymbolMaster
 from sukoon.data.quality import DataQualityEngine
@@ -292,14 +292,14 @@ def get_system_state(_auth: str = Depends(require_operator_auth)) -> Dict[str, A
 def get_system_readiness() -> Dict[str, Any]:
     res = readiness_gate.evaluate().to_dict()
     active_syms = symbol_master.list_active_symbols()
-    groq_key = os.getenv("GROQ_API_KEY", "").strip()
-    groq_ready = bool(groq_key and not groq_key.startswith("change-me"))
+    cortex_info = cortex_runtime.check_connectivity(force=False)
     res.update({
         "database": "CONNECTED" if res["checks"].get("storage_verification") == "PASS" and res["checks"].get("ledger_recovery") == "PASS" else "ERROR",
         "database_backend": getattr(ledger, "backend_type", "sqlite"),
         "sqlite_ledger_path": getattr(ledger, "db_path", LEDGER_DB_PATH),
         "portfolio_persistence_path": PORTFOLIO_PATH,
-        "groq_cloud_runtime": "CONFIGURED" if groq_ready else "OFFLINE",
+        "groq_cloud_runtime": cortex_info["status"],
+        "cortex": cortex_info,
         "symbol_master": f"READY ({len(active_syms)} symbols)" if active_syms else "EMPTY",
         "guardian_engine": "OPERATIONAL" if not guardian.kill_switch.is_active else "KILL_SWITCH_ENGAGED",
         "kill_switch_active": guardian.kill_switch.is_active,
@@ -328,22 +328,10 @@ def get_system_resources() -> Dict[str, Any]:
     # Real cloud container allocation (Render free tier: 512 MB ceiling)
     cloud_ceiling_mb = int(os.getenv("SUKOON_RAM_CEILING_MB", "512"))
     
-    # Check model inference health (Groq Cloud or local llama-server)
-    groq_key = os.getenv("GROQ_API_KEY", "")
-    llama_status = "OFFLINE"
-    active_model = "Qwen2.5-7B-Instruct-Q4_K_M.gguf"
-    if groq_key and not groq_key.startswith("change-me"):
-        llama_status = "ONLINE_READY"
-        active_model = os.getenv("GROQ_MODEL_ID", "qwen/qwen3.8-27b (Groq Cloud)")
-    else:
-        llama_endpoint = os.getenv("LLAMA_CPP_ENDPOINT", "http://127.0.0.1:8088/v1")
-        health_url = llama_endpoint.replace("/v1", "").rstrip("/") + "/health"
-        try:
-            resp = httpx.get(health_url, timeout=3.0)
-            if resp.status_code == 200:
-                llama_status = "ONLINE_READY"
-        except Exception:
-            llama_status = "OFFLINE"
+    # Check model inference health via CortexRuntime (real auth/reachability, cached 30s)
+    cortex_info = cortex_runtime.check_connectivity(force=False)
+    llama_status = "ONLINE_READY" if cortex_info["connected"] else cortex_info["status"]
+    active_model = cortex_info["model_id"]
 
     try:
         disk_info = psutil.disk_usage(BACKEND_ROOT)
@@ -364,7 +352,8 @@ def get_system_resources() -> Dict[str, Any]:
         "sqlite_ledger_bytes": os.path.getsize(LEDGER_DB_PATH) if os.path.exists(LEDGER_DB_PATH) else 0,
         "llama_concurrency_slots": 1,
         "active_model_id": active_model,
-        "llama_server_status": llama_status
+        "llama_server_status": llama_status,
+        "cortex": cortex_info,
     }
 
 # ==========================================
@@ -379,48 +368,26 @@ class CortexChatRequest(BaseModel):
     max_tokens: Optional[int] = Field(default=120, ge=1, le=250)
     temperature: Optional[float] = Field(default=0.2, ge=0.0, le=1.0)
 
+@app.get("/api/v1/cortex/status")
+def get_cortex_status(
+    refresh: bool = Query(False),
+    _auth: str = Depends(require_operator_auth),
+) -> Dict[str, Any]:
+    """Returns real Cortex inference provider connectivity and auth status (non-secret)."""
+    return cortex_runtime.check_connectivity(force=refresh)
+
+
 @app.post("/api/v1/cortex/chat")
 def cortex_chat(req: CortexChatRequest, _auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
-    groq_api_key = os.getenv("GROQ_API_KEY", "")
-    if groq_api_key:
-        url = "https://api.groq.com/openai/v1/chat/completions"
-        model_name = os.getenv("GROQ_MODEL_ID", "qwen/qwen3.8-27b")
-        headers = {"Authorization": f"Bearer {groq_api_key}"}
-    else:
-        llama_endpoint = os.getenv("LLAMA_CPP_ENDPOINT", "http://127.0.0.1:8088/v1")
-        url = llama_endpoint.rstrip("/") + "/chat/completions"
-        model_name = "qwen2.5-7b"
-        headers = {}
-
-    bounded_tokens = min(req.max_tokens or 120, 250)
-    payload = {
-        "model": model_name,
-        "messages": [
-            {"role": "system", "content": req.system_prompt},
-            {"role": "user", "content": req.prompt}
-        ],
-        "max_tokens": bounded_tokens,
-        "temperature": req.temperature
-    }
     try:
-        resp = httpx.post(url, json=payload, headers=headers, timeout=30.0)
-        if resp.status_code != 200:
-            raise HTTPException(status_code=502, detail="Inference provider returned an error.")
-        data = resp.json()
-        content = data["choices"][0]["message"]["content"]
-        tokens = data.get("usage", {}).get("total_tokens", 0)
-        return {
-            "status": "SUCCESS",
-            "model_id": model_name,
-            "provider": "Groq Cloud" if groq_api_key else "Local Llama",
-            "prompt": req.prompt,
-            "response": content.strip(),
-            "tokens_used": tokens
-        }
-    except HTTPException:
-        raise
-    except Exception:
-        raise HTTPException(status_code=502, detail="Inference request failed safely.")
+        return cortex_runtime.chat(
+            prompt=req.prompt,
+            system_prompt=req.system_prompt or "You are Project Sukoon Quantitative Risk & Market Specialist. Respond in 1-2 concise sentences.",
+            max_tokens=req.max_tokens or 120,
+            temperature=req.temperature if req.temperature is not None else 0.2,
+        )
+    except CortexRuntimeError as exc:
+        raise HTTPException(status_code=exc.http_status, detail=exc.message)
 
 @app.get("/api/v1/agents")
 def list_agents(group_id: Optional[str] = None, _auth: str = Depends(require_operator_auth)) -> List[Dict[str, Any]]:
