@@ -579,16 +579,73 @@ export const applyFillTransactionally = internalMutation({
       throw new Error("INVALID_FILL_OR_PORTFOLIO_AMOUNTS");
     }
 
-    // Authoritative pre-fill Convex state (never trust caller-supplied totals blindly)
-    const initCashBefore = ps ? parseFixed12(ps.initial_cash) : initCashFixed;
-    const cashBefore = ps ? parseFixed12(ps.cash) : initCashFixed;
-    const feesBefore = ps ? parseFixed12(ps.total_fees) : 0n;
-    const realizedBefore = ps ? parseFixed12(ps.realized_pnl) : 0n;
+    // Authoritative pre-fill Convex state (never trust caller-supplied totals blindly).
+    // If portfolio_state is an uninitialized placeholder created by upsertOrderIntent (all zeros),
+    // treat initial_cash/cash as initializing from initCashFixed.
+    const psUninitialized =
+      !ps ||
+      (parseFixed12(ps.initial_cash) === 0n &&
+        parseFixed12(ps.cash) === 0n &&
+        parseFixed12(ps.total_fees) === 0n &&
+        parseFixed12(ps.realized_pnl) === 0n);
+    const initCashBefore = psUninitialized ? initCashFixed : parseFixed12(ps!.initial_cash);
+    const cashBefore = psUninitialized ? initCashFixed : parseFixed12(ps!.cash);
+    const feesBefore = psUninitialized ? 0n : parseFixed12(ps!.total_fees);
+    const realizedBefore = psUninitialized ? 0n : parseFixed12(ps!.realized_pnl);
     if (initCashFixed !== initCashBefore) {
       throw new Error(
         `ACCOUNTING_INVARIANT_MISMATCH: initial_cash=${args.portfolio.initial_cash} != authoritative=${formatFixed12(initCashBefore)}`
       );
     }
+
+    if (!args.order_intent) {
+      throw new Error("ORDER_INTENT_REQUIRED: broker fill must bind to a persisted order intent");
+    }
+    const cumQtyFixed = parseFixed12(args.cumulative_qty);
+    if (parseFixed12(args.order_intent.filled_quantity) !== cumQtyFixed) {
+      throw new Error("ORDER_INTENT_FILLED_QTY_MISMATCH");
+    }
+    const existingOrderIntent = await ctx.db
+      .query("order_intents")
+      .withIndex("by_client_order_id", (q) => q.eq("client_order_id", args.order_intent!.client_order_id))
+      .first();
+    if (!existingOrderIntent) {
+      throw new Error(`ORDER_INTENT_MISSING: client_order_id=${args.order_intent.client_order_id}`);
+    }
+    if (existingOrderIntent.symbol !== args.symbol) {
+      throw new Error(
+        `ORDER_INTENT_SYMBOL_MISMATCH: intent=${existingOrderIntent.symbol} fill=${args.symbol}`
+      );
+    }
+    if (existingOrderIntent.action.toUpperCase() !== actionUpper) {
+      throw new Error(
+        `ORDER_INTENT_SIDE_MISMATCH: intent=${existingOrderIntent.action} fill=${args.action}`
+      );
+    }
+    if (
+      (existingOrderIntent.broker_order_id &&
+        args.order_id !== existingOrderIntent.broker_order_id &&
+        args.order_id !== existingOrderIntent.intent_id) ||
+      (args.order_intent.broker_order_id &&
+        existingOrderIntent.broker_order_id &&
+        args.order_intent.broker_order_id !== existingOrderIntent.broker_order_id)
+    ) {
+      throw new Error(
+        `ORDER_INTENT_ORDER_ID_MISMATCH: fill_order_id=${args.order_id} intent_broker_order_id=${existingOrderIntent.broker_order_id}`
+      );
+    }
+    const orderedQtyFixed = parseFixed12(existingOrderIntent.quantity);
+    if (cumQtyFixed > orderedQtyFixed) {
+      throw new Error(
+        `ORDER_INTENT_OVERFILL: cumulative_qty=${args.cumulative_qty} > ordered_qty=${existingOrderIntent.quantity}`
+      );
+    }
+    validateOrderLifecycleTransition(
+      existingOrderIntent.lifecycle_state,
+      args.order_intent.lifecycle_state,
+      existingOrderIntent.filled_quantity,
+      args.order_intent.filled_quantity
+    );
 
     const grossNotional = mulFixed12Round12(deltaFixed, incPriceFixed);
     const expectedFeesAfter = round4Fixed12(feesBefore + feeFixed);
@@ -610,30 +667,55 @@ export const applyFillTransactionally = internalMutation({
       ) {
         throw new Error("BUY fifo_insert symbol, remaining_qty, or unit_cost invalid");
       }
+      const existingLot = await ctx.db
+        .query("fifo_lots")
+        .withIndex("by_lot_id", (q) => q.eq("lot_id", ins.lot_id))
+        .first();
+      if (existingLot) {
+        throw new Error(`FIFO_DUPLICATE_LOT_ID: lot_id=${ins.lot_id}`);
+      }
       expectedCashAfter = round4Fixed12(cashBefore - grossNotional - feeFixed);
       expectedRealizedAfter = round4Fixed12(realizedBefore);
     } else if (actionUpper === "SELL") {
       if (fifoInserts.length !== 0) {
         throw new Error("SELL fill cannot include fifo_inserts");
       }
+      const symbolLots: any[] = [];
+      let lotCursor: string | null = null;
+      while (true) {
+        const lotPage: any = await ctx.db
+          .query("fifo_lots")
+          .withIndex("by_symbol", (q) => q.eq("symbol", args.symbol))
+          .order("asc")
+          .paginate({ numItems: 200, cursor: lotCursor });
+        symbolLots.push(...lotPage.page);
+        if (lotPage.isDone) break;
+        lotCursor = lotPage.continueCursor;
+      }
+      const canonicalLots = [...symbolLots].sort((a, b) => {
+        if (a.acquired_at_utc < b.acquired_at_utc) return -1;
+        if (a.acquired_at_utc > b.acquired_at_utc) return 1;
+        return a.lot_id < b.lot_id ? -1 : a.lot_id > b.lot_id ? 1 : 0;
+      });
+      if (fifoUpdates.length > canonicalLots.length) {
+        throw new Error("FIFO_ORDER_VIOLATION: more lot updates than open lots");
+      }
       const seenLotIds = new Set<string>();
       let totalConsumed = 0n;
       let realizedDelta = -feeFixed;
-      for (const upd of fifoUpdates) {
+      for (let i = 0; i < fifoUpdates.length; i++) {
+        const upd = fifoUpdates[i];
+        const expectedCanonicalLot = canonicalLots[i];
         if (seenLotIds.has(upd.lot_id)) {
           throw new Error(`FIFO_DUPLICATE_LOT_ID: lot_id=${upd.lot_id}`);
         }
         seenLotIds.add(upd.lot_id);
-        const lot = await ctx.db
-          .query("fifo_lots")
-          .withIndex("by_lot_id", (q) => q.eq("lot_id", upd.lot_id))
-          .first();
-        if (!lot) {
-          throw new Error(`FIFO_LOT_MISSING: lot_id=${upd.lot_id}`);
+        if (upd.lot_id !== expectedCanonicalLot.lot_id) {
+          throw new Error(
+            `FIFO_ORDER_VIOLATION: expected oldest lot_id=${expectedCanonicalLot.lot_id}, got=${upd.lot_id}`
+          );
         }
-        if (lot.symbol !== args.symbol) {
-          throw new Error(`FIFO_SYMBOL_MISMATCH: lot_id=${upd.lot_id} symbol=${lot.symbol}`);
-        }
+        const lot = expectedCanonicalLot;
         const lotRemaining = parseFixed12(lot.remaining_qty);
         const expectedRemaining = parseFixed12(upd.expected_remaining_qty);
         if (lotRemaining !== expectedRemaining) {
@@ -643,10 +725,16 @@ export const applyFillTransactionally = internalMutation({
         if (consumed <= 0n || consumed > lotRemaining) {
           throw new Error(`FIFO_INVALID_CONSUMPTION: lot_id=${upd.lot_id}`);
         }
+        const newRemaining = lotRemaining - consumed;
+        if (i < fifoUpdates.length - 1 && newRemaining !== 0n) {
+          throw new Error(
+            `FIFO_ORDER_VIOLATION: lot_id=${upd.lot_id} must be fully consumed before newer lots`
+          );
+        }
         const unitCostFixed = parseFixed12(lot.unit_cost);
         realizedDelta += mulFixed12Round12(consumed, incPriceFixed - unitCostFixed);
         totalConsumed += consumed;
-        plannedLotOps.push({ docId: lot._id, newRemaining: lotRemaining - consumed });
+        plannedLotOps.push({ docId: lot._id, newRemaining });
       }
       if (totalConsumed !== deltaFixed) {
         throw new Error(
@@ -670,25 +758,6 @@ export const applyFillTransactionally = internalMutation({
       throw new Error(
         `ACCOUNTING_INVARIANT_MISMATCH: caller=(cash=${args.portfolio.cash},fees=${args.portfolio.total_fees},pnl=${args.portfolio.realized_pnl}) != authoritative=(cash=${formatFixed12(expectedCashAfter)},fees=${formatFixed12(expectedFeesAfter)},pnl=${formatFixed12(expectedRealizedAfter)})`
       );
-    }
-
-    let existingOrderIntent: any = null;
-    if (args.order_intent) {
-      if (parseFixed12(args.order_intent.filled_quantity) !== parseFixed12(args.cumulative_qty)) {
-        throw new Error("ORDER_INTENT_FILLED_QTY_MISMATCH");
-      }
-      existingOrderIntent = await ctx.db
-        .query("order_intents")
-        .withIndex("by_client_order_id", (q) => q.eq("client_order_id", args.order_intent!.client_order_id))
-        .first();
-      if (existingOrderIntent) {
-        validateOrderLifecycleTransition(
-          existingOrderIntent.lifecycle_state,
-          args.order_intent.lifecycle_state,
-          existingOrderIntent.filled_quantity,
-          args.order_intent.filled_quantity
-        );
-      }
     }
 
     // ── Phase B: Atomic writes (all Phase A checks passed) ───────────────────

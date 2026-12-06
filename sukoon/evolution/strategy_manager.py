@@ -1530,10 +1530,12 @@ class StrategyEvolutionManager:
         qualified = len(failed_gates) == 0
         decision = "PASS" if qualified else "FAIL"
         now_str = datetime.now(timezone.utc).isoformat()
-        qual_id = f"qual-{hashlib.sha256(f'{strategy_id}|{strat.version}|{param_hash}|{exp_id}|{bt_cfg_hash}|{resolved_code_version}|{decision}'.encode()).hexdigest()[:12]}"
+        attempt_id = f"att-{uuid.uuid4().hex[:12]}"
+        qual_id = f"qual-{hashlib.sha256(f'{strategy_id}|{strat.version}|{param_hash}|{exp_id}|{bt_cfg_hash}|{resolved_code_version}|{attempt_id}'.encode()).hexdigest()[:12]}"
 
         record = {
             "qualification_id": qual_id,
+            "attempt_id": attempt_id,
             "strategy_id": strategy_id,
             "strategy_version": strat.version,
             "factor_type": strat.factor_type.value,
@@ -1575,7 +1577,7 @@ class StrategyEvolutionManager:
                         decision=decision,
                         payload_json=json.dumps(record, sort_keys=True),
                         evaluated_at_utc=now_str,
-                        attempt_id=f"att-{uuid.uuid4().hex[:12]}",
+                        attempt_id=attempt_id,
                         holdout_key=holdout_key if (holdout_key and not holdout_pre_blocked) else None,
                         reservation_id=holdout_reservation_id if (holdout_key and not holdout_pre_blocked) else None,
                         dataset_manifest_id=dataset_manifest_id if (holdout_key and not holdout_pre_blocked) else None,

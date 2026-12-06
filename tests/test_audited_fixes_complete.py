@@ -949,13 +949,35 @@ class TestAuditedFixesComplete(unittest.TestCase):
             returns_series=base,
         )
         self.assertEqual(dsr_iid.dependence_estimator, "iid_unadjusted")
-        self.assertEqual(dsr_hac.dependence_estimator, "newey_west_bartlett")
+        self.assertEqual(dsr_hac.dependence_estimator, "newey_west_bartlett_n_eff_approx")
+        self.assertIn("N_eff", dsr_hac.dependence_approximation_note)
         self.assertEqual(dsr_hac.status, "EVALUATED")
         self.assertLess(dsr_hac.effective_sample_length, 60)
         self.assertLess(dsr_hac.deflated_sharpe_p_value, dsr_iid.deflated_sharpe_p_value)
 
-        # Too short, constant, or non-finite returns_series fails closed
-        for bad_series in [[0.01] * 5, [0.0] * 20, [0.01, float("nan")] * 10]:
+        # Synthetic AR(1) (phi=0.7) and block-bootstrap dependence validation
+        import random
+        rng = random.Random(42)
+        ar1 = [0.001]
+        for _ in range(119):
+            ar1.append(0.7 * ar1[-1] + rng.gauss(0.0005, 0.005))
+        dsr_ar1 = ValidationEngine.calculate_deflated_sharpe(
+            observed_sharpe=1.8, trials_count=10, sample_length=len(ar1), returns_series=ar1
+        )
+        self.assertEqual(dsr_ar1.status, "EVALUATED")
+        self.assertLess(dsr_ar1.effective_sample_length, len(ar1))
+
+        # Block-bootstrap preserves within-block autocorrelation vs i.i.d. shuffled series
+        blocks = [ar1[i : i + 10] for i in range(0, len(ar1), 10)]
+        boot_series = [x for idx in [0, 3, 7, 2, 9, 1, 5, 11, 4, 8, 6, 10] for x in blocks[idx]]
+        dsr_boot = ValidationEngine.calculate_deflated_sharpe(
+            observed_sharpe=1.8, trials_count=10, sample_length=len(boot_series), returns_series=boot_series
+        )
+        self.assertEqual(dsr_boot.status, "EVALUATED")
+        self.assertLess(dsr_boot.effective_sample_length, len(boot_series))
+
+        # Too short, constant, non-finite, or impossible <= -100% returns_series fails closed
+        for bad_series in [[0.01] * 5, [0.0] * 20, [0.01, float("nan")] * 10, [0.01] * 19 + [-1.0]]:
             bad_dsr = ValidationEngine.calculate_deflated_sharpe(
                 observed_sharpe=1.8,
                 trials_count=10,

@@ -90,28 +90,48 @@ export const reserveHoldout = internalMutation({
       lockCursor = lockPage.continueCursor;
     }
 
-    // Also check any legacy pre-lock consumed_holdouts rows without holdout_active_locks
-    const priorLegacy = await ctx.db
-      .query("consumed_holdouts")
-      .withIndex("by_strategy_start", (q) => q.eq("strategy_id", args.strategy_id))
-      .take(HOLDOUT_HISTORY_LIMIT + 1);
-    for (const row of priorLegacy) {
-      if (row.state === "ABORTED" || row.state === "RESERVED" || row.state === "CONSUMED") continue;
+    // Paginate ALL legacy/audit consumed_holdouts rows for this strategy (no bounded .take() truncation)
+    const legacyRows: any[] = [];
+    const abortedReservationIds = new Set<string>();
+    let legacyCursor: string | null = null;
+    while (true) {
+      const legacyPage: any = await ctx.db
+        .query("consumed_holdouts")
+        .withIndex("by_strategy_start", (q) => q.eq("strategy_id", args.strategy_id))
+        .order("asc")
+        .paginate({ numItems: 200, cursor: legacyCursor });
+      for (const row of legacyPage.page) {
+        if (row.state === "ABORTED" && row.reservation_id) {
+          abortedReservationIds.add(row.reservation_id);
+        }
+        legacyRows.push(row);
+      }
+      if (legacyPage.isDone) break;
+      legacyCursor = legacyPage.continueCursor;
+    }
+    for (const row of legacyRows) {
+      if (row.state === "ABORTED") continue;
+      if (row.reservation_id && abortedReservationIds.has(row.reservation_id)) continue;
       if (row.holdout_key === args.holdout_key) {
         return { reserved: false, conflict: true, reason: "HOLD_OUT_KEY_ALREADY_CONSUMED" };
       }
-      if (row.start_epoch_ms !== undefined && row.end_epoch_ms !== undefined) {
-        const existingEmbargo = row.embargo_ms ?? 0;
-        const overlaps =
-          row.start_epoch_ms <= args.end_epoch_ms + args.embargo_ms &&
-          args.start_epoch_ms <= row.end_epoch_ms + existingEmbargo;
-        if (overlaps) {
-          return {
-            reserved: false,
-            conflict: true,
-            reason: `HOLDOUT_WINDOW_OVERLAP: overlaps existing holdout ${row.holdout_key}`,
-          };
-        }
+      if (row.start_epoch_ms === undefined || row.end_epoch_ms === undefined) {
+        return {
+          reserved: false,
+          conflict: true,
+          reason: `LEGACY_HOLDOUT_INCOMPLETE_METADATA: holdout_key=${row.holdout_key}`,
+        };
+      }
+      const existingEmbargo = row.embargo_ms ?? 0;
+      const overlaps =
+        row.start_epoch_ms <= args.end_epoch_ms + args.embargo_ms &&
+        args.start_epoch_ms <= row.end_epoch_ms + existingEmbargo;
+      if (overlaps) {
+        return {
+          reserved: false,
+          conflict: true,
+          reason: `HOLDOUT_WINDOW_OVERLAP: overlaps existing holdout ${row.holdout_key}`,
+        };
       }
     }
 
@@ -251,109 +271,206 @@ export const saveQualificationAndConsumeHoldout = internalMutation({
     end_epoch_ms: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
+    // Reject conflicting reuse of qualification_id or attempt_id; allow exact idempotent retries.
+    const existingQual = await ctx.db
+      .query("qualification_records")
+      .withIndex("by_qualification_id", (q) => q.eq("qualification_id", args.qualification_id))
+      .first();
+    if (existingQual) {
+      const sameIdentity =
+        existingQual.attempt_id === args.attempt_id &&
+        existingQual.strategy_id === args.strategy_id &&
+        existingQual.strategy_version === args.strategy_version &&
+        existingQual.parameter_hash === args.parameter_hash &&
+        existingQual.experiment_id === args.experiment_id &&
+        existingQual.backtest_config_hash === args.backtest_config_hash &&
+        existingQual.code_version === args.code_version;
+      if (!sameIdentity) {
+        return {
+          ok: false,
+          holdout_conflict: true,
+          conflict: true,
+          reason: "QUALIFICATION_ID_CONFLICT",
+        };
+      }
+      let existingConflictReason: string | null = null;
+      try {
+        const p = JSON.parse(existingQual.payload_json || "{}");
+        if (typeof p.holdout_conflict_reason === "string" && p.holdout_conflict_reason) {
+          existingConflictReason = p.holdout_conflict_reason;
+        }
+      } catch {
+        existingConflictReason = null;
+      }
+      if (existingConflictReason && existingQual.decision === "FAIL") {
+        return {
+          ok: false,
+          holdout_conflict: true,
+          reason: existingConflictReason,
+          idempotent_retry: true,
+          qualification_persisted: true,
+          recorded_decision: "FAIL",
+        };
+      }
+      if (existingQual.decision !== args.decision || existingQual.payload_json !== args.payload_json) {
+        return {
+          ok: false,
+          holdout_conflict: true,
+          conflict: true,
+          reason: "HOLDOUT_RETRY_PAYLOAD_MISMATCH",
+        };
+      }
+      return {
+        ok: true,
+        holdout_conflict: false,
+        idempotent_retry: true,
+      };
+    }
+
+    if (!args.attempt_id || !args.attempt_id.trim()) {
+      return {
+        ok: false,
+        holdout_conflict: true,
+        conflict: true,
+        reason: "QUALIFICATION_ATTEMPT_ID_REQUIRED",
+      };
+    }
+    const existingAttempt = await ctx.db
+      .query("qualification_records")
+      .withIndex("by_attempt_id", (q) => q.eq("attempt_id", args.attempt_id))
+      .first();
+    if (existingAttempt) {
+      return {
+        ok: false,
+        holdout_conflict: true,
+        conflict: true,
+        reason: "ATTEMPT_ID_CONFLICT",
+      };
+    }
+
+    let holdoutConflictReason: string | null = null;
+    let lockToConsume: any = null;
+
     if (args.holdout_key) {
       if (!args.reservation_id) {
-        return {
-          ok: false,
-          holdout_conflict: true,
-          reason: "HOLDOUT_RESERVATION_ID_REQUIRED",
-        };
-      }
-      const lock = await ctx.db
-        .query("holdout_active_locks")
-        .withIndex("by_holdout_key", (q) => q.eq("holdout_key", args.holdout_key!))
-        .first();
-      if (!lock) {
-        return {
-          ok: false,
-          holdout_conflict: true,
-          reason: "HOLDOUT_NOT_RESERVED",
-        };
-      }
-      if (lock.reservation_id !== args.reservation_id) {
-        return {
-          ok: false,
-          holdout_conflict: true,
-          reason: "HOLDOUT_RESERVATION_MISMATCH",
-        };
-      }
-      if (
-        lock.strategy_id !== args.strategy_id ||
-        lock.strategy_version !== args.strategy_version ||
-        lock.parameter_hash !== args.parameter_hash ||
-        (args.dataset_manifest_id !== undefined && lock.dataset_manifest_id !== args.dataset_manifest_id) ||
-        (args.start_epoch_ms !== undefined && lock.start_epoch_ms !== args.start_epoch_ms) ||
-        (args.end_epoch_ms !== undefined && lock.end_epoch_ms !== args.end_epoch_ms)
+        holdoutConflictReason = "HOLDOUT_RESERVATION_ID_REQUIRED";
+      } else if (!args.dataset_manifest_id) {
+        holdoutConflictReason = "HOLDOUT_DATASET_MANIFEST_REQUIRED";
+      } else if (
+        typeof args.start_epoch_ms !== "number" ||
+        !Number.isFinite(args.start_epoch_ms) ||
+        typeof args.end_epoch_ms !== "number" ||
+        !Number.isFinite(args.end_epoch_ms)
       ) {
-        return {
-          ok: false,
-          holdout_conflict: true,
-          reason: "HOLDOUT_IDENTITY_MISMATCH",
-        };
-      }
-
-      // Verify payload_json matches the exact reservation/qualification identity server-side
-      let parsedPayload: Record<string, any> | null = null;
-      try {
-        parsedPayload = JSON.parse(args.payload_json || "{}");
-      } catch {
-        parsedPayload = null;
-      }
-      if (
-        !parsedPayload ||
-        (parsedPayload.strategy_id !== undefined && parsedPayload.strategy_id !== args.strategy_id) ||
-        (parsedPayload.strategy_version !== undefined && parsedPayload.strategy_version !== args.strategy_version) ||
-        (parsedPayload.parameter_hash !== undefined && parsedPayload.parameter_hash !== args.parameter_hash) ||
-        (parsedPayload.qualification_id !== undefined && parsedPayload.qualification_id !== args.qualification_id) ||
-        (parsedPayload.backtest_config_hash !== undefined && parsedPayload.backtest_config_hash !== args.backtest_config_hash) ||
-        (parsedPayload.code_version !== undefined && parsedPayload.code_version !== args.code_version) ||
-        (parsedPayload.dataset_manifest_id !== undefined && parsedPayload.dataset_manifest_id !== lock.dataset_manifest_id)
-      ) {
-        return {
-          ok: false,
-          holdout_conflict: true,
-          reason: "HOLDOUT_PAYLOAD_IDENTITY_MISMATCH",
-        };
-      }
-
-      if (lock.state === "CONSUMED") {
-        const existingQual = await ctx.db
-          .query("qualification_records")
-          .withIndex("by_qualification_id", (q) => q.eq("qualification_id", args.qualification_id))
+        holdoutConflictReason = "HOLDOUT_WINDOW_REQUIRED";
+      } else if (args.end_epoch_ms <= args.start_epoch_ms) {
+        holdoutConflictReason = "HOLDOUT_INVALID_WINDOW";
+      } else {
+        const lock = await ctx.db
+          .query("holdout_active_locks")
+          .withIndex("by_holdout_key", (q) => q.eq("holdout_key", args.holdout_key!))
           .first();
-        const identityMatches =
-          lock.qualification_id === args.qualification_id &&
-          existingQual !== null &&
-          existingQual.strategy_id === args.strategy_id &&
-          existingQual.strategy_version === args.strategy_version &&
-          existingQual.parameter_hash === args.parameter_hash &&
-          existingQual.experiment_id === args.experiment_id &&
-          existingQual.backtest_config_hash === args.backtest_config_hash &&
-          existingQual.code_version === args.code_version &&
-          existingQual.decision === args.decision &&
-          existingQual.payload_json === args.payload_json;
-        if (!identityMatches) {
-          return {
-            ok: false,
-            holdout_conflict: true,
-            reason: "HOLDOUT_RETRY_PAYLOAD_MISMATCH",
-          };
+        if (!lock) {
+          holdoutConflictReason = "HOLDOUT_NOT_RESERVED";
+        } else if (lock.reservation_id !== args.reservation_id) {
+          holdoutConflictReason = "HOLDOUT_RESERVATION_MISMATCH";
+        } else if (
+          lock.strategy_id !== args.strategy_id ||
+          lock.strategy_version !== args.strategy_version ||
+          lock.parameter_hash !== args.parameter_hash ||
+          lock.dataset_manifest_id !== args.dataset_manifest_id ||
+          lock.start_epoch_ms !== args.start_epoch_ms ||
+          lock.end_epoch_ms !== args.end_epoch_ms
+        ) {
+          holdoutConflictReason = "HOLDOUT_IDENTITY_MISMATCH";
+        } else if (lock.attempt_id !== undefined && lock.attempt_id !== args.attempt_id) {
+          holdoutConflictReason = "HOLDOUT_ATTEMPT_MISMATCH";
+        } else {
+          // Require payload_json to contain all corresponding identity fields with exact equality
+          let parsedPayload: Record<string, any> | null = null;
+          try {
+            parsedPayload = JSON.parse(args.payload_json || "{}");
+          } catch {
+            parsedPayload = null;
+          }
+          const payloadValid =
+            parsedPayload !== null &&
+            typeof parsedPayload === "object" &&
+            !Array.isArray(parsedPayload) &&
+            parsedPayload.strategy_id === args.strategy_id &&
+            parsedPayload.strategy_version === args.strategy_version &&
+            parsedPayload.parameter_hash === args.parameter_hash &&
+            parsedPayload.qualification_id === args.qualification_id &&
+            parsedPayload.backtest_config_hash === args.backtest_config_hash &&
+            parsedPayload.code_version === args.code_version &&
+            parsedPayload.dataset_manifest_id === args.dataset_manifest_id &&
+            (parsedPayload.attempt_id === undefined || parsedPayload.attempt_id === args.attempt_id);
+          if (!payloadValid) {
+            holdoutConflictReason = "HOLDOUT_PAYLOAD_IDENTITY_MISMATCH";
+          } else if (lock.state !== "RESERVED") {
+            holdoutConflictReason =
+              lock.state === "CONSUMED" ? "HOLDOUT_ALREADY_CONSUMED" : `HOLDOUT_INVALID_STATE:${lock.state}`;
+          } else {
+            lockToConsume = lock;
+          }
         }
-        return {
-          ok: true,
-          holdout_conflict: false,
-          idempotent_retry: true,
-        };
       }
-      if (lock.state !== "RESERVED") {
-        return {
-          ok: false,
-          holdout_conflict: true,
-          reason: `HOLDOUT_INVALID_STATE:${lock.state}`,
-        };
-      }
+    }
 
-      await ctx.db.patch(lock._id, {
+    if (holdoutConflictReason !== null) {
+      // Persist the failed qualification attempt without touching or consuming the holdout lock!
+      let failPayloadObj: Record<string, any> = {};
+      try {
+        const parsed = JSON.parse(args.payload_json || "{}");
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          failPayloadObj = parsed;
+        }
+      } catch {
+        failPayloadObj = {};
+      }
+      const existingFailedGates = Array.isArray(failPayloadObj.failed_gates) ? [...failPayloadObj.failed_gates] : [];
+      if (!existingFailedGates.includes(holdoutConflictReason)) {
+        existingFailedGates.push(holdoutConflictReason);
+      }
+      failPayloadObj.qualified = false;
+      failPayloadObj.decision = "FAIL";
+      failPayloadObj.failed_gates = existingFailedGates;
+      failPayloadObj.holdout_conflict_reason = holdoutConflictReason;
+      const failPayloadJson = JSON.stringify(failPayloadObj);
+
+      await ctx.db.insert("qualification_records", {
+        qualification_id: args.qualification_id,
+        attempt_id: args.attempt_id,
+        strategy_id: args.strategy_id,
+        strategy_version: args.strategy_version,
+        parameter_hash: args.parameter_hash,
+        experiment_id: args.experiment_id,
+        backtest_config_hash: args.backtest_config_hash,
+        code_version: args.code_version,
+        decision: "FAIL",
+        payload_json: failPayloadJson,
+        evaluated_at_utc: args.evaluated_at_utc,
+      });
+      await ctx.db.insert("evaluation_attempts", {
+        attempt_id: args.attempt_id,
+        experiment_id: args.experiment_id,
+        strategy_id: args.strategy_id,
+        strategy_version: args.strategy_version,
+        outcome: "FAIL",
+        payload_json: failPayloadJson,
+        created_at_utc: args.evaluated_at_utc,
+      });
+      return {
+        ok: false,
+        holdout_conflict: true,
+        reason: holdoutConflictReason,
+        qualification_persisted: true,
+        recorded_decision: "FAIL",
+      };
+    }
+
+    if (lockToConsume && args.holdout_key && args.reservation_id) {
+      await ctx.db.patch(lockToConsume._id, {
         state: "CONSUMED",
         qualification_id: args.qualification_id,
         attempt_id: args.attempt_id,
@@ -363,26 +480,22 @@ export const saveQualificationAndConsumeHoldout = internalMutation({
       await ctx.db.insert("consumed_holdouts", {
         holdout_key: args.holdout_key,
         reservation_id: args.reservation_id,
-        strategy_id: lock.strategy_id,
-        strategy_version: lock.strategy_version,
-        parameter_hash: lock.parameter_hash,
-        dataset_manifest_id: lock.dataset_manifest_id,
-        start_epoch_ms: lock.start_epoch_ms,
-        end_epoch_ms: lock.end_epoch_ms,
-        embargo_ms: lock.embargo_ms,
+        strategy_id: lockToConsume.strategy_id,
+        strategy_version: lockToConsume.strategy_version,
+        parameter_hash: lockToConsume.parameter_hash,
+        dataset_manifest_id: lockToConsume.dataset_manifest_id,
+        start_epoch_ms: lockToConsume.start_epoch_ms,
+        end_epoch_ms: lockToConsume.end_epoch_ms,
+        embargo_ms: lockToConsume.embargo_ms,
         state: "CONSUMED",
         qualification_id: args.qualification_id,
-        reserved_at_utc: lock.updated_at_utc,
+        reserved_at_utc: lockToConsume.updated_at_utc,
         finalized_at_utc: args.evaluated_at_utc,
         consumed_at_utc: args.evaluated_at_utc,
       });
     }
 
-    const qRow = await ctx.db
-      .query("qualification_records")
-      .withIndex("by_qualification_id", (q) => q.eq("qualification_id", args.qualification_id))
-      .first();
-    const qualDoc = {
+    await ctx.db.insert("qualification_records", {
       qualification_id: args.qualification_id,
       attempt_id: args.attempt_id,
       strategy_id: args.strategy_id,
@@ -394,12 +507,7 @@ export const saveQualificationAndConsumeHoldout = internalMutation({
       decision: args.decision,
       payload_json: args.payload_json,
       evaluated_at_utc: args.evaluated_at_utc,
-    };
-    if (qRow) {
-      await ctx.db.patch(qRow._id, qualDoc);
-    } else {
-      await ctx.db.insert("qualification_records", qualDoc);
-    }
+    });
     await ctx.db.insert("evaluation_attempts", {
       attempt_id: args.attempt_id,
       experiment_id: args.experiment_id,

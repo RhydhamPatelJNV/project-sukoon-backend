@@ -191,6 +191,7 @@ export default defineSchema({
     evaluated_at_utc: v.string(),
   })
     .index("by_qualification_id", ["qualification_id"])
+    .index("by_attempt_id", ["attempt_id"])
     .index("by_strategy_id", ["strategy_id"])
     .index("by_identity", ["strategy_id", "strategy_version", "parameter_hash", "code_version"]),
 

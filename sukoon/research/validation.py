@@ -55,6 +55,7 @@ class DeflatedSharpeResult:
     is_statistically_significant: bool  # p_value >= 0.95
     effective_sample_length: Optional[int] = None
     dependence_estimator: str = "iid_unadjusted"
+    dependence_approximation_note: str = ""
     status: str = "EVALUATED"
     reason: str = ""
 
@@ -128,9 +129,11 @@ class ValidationEngine:
         in which case effective independent trials are computed via eigenvalue participation ratio.
 
         Serial-dependence handling:
-        - When `returns_series` is supplied, estimates effective sample size N_eff using a
-          Newey-West / Bartlett kernel autocorrelation adjustment:
-            N_eff = N / (1 + 2 * sum_{k=1}^L (1 - k/(L+1)) * rho_k), L = min(max(1, round(N^(1/3))), N - 2).
+        - When `returns_series` is supplied, computes an effective-sample-size approximation (N_eff)
+          using a Bartlett / Newey-West kernel over return autocorrelations:
+            N_eff = N / (1 + 2 * sum_{k=1}^L (1 - k/(L+1)) * rho_k), L = min(max(1, round(N^(1/3))), N - 2),
+          and substitutes N_eff into the standard Sharpe standard-error formula. This is an
+          effective-sample-size approximation, not a full HAC variance of the Sharpe influence series.
           Fails closed (`status="INSUFFICIENT_EVIDENCE"`, `is_statistically_significant=False`) if
           N < 10, returns contain non-finite or <= -1.0 values, variance <= 1e-12, or N_eff cannot
           be reliably estimated (non-finite or <= 1). Never silently falls back to raw `sample_length`.
@@ -169,6 +172,7 @@ class ValidationEngine:
 
         effective_n = sample_length
         dependence_estimator = "iid_unadjusted"
+        dependence_note = "Assumes i.i.d. returns (no serial-dependence adjustment applied)."
         if returns_series is not None:
             n_raw = len(returns_series)
             if n_raw < 10:
@@ -179,7 +183,8 @@ class ValidationEngine:
                     trials_tested=trials_count,
                     is_statistically_significant=False,
                     effective_sample_length=0,
-                    dependence_estimator="newey_west_bartlett",
+                    dependence_estimator="newey_west_bartlett_n_eff_approx",
+                    dependence_approximation_note="Effective-sample-size (N_eff) approximation via Bartlett/Newey-West return autocorrelation.",
                     status="INSUFFICIENT_EVIDENCE",
                     reason=f"Insufficient returns_series length ({n_raw} < 10) for autocorrelation adjustment",
                 )
@@ -192,7 +197,8 @@ class ValidationEngine:
                     trials_tested=trials_count,
                     is_statistically_significant=False,
                     effective_sample_length=0,
-                    dependence_estimator="newey_west_bartlett",
+                    dependence_estimator="newey_west_bartlett_n_eff_approx",
+                    dependence_approximation_note="Effective-sample-size (N_eff) approximation via Bartlett/Newey-West return autocorrelation.",
                     status="INSUFFICIENT_EVIDENCE",
                     reason="Non-finite or <= -100% return in returns_series",
                 )
@@ -206,7 +212,8 @@ class ValidationEngine:
                     trials_tested=trials_count,
                     is_statistically_significant=False,
                     effective_sample_length=0,
-                    dependence_estimator="newey_west_bartlett",
+                    dependence_estimator="newey_west_bartlett_n_eff_approx",
+                    dependence_approximation_note="Effective-sample-size (N_eff) approximation via Bartlett/Newey-West return autocorrelation.",
                     status="INSUFFICIENT_EVIDENCE",
                     reason="Degenerate zero-variance returns_series",
                 )
@@ -225,7 +232,8 @@ class ValidationEngine:
                     trials_tested=trials_count,
                     is_statistically_significant=False,
                     effective_sample_length=0,
-                    dependence_estimator="newey_west_bartlett",
+                    dependence_estimator="newey_west_bartlett_n_eff_approx",
+                    dependence_approximation_note="Effective-sample-size (N_eff) approximation via Bartlett/Newey-West return autocorrelation.",
                     status="INSUFFICIENT_EVIDENCE",
                     reason="Unreliable Newey-West autocorrelation denominator",
                 )
@@ -238,12 +246,17 @@ class ValidationEngine:
                     trials_tested=trials_count,
                     is_statistically_significant=False,
                     effective_sample_length=0,
-                    dependence_estimator="newey_west_bartlett",
+                    dependence_estimator="newey_west_bartlett_n_eff_approx",
+                    dependence_approximation_note="Effective-sample-size (N_eff) approximation via Bartlett/Newey-West return autocorrelation.",
                     status="INSUFFICIENT_EVIDENCE",
                     reason=f"Effective sample size too small after autocorrelation adjustment ({n_eff_float:.2f})",
                 )
             effective_n = max(2, min(n_raw, int(math.floor(n_eff_float))))
-            dependence_estimator = "newey_west_bartlett"
+            dependence_estimator = "newey_west_bartlett_n_eff_approx"
+            dependence_note = (
+                "Effective-sample-size (N_eff) approximation via Bartlett/Newey-West return autocorrelation "
+                "applied to the standard Sharpe SE formula (not a full Sharpe influence-series HAC variance)."
+            )
 
         effective_trials = trials_count
         if trial_correlation_matrix is not None and len(trial_correlation_matrix) > 1:
@@ -292,6 +305,7 @@ class ValidationEngine:
             is_statistically_significant=p_val >= 0.95,
             effective_sample_length=effective_n,
             dependence_estimator=dependence_estimator,
+            dependence_approximation_note=dependence_note,
             status="EVALUATED",
         )
 

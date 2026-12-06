@@ -241,7 +241,14 @@ class SAIGEngine:
                     severity=AdversarialSeverity.P1_HIGH,
                     objection_title="Deflated Sharpe Ratio Below Significance Threshold",
                     failure_mode=f"Observed performance may reflect multiple-testing data mining (DSR p-val: {dsr.deflated_sharpe_p_value:.2f}).",
-                    evidence={"observed_sharpe": dsr.observed_sharpe, "dsr_p_value": dsr.deflated_sharpe_p_value, "ann_factor": ann_factor},
+                    evidence={
+                        "observed_sharpe": dsr.observed_sharpe,
+                        "dsr_p_value": dsr.deflated_sharpe_p_value,
+                        "effective_sample_length": dsr.effective_sample_length,
+                        "dependence_estimator": dsr.dependence_estimator,
+                        "dependence_approximation_note": dsr.dependence_approximation_note,
+                        "ann_factor": ann_factor,
+                    },
                     required_remediation="Subject strategy to additional independent out-of-sample testing."
                 ))
 
