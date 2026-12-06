@@ -7,7 +7,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_FLOOR, ROUND_HALF_UP
 from typing import Dict, Optional, Union
 from sukoon.orders.models import Order, OrderAction, OrderState, OrderType
 
@@ -93,13 +93,19 @@ class FillSimulator:
                 if delta_d <= Decimal("0"):
                     delta_d = remaining_d
 
-        if bar_volume is not None and bar_volume >= 0:
+        if bar_volume is not None:
+            if bar_volume <= 0:
+                return None
             max_liq = Decimal(str(bar_volume)) * Decimal(str(self.max_participation_rate))
             if max_liq <= Decimal("0"):
                 return None
             if isinstance(order.quantity, int):
-                max_liq = max_liq.to_integral_value(rounding=ROUND_HALF_UP)
+                max_liq = max_liq.to_integral_value(rounding=ROUND_FLOOR)
                 if max_liq < Decimal("1"):
+                    return None
+            else:
+                max_liq = max_liq.quantize(Decimal("0.000001"), rounding=ROUND_FLOOR)
+                if max_liq <= Decimal("0"):
                     return None
             delta_d = min(delta_d, max_liq)
 

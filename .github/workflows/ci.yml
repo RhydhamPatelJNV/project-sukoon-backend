@@ -44,3 +44,20 @@ jobs:
           try: AutonomousTrader(p, g, l, m, local_simulation_only=True)
           except ValueError as e: err = e
           assert err is not None"
+
+  convex-typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Convex & TypeScript dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Typecheck Convex functions & schema
+        run: npm run convex:typecheck

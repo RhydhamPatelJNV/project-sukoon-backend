@@ -27,11 +27,16 @@ from pydantic import BaseModel, Field
 from sukoon.api.session_auth import (
     CSRF_HEADER_NAME,
     SESSION_COOKIE_NAME,
+    check_login_throttle,
     clear_session_cookie,
     create_session_token,
     format_exp_utc,
     get_session_signing_secret,
     get_session_ttl_seconds,
+    is_session_jti_revoked,
+    record_login_failure,
+    reset_login_throttle,
+    revoke_session_jti,
     set_session_cookie,
     verify_session_token,
 )
@@ -62,14 +67,30 @@ app = FastAPI(
     description="Deterministic Quantitative Research, Risk Governance, and Paper Trading Platform"
 )
 
-# Explicit CORS allowlist (Section 4.4: no broad wildcard/subdomain regex in deployed environments)
-_extra_origins = [o.strip() for o in os.getenv("SUKOON_CORS_ORIGINS", "").split(",") if o.strip()]
-ALLOWED_CORS_ORIGINS = [
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-    "https://sukoon-m98f.onrender.com",
-    *_extra_origins,
-]
+# Explicit CORS allowlist (no wildcard, no localhost in deployed defaults)
+def build_allowed_cors_origins() -> List[str]:
+    deploy_env = os.getenv("SUKOON_DEPLOY_ENV", "").strip().upper()
+    if not deploy_env and os.getenv("RENDER", "").lower() == "true":
+        deploy_env = "DEPLOYED_PAPER"
+    extra = [o.strip() for o in os.getenv("SUKOON_CORS_ORIGINS", "").split(",") if o.strip() and o.strip() != "*"]
+    if deploy_env in ("DEPLOYED_PAPER", "LIVE"):
+        base = ["https://sukoon-m98f.onrender.com"]
+    else:
+        base = [
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "https://sukoon-m98f.onrender.com",
+        ]
+    seen = set()
+    origins: List[str] = []
+    for o in [*base, *extra]:
+        if o not in seen:
+            seen.add(o)
+            origins.append(o)
+    return origins
+
+
+ALLOWED_CORS_ORIGINS = build_allowed_cors_origins()
 
 app.add_middleware(
     CORSMiddleware,
@@ -269,6 +290,12 @@ def require_operator_auth(request: Request) -> str:
             detail=detail_msg,
         )
 
+    if is_session_jti_revoked(str(session_payload.get("jti", "")), ledger=ledger):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Operator session has been revoked. Please sign in again.",
+        )
+
     if request.method.upper() in ("POST", "PUT", "PATCH", "DELETE"):
         csrf_header = request.headers.get(CSRF_HEADER_NAME, "").strip()
         if not csrf_header or not hmac.compare_digest(csrf_header, str(session_payload.get("csrf", ""))):
@@ -287,6 +314,14 @@ class OperatorLoginRequest(BaseModel):
 @app.post("/api/v1/auth/login")
 def operator_login(req: OperatorLoginRequest, request: Request, response: Response) -> Dict[str, Any]:
     """Validates operator credential server-side and issues a signed HttpOnly session cookie."""
+    blocked, retry_after = check_login_throttle(request, ledger=ledger)
+    if blocked:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Too many failed login attempts. Retry after {retry_after} seconds.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
     deploy_env = get_deployment_classification()
     configured_key = os.getenv("SUKOON_OPERATOR_API_KEY")
     guardian_key = os.getenv("SUKOON_GUARDIAN_SECRET_KEY", "")
@@ -312,12 +347,14 @@ def operator_login(req: OperatorLoginRequest, request: Request, response: Respon
 
     candidate = req.operator_key.strip()
     if guardian_key and hmac.compare_digest(candidate, guardian_key.strip()):
+        record_login_failure(request, ledger=ledger)
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Guardian secret cannot be used as operator login credential.",
         )
 
     if not hmac.compare_digest(candidate, (configured_key or "").strip()):
+        record_login_failure(request, ledger=ledger)
         ledger.append(EventEnvelope.create(
             event_type=EventType.GUARDIAN_VETOED,
             source="api_auth_gate",
@@ -329,6 +366,7 @@ def operator_login(req: OperatorLoginRequest, request: Request, response: Respon
             detail="Invalid operator authentication credentials.",
         )
 
+    reset_login_throttle(request, ledger=ledger)
     ttl = get_session_ttl_seconds()
     token, payload = create_session_token(signing_secret, ttl_seconds=ttl)
     set_session_cookie(response, request, token, deploy_env, ttl)
@@ -362,6 +400,8 @@ def operator_session_status(request: Request) -> Dict[str, Any]:
     payload, err_code = verify_session_token(cookie_token, signing_secret)
     if not payload:
         return {"authenticated": False, "auth_method": None, "reason": err_code or "INVALID_SESSION"}
+    if is_session_jti_revoked(str(payload.get("jti", "")), ledger=ledger):
+        return {"authenticated": False, "auth_method": None, "reason": "SESSION_REVOKED"}
 
     return {
         "authenticated": True,
@@ -373,7 +413,7 @@ def operator_session_status(request: Request) -> Dict[str, Any]:
 
 @app.post("/api/v1/auth/logout")
 def operator_logout(request: Request, response: Response) -> Dict[str, Any]:
-    """Clears the HttpOnly operator session cookie (CSRF-protected when cookie-authenticated)."""
+    """Revokes the current session jti and clears the HttpOnly operator session cookie."""
     deploy_env = get_deployment_classification()
     cookie_token = request.cookies.get(SESSION_COOKIE_NAME, "")
     if cookie_token:
@@ -387,6 +427,11 @@ def operator_logout(request: Request, response: Response) -> Dict[str, Any]:
                         status_code=status.HTTP_403_FORBIDDEN,
                         detail="CSRF token missing or invalid.",
                     )
+                revoke_session_jti(
+                    jti=str(payload.get("jti", "")),
+                    exp_epoch=int(payload.get("exp", 0)),
+                    ledger=ledger,
+                )
     clear_session_cookie(response, request, deploy_env)
     return {"authenticated": False}
 
@@ -427,14 +472,11 @@ def root() -> Dict[str, Any]:
 
 @app.get("/api/v1/system/health")
 def get_system_health() -> Dict[str, Any]:
+    """Minimal public liveness/health check disclosing no secrets, paths, or operational internals."""
     return {
         "status": "HEALTHY" if not state_mgr.safe_mode else "SAFE_MODE",
-        "is_paused": state_mgr.is_paused,
-        "safe_mode": state_mgr.safe_mode,
         "environment": state_mgr.environment,
-        "guardian_active": not guardian.kill_switch.is_active,
-        "autonomous_trader_running": autonomous_trader.is_running,
-        "timestamp_utc": datetime.now(timezone.utc).isoformat()
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
     }
 
 @app.get("/api/v1/system/state")
@@ -443,22 +485,21 @@ def get_system_state(_auth: str = Depends(require_operator_auth)) -> Dict[str, A
     return state_mgr.to_dict()
 
 @app.get("/api/v1/system/readiness")
-def get_system_readiness() -> Dict[str, Any]:
+def get_system_readiness(_auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
     res = readiness_gate.evaluate().to_dict()
     active_syms = symbol_master.list_active_symbols()
     cortex_info = cortex_runtime.check_connectivity(force=False)
+    is_render = os.getenv("RENDER", "").lower() == "true"
+    continuous_ok = (not is_render) or (os.getenv("SUKOON_CONTINUOUS_RUNTIME_VERIFIED", "0") == "1")
     res.update({
         "database": "CONNECTED" if res["checks"].get("storage_verification") == "PASS" and res["checks"].get("ledger_recovery") == "PASS" else "ERROR",
         "database_backend": getattr(ledger, "backend_type", "sqlite"),
-        "sqlite_ledger_path": getattr(ledger, "db_path", LEDGER_DB_PATH),
-        "portfolio_persistence_path": PORTFOLIO_PATH,
         "groq_cloud_runtime": cortex_info["status"],
         "cortex": cortex_info,
         "symbol_master": f"READY ({len(active_syms)} symbols)" if active_syms else "EMPTY",
         "guardian_engine": "OPERATIONAL" if not guardian.kill_switch.is_active else "KILL_SWITCH_ENGAGED",
         "kill_switch_active": guardian.kill_switch.is_active,
         "kill_switch_reason": guardian.kill_switch.trigger_reason,
-        "recovery_requirements": readiness_gate.evaluate(ignore_pause=True).blocking_reasons,
         "kill_switch_incidents": ledger.list_kill_switch_incidents(limit=10) if hasattr(ledger, "list_kill_switch_incidents") else [],
         "durable_backend": getattr(ledger, "backend_type", "sqlite"),
         "recovery_requirements": [
@@ -466,13 +507,18 @@ def get_system_readiness() -> Dict[str, Any]:
             if not r.startswith("Guardian kill-switch active:") and not r.startswith("System is in SAFE_MODE")
         ],
         "autonomous_trader": "ACTIVE" if autonomous_trader.is_running else "PAUSED",
+        "runtime_capabilities": {
+            "continuous_autonomous_supported": continuous_ok,
+            "ephemeral_local_fs": is_render,
+            "note": "Render Free spins down on idle and has ephemeral local disk; continuous autonomous execution requires an always-on host." if is_render else "Local/continuous host",
+        },
         "startup_recovery": readiness_gate.last_recovery_result.to_dict() if readiness_gate.last_recovery_result else None,
         "telegram_outbox": telegram_dispatcher.outbox_summary() if hasattr(telegram_dispatcher, "outbox_summary") else {},
     })
     return res
 
 @app.get("/api/v1/system/resources")
-def get_system_resources() -> Dict[str, Any]:
+def get_system_resources(_auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
     """Returns real verified container telemetry (Section 4 & 28.4). No fabricated numbers."""
     mem = psutil.virtual_memory()
     total_mb = int(mem.total / (1024 * 1024))
@@ -621,8 +667,12 @@ def recover_kill_switch(request: Request, _auth: str = Depends(require_operator_
     Guarded, auditable kill-switch recovery: clears safe mode & kill switch ONLY after
     durable storage, ledger integrity, Alpaca Paper identity, and fresh reconciliation succeed.
     """
-    auth_key = os.getenv("SUKOON_OPERATOR_API_KEY", "").strip() or (request.headers.get("X-Sukoon-Operator-Key") or "").strip() or "local_dev_operator_auth_key_16"
-    ok, msg, readiness_payload = execution_control.request_kill_switch_recovery(actor=_auth, authorization_key=auth_key)
+    auth_key = os.getenv("SUKOON_OPERATOR_API_KEY", "").strip() or (request.headers.get("X-Sukoon-Operator-Key") or "").strip()
+    ok, msg, readiness_payload = execution_control.request_kill_switch_recovery(
+        actor=_auth,
+        authorization_key=auth_key,
+        operator_verified=_auth in ("AUTHENTICATED_OPERATOR", "AUTHENTICATED_OPERATOR_SESSION"),
+    )
     if not ok:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

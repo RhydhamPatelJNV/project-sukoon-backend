@@ -22,7 +22,9 @@ export default defineSchema({
   })
     .index("by_event_id", ["event_id"])
     .index("by_sequence_id", ["sequence_id"])
-    .index("by_event_type", ["event_type"]),
+    .index("by_event_type", ["event_type"])
+    .index("by_environment", ["environment"])
+    .index("by_environment_type", ["environment", "event_type"]),
 
   event_outbox: defineTable({
     event_id: v.string(),
@@ -221,12 +223,15 @@ export default defineSchema({
     specialist_id: v.string(),
     role: v.string(),
     verdict: v.string(),
-    model_runtime_id: v.string(),
-    model_id: v.string(),
-    request_id: v.string(),
+    confidence: v.number(),
+    model_runtime_id: v.optional(v.string()),
+    model_id: v.optional(v.string()),
+    request_id: v.optional(v.string()),
     payload_json: v.string(),
     created_at_utc: v.string(),
-  }).index("by_review_id", ["review_id"]),
+  })
+    .index("by_review_id", ["review_id"])
+    .index("by_strategy_id", ["strategy_id"]),
 
   experiment_registry: defineTable({
     experiment_id: v.string(),
@@ -263,4 +268,20 @@ export default defineSchema({
     details_json: v.string(),
     verified_at_utc: v.string(),
   }).index("by_check_id", ["check_id"]),
+
+  session_revocations: defineTable({
+    jti: v.string(),
+    revoked_at_epoch: v.number(),
+    expires_at_epoch: v.number(),
+  })
+    .index("by_jti", ["jti"])
+    .index("by_expires_at", ["expires_at_epoch"]),
+
+  login_throttle: defineTable({
+    client_key: v.string(),
+    failed_attempts: v.number(),
+    first_failed_epoch: v.number(),
+    locked_until_epoch: v.number(),
+    updated_at_epoch: v.number(),
+  }).index("by_client_key", ["client_key"]),
 });

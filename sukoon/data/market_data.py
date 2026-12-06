@@ -157,8 +157,8 @@ class TimeframeBarPipeline:
 
     def __init__(self, quality_engine: Optional[DataQualityEngine] = None) -> None:
         self.quality_engine = quality_engine or DataQualityEngine()
-        # Cache key: (symbol, timeframe) -> (cached_at_epoch, bars)
-        self._cache: Dict[Tuple[str, str], Tuple[float, List[Dict[str, Any]]]] = {}
+        # Cache key: (symbol, timeframe, days, feed, adjustment, session) -> (cached_at_epoch, bars)
+        self._cache: Dict[Tuple[str, str, int, str, str, str], Tuple[float, List[Dict[str, Any]]]] = {}
         self._max_cache_entries = 128
 
     def get_completed_bars(
@@ -168,30 +168,42 @@ class TimeframeBarPipeline:
         timeframe: str = "1Day",
         days: int = 90,
         now_utc: Optional[datetime] = None,
+        force_refresh: bool = False,
+        expected_feed: Optional[str] = None,
+        adjustment: str = "split",
+        session: str = "regular",
     ) -> List[Dict[str, Any]]:
         """
         Returns validated, chronologically ordered, completed OHLCV candles for the requested timeframe.
-        Never includes currently forming incomplete candles.
+        Never includes currently forming incomplete candles. Returns fresh copies from cache.
         """
         sym = symbol.upper()
         if timeframe not in ALPACA_TF_MAP:
             raise ValueError(f"Unsupported timeframe '{timeframe}'. Supported: {list(ALPACA_TF_MAP.keys())}")
 
+        feed = (expected_feed or getattr(broker, "data_feed", None) or "iex").lower()
         tf_secs = TIMEFRAME_SECONDS[timeframe]
         ttl = 55.0 if tf_secs < 3600 else (300.0 if tf_secs < 86400 else 1800.0)
-        cache_key = (sym, timeframe)
+        cache_key = (sym, timeframe, int(days), feed, adjustment, session)
         now_epoch = time.time()
 
-        cached = self._cache.get(cache_key)
-        if cached and (now_epoch - cached[0]) < ttl:
-            return cached[1]
+        if not force_refresh:
+            cached = self._cache.get(cache_key)
+            if cached and (now_epoch - cached[0]) < ttl:
+                return [dict(b) for b in cached[1]]
 
         if not broker or not getattr(broker, "is_configured", False):
             return []
 
         native_tf, factor = ALPACA_TF_MAP[timeframe]
         t0 = time.time()
-        raw_bars = broker.get_latest_bars(sym, days=days, timeframe=native_tf, limit=1000)
+        if hasattr(broker, "fetch_bars_checked"):
+            res = broker.fetch_bars_checked(symbol=sym, days=days, timeframe=native_tf, limit=1000)
+            if not res.success or not (res.data or {}).get("complete", True):
+                raise RuntimeError(f"Incomplete or failed bar fetch for {sym}: {res.error_code} {res.error_message}")
+            raw_bars = (res.data or {}).get("bars", [])
+        else:
+            raw_bars = broker.get_latest_bars(sym, days=days, timeframe=native_tf, limit=1000)
         self.quality_engine.record_latency((time.time() - t0) * 1000.0)
 
         ref_now = now_utc or datetime.now(timezone.utc)
@@ -230,8 +242,8 @@ class TimeframeBarPipeline:
         if len(self._cache) >= self._max_cache_entries:
             oldest_key = min(self._cache.keys(), key=lambda k: self._cache[k][0])
             self._cache.pop(oldest_key, None)
-        self._cache[cache_key] = (now_epoch, result)
-        return result
+        self._cache[cache_key] = (now_epoch, [dict(b) for b in result])
+        return [dict(b) for b in result]
 
     @staticmethod
     def validate_bar_completeness(

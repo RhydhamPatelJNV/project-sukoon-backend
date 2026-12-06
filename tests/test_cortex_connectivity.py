@@ -162,7 +162,7 @@ class TestCortexApiEndpointsAndSecurity(unittest.TestCase):
                 self.assertEqual(r_status.status_code, 200)
                 self.assertEqual(r_status.json()["status"], "UNCONFIGURED")
 
-                r_res = client.get("/api/v1/system/resources")
+                r_res = client.get("/api/v1/system/resources", headers=headers)
                 self.assertEqual(r_res.status_code, 200)
                 self.assertEqual(r_res.json()["cortex"]["status"], "UNCONFIGURED")
                 self.assertNotEqual(r_res.json()["llama_server_status"], "ONLINE_READY")

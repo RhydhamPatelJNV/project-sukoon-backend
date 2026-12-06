@@ -1,7 +1,7 @@
-import { mutation, query } from "./_generated/server";
+import { internalMutation, internalQuery } from "./_generated/server";
 import { v } from "convex/values";
 
-export const upsertStrategyLifecycle = mutation({
+export const upsertStrategyLifecycle = internalMutation({
   args: {
     strategy_id: v.string(),
     lifecycle: v.string(),
@@ -22,14 +22,14 @@ export const upsertStrategyLifecycle = mutation({
   },
 });
 
-export const listStrategyLifecycles = query({
+export const listStrategyLifecycles = internalQuery({
   args: {},
   handler: async (ctx) => {
-    return await ctx.db.query("strategy_lifecycle_state").collect();
+    return await ctx.db.query("strategy_lifecycle_state").take(200);
   },
 });
 
-export const saveQualificationAndConsumeHoldout = mutation({
+export const saveQualificationAndConsumeHoldout = internalMutation({
   args: {
     qualification_id: v.string(),
     strategy_id: v.string(),
@@ -97,17 +97,17 @@ export const saveQualificationAndConsumeHoldout = mutation({
   },
 });
 
-export const getActiveDeployments = query({
+export const getActiveDeployments = internalQuery({
   args: {},
   handler: async (ctx) => {
     return await ctx.db
       .query("strategy_deployments")
       .withIndex("by_state", (q) => q.eq("state", "PAPER_ACTIVE"))
-      .collect();
+      .take(100);
   },
 });
 
-export const deployStrategyToPaper = mutation({
+export const deployStrategyToPaper = internalMutation({
   args: {
     deployment_id: v.string(),
     strategy_id: v.string(),
@@ -122,7 +122,7 @@ export const deployStrategyToPaper = mutation({
     const quals = await ctx.db
       .query("qualification_records")
       .withIndex("by_strategy_id", (q) => q.eq("strategy_id", args.strategy_id))
-      .collect();
+      .take(200);
     const latestQual = quals
       .filter((q) => q.decision === "PASS")
       .sort((a, b) => b.evaluated_at_utc.localeCompare(a.evaluated_at_utc))[0];
@@ -143,7 +143,7 @@ export const deployStrategyToPaper = mutation({
       .withIndex("by_strategy_state", (q) =>
         q.eq("strategy_id", args.strategy_id).eq("state", "PAPER_ACTIVE")
       )
-      .collect();
+      .take(100);
     for (const dep of active) {
       await ctx.db.patch(dep._id, {
         state: "REPLACED",
@@ -179,7 +179,7 @@ export const deployStrategyToPaper = mutation({
   },
 });
 
-export const deactivateDeployments = mutation({
+export const deactivateDeployments = internalMutation({
   args: {
     reason: v.string(),
     new_state: v.string(),
@@ -190,7 +190,7 @@ export const deactivateDeployments = mutation({
     const active = await ctx.db
       .query("strategy_deployments")
       .withIndex("by_state", (q) => q.eq("state", "PAPER_ACTIVE"))
-      .collect();
+      .take(200);
     let count = 0;
     for (const dep of active) {
       if (!args.strategy_id || dep.strategy_id === args.strategy_id) {
@@ -206,7 +206,7 @@ export const deactivateDeployments = mutation({
   },
 });
 
-export const saveDatasetManifest = mutation({
+export const saveDatasetManifest = internalMutation({
   args: {
     manifest_id: v.string(),
     strategy_id: v.string(),
@@ -230,7 +230,7 @@ export const saveDatasetManifest = mutation({
   },
 });
 
-export const saveDatasetSnapshot = mutation({
+export const saveDatasetSnapshot = internalMutation({
   args: {
     snapshot_id: v.string(),
     manifest_id: v.string(),
@@ -255,17 +255,17 @@ export const saveDatasetSnapshot = mutation({
   },
 });
 
-export const getDatasetSnapshotsForManifest = query({
+export const getDatasetSnapshotsForManifest = internalQuery({
   args: { manifest_id: v.string() },
   handler: async (ctx, args) => {
     return await ctx.db
       .query("dataset_snapshots")
       .withIndex("by_manifest_id", (q) => q.eq("manifest_id", args.manifest_id))
-      .collect();
+      .take(200);
   },
 });
 
-export const recordIntegrityCheck = mutation({
+export const recordIntegrityCheck = internalMutation({
   args: {
     check_id: v.string(),
     intact: v.boolean(),
@@ -278,16 +278,21 @@ export const recordIntegrityCheck = mutation({
   },
 });
 
-export const verifyIntegritySnapshot = query({
+export const verifyIntegritySnapshot = internalQuery({
   args: {},
   handler: async (ctx) => {
-    const events = await ctx.db.query("event_ledger").collect();
+    const events = await ctx.db
+      .query("event_ledger")
+      .withIndex("by_sequence_id")
+      .order("desc")
+      .take(500);
+    events.reverse();
     const activeDeps = await ctx.db
       .query("strategy_deployments")
       .withIndex("by_state", (q) => q.eq("state", "PAPER_ACTIVE"))
-      .collect();
-    const fills = await ctx.db.query("fill_events").collect();
-    const orders = await ctx.db.query("order_intents").collect();
+      .take(100);
+    const fills = await ctx.db.query("fill_events").order("desc").take(500);
+    const orders = await ctx.db.query("order_intents").order("desc").take(500);
     const portfolio = await ctx.db
       .query("portfolio_state")
       .withIndex("by_account_key", (q) => q.eq("account_key", "primary"))
@@ -296,22 +301,28 @@ export const verifyIntegritySnapshot = query({
   },
 });
 
-// Save one or more strategy specialist reviews (append-only).
-export const saveStrategyReviews = mutation({
+// Save one or more strategy specialist reviews (append-only, idempotent by review_id).
+export const saveStrategyReviews = internalMutation({
   args: {
     reviews: v.array(
       v.object({
         review_id: v.string(),
         strategy_id: v.string(),
+        strategy_version: v.string(),
         specialist_id: v.string(),
+        role: v.string(),
         verdict: v.string(),
         confidence: v.number(),
+        model_runtime_id: v.optional(v.string()),
+        model_id: v.optional(v.string()),
+        request_id: v.optional(v.string()),
         payload_json: v.string(),
         created_at_utc: v.string(),
       })
     ),
   },
   handler: async (ctx, args) => {
+    let newlySaved = 0;
     for (const rv of args.reviews) {
       const existing = await ctx.db
         .query("strategy_reviews")
@@ -319,14 +330,27 @@ export const saveStrategyReviews = mutation({
         .first();
       if (!existing) {
         await ctx.db.insert("strategy_reviews", rv);
+        newlySaved += 1;
       }
     }
-    return { ok: true, saved: args.reviews.length };
+    return { ok: true, saved: newlySaved };
+  },
+});
+
+export const listStrategyReviewsByStrategy = internalQuery({
+  args: { strategy_id: v.string(), limit: v.optional(v.number()) },
+  handler: async (ctx, args) => {
+    const safeLimit = Math.min(Math.max(1, args.limit ?? 50), 200);
+    return await ctx.db
+      .query("strategy_reviews")
+      .withIndex("by_strategy_id", (q) => q.eq("strategy_id", args.strategy_id))
+      .order("desc")
+      .take(safeLimit);
   },
 });
 
 // Fetch the latest PASS qualification for a strategy/version/param_hash triple (for deploy verification).
-export const getQualificationForDeploy = query({
+export const getQualificationForDeploy = internalQuery({
   args: {
     strategy_id: v.string(),
     strategy_version: v.string(),
@@ -336,7 +360,7 @@ export const getQualificationForDeploy = query({
     const rows = await ctx.db
       .query("qualification_records")
       .withIndex("by_strategy_id", (q) => q.eq("strategy_id", args.strategy_id))
-      .collect();
+      .take(200);
     const passing = rows
       .filter(
         (r) =>
@@ -349,7 +373,7 @@ export const getQualificationForDeploy = query({
   },
 });
 
-export const getQualificationAndLifecycle = query({
+export const getQualificationAndLifecycle = internalQuery({
   args: {
     qualification_id: v.string(),
     strategy_id: v.string(),

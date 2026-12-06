@@ -185,10 +185,18 @@ class ExecutionReadinessGate:
         # 3. Broker Connection, Paper Identity & Reconciliation
         if self.portfolio.execution_mode == "BROKER_CONNECTED_PAPER":
             broker = self.portfolio.alpaca_broker
-            if not broker or not broker.is_paper_endpoint:
+            if not broker or not getattr(broker, "is_configured", False):
+                checks["paper_account_identity"] = "FAIL"
+                checks["broker_connection"] = "FAIL"
+                reasons.append("Alpaca Paper broker credentials missing or not configured")
+            elif not getattr(broker, "is_paper_endpoint", False):
                 checks["paper_account_identity"] = "FAIL"
                 checks["broker_connection"] = "FAIL"
                 reasons.append("Broker endpoint is not Alpaca Paper API")
+            elif getattr(self.portfolio, "last_broker_account_error", None):
+                checks["paper_account_identity"] = "FAIL"
+                checks["broker_connection"] = "FAIL"
+                reasons.append(f"Broker account lookup failed: {self.portfolio.last_broker_account_error}")
             else:
                 checks["paper_account_identity"] = "PASS"
                 checks["broker_connection"] = "PASS"
@@ -203,6 +211,11 @@ class ExecutionReadinessGate:
                 reasons.append(f"Broker reconciliation stale ({rec_age:.1f}s > {self.max_reconciliation_age_seconds}s)")
             else:
                 checks["reconciliation"] = "PASS"
+        elif deploy_env in ("DEPLOYED_PAPER", "LIVE"):
+            checks["paper_account_identity"] = "FAIL"
+            checks["broker_connection"] = "FAIL"
+            checks["reconciliation"] = "FAIL"
+            reasons.append(f"Offline simulation is not permitted in {deploy_env} environment")
         else:
             checks["paper_account_identity"] = "OFFLINE_SIM"
             checks["broker_connection"] = "OFFLINE_SIM"
@@ -344,64 +357,109 @@ class ExecutionControl:
             ))
             return True, "SYSTEM_RESUMED"
 
-    def request_kill_switch_recovery(self, actor: str, authorization_key: str) -> Tuple[bool, str, Dict[str, Any]]:
+    def request_kill_switch_recovery(
+        self,
+        actor: str,
+        authorization_key: str = "",
+        operator_verified: bool = False,
+    ) -> Tuple[bool, str, Dict[str, Any]]:
         """
         Guarded, auditable kill-switch recovery: preserves incident history and only clears
         safe_mode + kill_switch after durable storage, ledger integrity, broker paper identity,
-        and fresh broker reconciliation all succeed.
+        and fresh broker reconciliation all succeed. Fail-closed on any check or storage write error.
         """
         with self._lock:
-            if not authorization_key or len(authorization_key.strip()) < 16:
+            deploy_env = self.readiness_gate.deploy_classifier()
+            configured_op_key = os.getenv("SUKOON_OPERATOR_API_KEY", "").strip()
+            guardian_key = os.getenv("SUKOON_GUARDIAN_SECRET_KEY", "").strip()
+            auth_clean = (authorization_key or "").strip()
+
+            if not operator_verified:
+                if not auth_clean or is_placeholder_secret(auth_clean):
+                    r = self.readiness_gate.evaluate(ignore_pause=True)
+                    return False, "Operator authentication required for kill-switch recovery.", r.to_dict()
+                if configured_op_key and not hmac.compare_digest(auth_clean, configured_op_key):
+                    r = self.readiness_gate.evaluate(ignore_pause=True)
+                    return False, "Invalid operator authorization credential.", r.to_dict()
+                if guardian_key and hmac.compare_digest(auth_clean, guardian_key):
+                    r = self.readiness_gate.evaluate(ignore_pause=True)
+                    return False, "Guardian secret cannot be used as operator recovery credential.", r.to_dict()
+
+            if deploy_env in ("DEPLOYED_PAPER", "LIVE") and self.portfolio.execution_mode != "BROKER_CONNECTED_PAPER":
                 r = self.readiness_gate.evaluate(ignore_pause=True)
-                return False, "Invalid or short authorization key (minimum 16 characters required).", r.to_dict()
+                return False, f"Offline simulation cannot clear kill switch in {deploy_env} mode.", r.to_dict()
 
             if self.portfolio.execution_mode == "BROKER_CONNECTED_PAPER":
                 broker = self.portfolio.alpaca_broker
-                if not broker or not broker.is_paper_endpoint:
+                if not broker or not getattr(broker, "is_configured", False):
+                    r = self.readiness_gate.evaluate(ignore_pause=True)
+                    return False, "Alpaca Paper broker is not configured.", r.to_dict()
+                if not getattr(broker, "is_paper_endpoint", False):
                     r = self.readiness_gate.evaluate(ignore_pause=True)
                     return False, "Broker endpoint is not Alpaca Paper API.", r.to_dict()
                 acc_res = broker.fetch_account_checked()
                 if not acc_res.success:
                     r = self.readiness_gate.evaluate(ignore_pause=True)
                     return False, f"Broker account verification failed: {acc_res.error_code} {acc_res.error_message}", r.to_dict()
+                acc_data = acc_res.data or {}
+                if acc_data.get("is_paper") is False:
+                    r = self.readiness_gate.evaluate(ignore_pause=True)
+                    return False, "Broker account is not a verified paper account.", r.to_dict()
                 self.portfolio.poll_active_orders()
                 rec = self.portfolio.reconcile_with_broker()
                 if not rec.is_synchronized:
                     r = self.readiness_gate.evaluate(ignore_pause=True)
                     return False, f"Broker reconciliation failed: {rec.position_mismatches}", r.to_dict()
 
-            # Verify durable storage and ledger integrity, then mark startup recovery completed
+            if self.portfolio.has_unresolved_unknown_orders():
+                r = self.readiness_gate.evaluate(ignore_pause=True)
+                return False, "Unresolved UNKNOWN_REQUIRES_RECONCILIATION orders exist.", r.to_dict()
+
+            # Verify durable storage and ledger integrity before allowing recovery
             pre_check = self.readiness_gate.evaluate(ignore_pause=True)
-            if pre_check.checks.get("durable_storage") not in ("PASS", "LOCAL_SQLITE") or pre_check.checks.get("ledger_recovery") != "PASS":
+            allowed_storage = ("PASS",) if deploy_env in ("DEPLOYED_PAPER", "LIVE") else ("PASS", "LOCAL_SQLITE")
+            if pre_check.checks.get("durable_storage") not in allowed_storage or pre_check.checks.get("ledger_recovery") != "PASS":
                 return False, f"Durable storage or ledger integrity not healthy: {pre_check.checks}", pre_check.to_dict()
 
-            self.readiness_gate.startup_recovery_completed = True
-            pre = self.readiness_gate.evaluate(ignore_pause=True)
             non_ks_blockers = [
-                reason for reason in pre.blocking_reasons
+                reason for reason in pre_check.blocking_reasons
                 if not reason.startswith("Guardian kill-switch active:")
                 and "SAFE_MODE" not in reason
+                and reason != "Startup recovery has not completed"
             ]
             if non_ks_blockers:
-                return False, f"Recovery blocked by readiness checks: {'; '.join(non_ks_blockers)}", pre.to_dict()
+                return False, f"Recovery blocked by readiness checks: {'; '.join(non_ks_blockers)}", pre_check.to_dict()
 
-            if not self.guardian.kill_switch.disengage(authorization_key.strip(), actor):
-                return False, "Kill switch disengage rejected.", pre.to_dict()
+            # Disengage kill switch and clear safe mode, then persist incident + ledger event atomically/fail-closed
+            disengage_key = auth_clean or configured_op_key or actor
+            if not self.guardian.kill_switch.disengage(disengage_key, actor):
+                return False, "Kill switch disengage rejected.", pre_check.to_dict()
             self.state_mgr.clear_safe_mode()
+            self.readiness_gate.startup_recovery_completed = True
             self._generation += 1
-            if hasattr(self.ledger, "record_kill_switch_incident"):
-                self.ledger.record_kill_switch_incident(
-                    event="KILL_SWITCH_RECOVERED",
-                    reason="Guarded recovery completed after storage, integrity, and broker reconciliation verification",
-                    triggered_by=actor,
-                    status="NORMAL_OPERATIONS_RESTORED",
-                )
-            self.ledger.append(EventEnvelope.create(
-                event_type=EventType.SYSTEM_STARTED,
-                source="execution_control",
-                environment=self.state_mgr.environment,
-                payload={"actor": actor, "action": "KILL_SWITCH_RECOVERED", "generation": self._generation},
-            ))
+
+            try:
+                if hasattr(self.ledger, "record_kill_switch_incident"):
+                    self.ledger.record_kill_switch_incident(
+                        event="KILL_SWITCH_RECOVERED",
+                        reason="Guarded recovery completed after storage, integrity, and broker reconciliation verification",
+                        triggered_by=actor,
+                        status="NORMAL_OPERATIONS_RESTORED",
+                    )
+                self.ledger.append(EventEnvelope.create(
+                    event_type=EventType.SYSTEM_STARTED,
+                    source="execution_control",
+                    environment=self.state_mgr.environment,
+                    payload={"actor": actor, "action": "KILL_SWITCH_RECOVERED", "generation": self._generation},
+                ))
+            except Exception as exc:
+                # Roll back safety state if durable persistence fails
+                self.state_mgr.engage_safe_mode("Recovery persistence failed", triggered_by="EXECUTION_CONTROL")
+                self.guardian.kill_switch.engage("Recovery persistence failed", triggered_by="EXECUTION_CONTROL")
+                self.readiness_gate.startup_recovery_completed = False
+                fail_readiness = self.readiness_gate.evaluate(ignore_pause=True)
+                return False, f"Recovery aborted: durable persistence failed ({exc})", fail_readiness.to_dict()
+
             post = self.readiness_gate.evaluate()
             return True, "KILL_SWITCH_RECOVERED", post.to_dict()
 

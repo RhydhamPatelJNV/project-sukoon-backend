@@ -968,20 +968,29 @@ class StrategyEvolutionManager:
         self.reviews[strategy_id] = reviews
 
         if self.ledger is not None:
-            # Convex backend.
+            # Convex backend: fail closed if review persistence fails.
             if getattr(self.ledger, "backend_type", "sqlite") == "convex" and self.ledger.convex is not None:
-                try:
-                    self.ledger.convex.save_strategy_reviews([{
+                convex_reviews = []
+                for rv in reviews:
+                    item: Dict[str, Any] = {
                         "review_id": rv["review_id"],
                         "strategy_id": strategy_id,
+                        "strategy_version": strat.version,
                         "specialist_id": rv["specialist_id"],
+                        "role": str(rv.get("role", "SPECIALIST")),
                         "verdict": rv["verdict"],
                         "confidence": float(strat.confidence_score),
                         "payload_json": json.dumps(rv, sort_keys=True),
                         "created_at_utc": now_str,
-                    } for rv in reviews])
-                except Exception as e:
-                    print(f"[StrategyEvolution] Warning: Convex save_strategy_reviews failed: {e}")
+                    }
+                    if rv.get("model_runtime_id"):
+                        item["model_runtime_id"] = str(rv["model_runtime_id"])
+                    if rv.get("model_id"):
+                        item["model_id"] = str(rv["model_id"])
+                    if rv.get("request_id"):
+                        item["request_id"] = str(rv["request_id"])
+                    convex_reviews.append(item)
+                self.ledger.convex.save_strategy_reviews(convex_reviews)
             else:
                 with self.ledger.begin_immediate() as conn:
                     for rv in reviews:
@@ -1012,11 +1021,14 @@ class StrategyEvolutionManager:
         payload = json.dumps({"reason": reason}, sort_keys=True)
         # Convex backend.
         if getattr(self.ledger, "backend_type", "sqlite") == "convex" and self.ledger.convex is not None:
+            strat = self.strategies.get(strategy_id)
             try:
                 self.ledger.convex.save_strategy_reviews([{
                     "review_id": review_id,
                     "strategy_id": strategy_id,
+                    "strategy_version": strat.version if strat else "unknown",
                     "specialist_id": "SYSTEM",
+                    "role": "SYSTEM",
                     "verdict": "REVIEW_BLOCKED",
                     "confidence": 0.0,
                     "payload_json": payload,
@@ -1380,7 +1392,12 @@ class StrategyEvolutionManager:
                         record["decision"] = "FAIL"
                         record["failed_gates"] = failed_gates
                 except Exception as e:
-                    print(f"[StrategyEvolution] Warning: Convex qualification persist failed: {e}")
+                    failed_gates.append(f"QUALIFICATION_PERSISTENCE_FAILED:{type(e).__name__}")
+                    qualified = False
+                    decision = "FAIL"
+                    record["qualified"] = False
+                    record["decision"] = "FAIL"
+                    record["failed_gates"] = failed_gates
             else:
                 # SQLite backend.
                 with self.ledger.begin_immediate() as conn:

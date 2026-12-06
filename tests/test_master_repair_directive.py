@@ -111,10 +111,9 @@ class TestDeployedPaperAuth(unittest.TestCase):
         os.environ.pop("SUKOON_OPERATOR_API_KEY", None)
         os.environ.pop("SUKOON_API_KEY_SECRET", None)
 
-        # Missing operator auth in DEPLOYED_PAPER -> readiness False and 503 on protected routes
+        # Missing operator auth in DEPLOYED_PAPER -> 503 on protected readiness and portfolio routes
         r_ready = self.client.get("/api/v1/system/readiness")
-        self.assertEqual(r_ready.status_code, 200)
-        self.assertFalse(r_ready.json()["ready"])
+        self.assertEqual(r_ready.status_code, 503)
 
         r_port = self.client.get("/api/v1/portfolio/paper")
         self.assertEqual(r_port.status_code, 503)

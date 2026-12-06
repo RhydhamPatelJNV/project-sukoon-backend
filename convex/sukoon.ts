@@ -1,16 +1,16 @@
-import { mutation, query } from "./_generated/server";
+import { internalMutation, internalQuery } from "./_generated/server";
 import { v } from "convex/values";
 
-export const ping = query({
+export const ping = internalQuery({
   args: {},
   handler: async (ctx) => {
-    const migrations = await ctx.db.query("schema_migrations").collect();
+    const migrations = await ctx.db.query("schema_migrations").take(50);
     const maxVersion = migrations.reduce((acc, m) => Math.max(acc, m.version), 0);
     return { ok: true, schema_version: maxVersion, migration_count: migrations.length };
   },
 });
 
-export const ensureSchemaVersion = mutation({
+export const ensureSchemaVersion = internalMutation({
   args: { version: v.number(), applied_at_utc: v.string() },
   handler: async (ctx, args) => {
     const existing = await ctx.db
@@ -27,7 +27,7 @@ export const ensureSchemaVersion = mutation({
   },
 });
 
-export const appendEvent = mutation({
+export const appendEvent = internalMutation({
   args: {
     event_id: v.string(),
     event_type: v.string(),
@@ -82,7 +82,7 @@ export const appendEvent = mutation({
   },
 });
 
-export const queryEvents = query({
+export const queryEvents = internalQuery({
   args: {
     event_type: v.optional(v.string()),
     environment: v.optional(v.string()),
@@ -90,23 +90,43 @@ export const queryEvents = query({
     offset: v.number(),
   },
   handler: async (ctx, args) => {
-    let rows = await ctx.db
-      .query("event_ledger")
-      .withIndex("by_sequence_id")
-      .order("asc")
-      .collect();
-    if (args.event_type) {
-      rows = rows.filter((r) => r.event_type === args.event_type);
+    if (args.offset < 0 || args.limit <= 0 || args.limit > 200) {
+      throw new Error("Invalid pagination bounds: offset >= 0 and 1 <= limit <= 200 required.");
     }
-    if (args.environment) {
+    const fetchLimit = Math.min(args.offset + args.limit, 1000);
+    let rows;
+    if (args.environment && args.event_type) {
       const envU = args.environment.toUpperCase();
-      rows = rows.filter((r) => r.environment === envU);
+      rows = await ctx.db
+        .query("event_ledger")
+        .withIndex("by_environment_type", (q) => q.eq("environment", envU).eq("event_type", args.event_type!))
+        .order("asc")
+        .take(fetchLimit);
+    } else if (args.event_type) {
+      rows = await ctx.db
+        .query("event_ledger")
+        .withIndex("by_event_type", (q) => q.eq("event_type", args.event_type!))
+        .order("asc")
+        .take(fetchLimit);
+    } else if (args.environment) {
+      const envU = args.environment.toUpperCase();
+      rows = await ctx.db
+        .query("event_ledger")
+        .withIndex("by_environment", (q) => q.eq("environment", envU))
+        .order("asc")
+        .take(fetchLimit);
+    } else {
+      rows = await ctx.db
+        .query("event_ledger")
+        .withIndex("by_sequence_id")
+        .order("asc")
+        .take(fetchLimit);
     }
     return rows.slice(args.offset, args.offset + args.limit);
   },
 });
 
-export const getSystemControlState = query({
+export const getSystemControlState = internalQuery({
   args: {},
   handler: async (ctx) => {
     return await ctx.db
@@ -116,7 +136,7 @@ export const getSystemControlState = query({
   },
 });
 
-export const saveSystemControlState = mutation({
+export const saveSystemControlState = internalMutation({
   args: {
     is_paused: v.boolean(),
     pause_reason: v.string(),
@@ -140,8 +160,7 @@ export const saveSystemControlState = mutation({
     return { ok: true };
   },
 });
-
-export const recordKillSwitchIncident = mutation({
+export const recordKillSwitchIncident = internalMutation({
   args: {
     incident_id: v.string(),
     event: v.string(),
@@ -162,15 +181,18 @@ export const recordKillSwitchIncident = mutation({
   },
 });
 
-export const listKillSwitchIncidents = query({
+export const listKillSwitchIncidents = internalQuery({
   args: { limit: v.number() },
   handler: async (ctx, args) => {
-    const rows = await ctx.db.query("kill_switch_incidents").order("desc").take(args.limit);
-    return rows;
+    const safeLimit = Math.min(Math.max(1, args.limit), 200);
+    return await ctx.db
+      .query("kill_switch_incidents")
+      .order("desc")
+      .take(safeLimit);
   },
 });
 
-export const upsertOrderIntent = mutation({
+export const upsertOrderIntent = internalMutation({
   args: {
     intent_id: v.string(),
     client_order_id: v.string(),
@@ -222,7 +244,7 @@ export const upsertOrderIntent = mutation({
   },
 });
 
-export const applyFillTransactionally = mutation({
+export const applyFillTransactionally = internalMutation({
   args: {
     fill_uid: v.string(),
     order_id: v.string(),
@@ -280,7 +302,7 @@ export const applyFillTransactionally = mutation({
     const existingLots = await ctx.db
       .query("fifo_lots")
       .withIndex("by_symbol", (q) => q.eq("symbol", args.symbol))
-      .collect();
+      .take(500);
     for (const l of existingLots) {
       await ctx.db.delete(l._id);
     }
@@ -300,23 +322,23 @@ export const applyFillTransactionally = mutation({
   },
 });
 
-export const getPortfolioSnapshot = query({
+export const getPortfolioSnapshot = internalQuery({
   args: {},
   handler: async (ctx) => {
     const portfolio = await ctx.db
       .query("portfolio_state")
       .withIndex("by_account_key", (q) => q.eq("account_key", "primary"))
       .first();
-    const lots = await ctx.db.query("fifo_lots").collect();
-    const orders = await ctx.db.query("order_intents").collect();
-    const fills = await ctx.db.query("fill_events").collect();
-    const processed = await ctx.db.query("processed_fills").collect();
-    const idempotency = await ctx.db.query("idempotency_keys").collect();
+    const lots = await ctx.db.query("fifo_lots").take(1000);
+    const orders = await ctx.db.query("order_intents").take(1000);
+    const fills = await ctx.db.query("fill_events").order("asc").take(1000);
+    const processed = await ctx.db.query("processed_fills").take(1000);
+    const idempotency = await ctx.db.query("idempotency_keys").take(1000);
     return { portfolio, lots, orders, fills, processed, idempotency };
   },
 });
 
-export const savePortfolioState = mutation({
+export const savePortfolioState = internalMutation({
   args: {
     initial_cash: v.string(),
     cash: v.string(),
@@ -336,6 +358,121 @@ export const savePortfolioState = mutation({
       await ctx.db.patch(ps._id, args);
     } else {
       await ctx.db.insert("portfolio_state", { account_key: "primary", ...args });
+    }
+    return { ok: true };
+  },
+});
+
+export const revokeSession = internalMutation({
+  args: {
+    jti: v.string(),
+    revoked_at_epoch: v.number(),
+    expires_at_epoch: v.number(),
+  },
+  handler: async (ctx, args) => {
+    const existing = await ctx.db
+      .query("session_revocations")
+      .withIndex("by_jti", (q) => q.eq("jti", args.jti))
+      .first();
+    if (!existing) {
+      await ctx.db.insert("session_revocations", args);
+    }
+    // Opportunistic bounded cleanup of expired revocations
+    const expired = await ctx.db
+      .query("session_revocations")
+      .withIndex("by_expires_at", (q) => q.lt("expires_at_epoch", args.revoked_at_epoch))
+      .take(25);
+    for (const row of expired) {
+      await ctx.db.delete(row._id);
+    }
+    return { ok: true };
+  },
+});
+
+export const isSessionRevoked = internalQuery({
+  args: { jti: v.string() },
+  handler: async (ctx, args) => {
+    const row = await ctx.db
+      .query("session_revocations")
+      .withIndex("by_jti", (q) => q.eq("jti", args.jti))
+      .first();
+    return { revoked: Boolean(row) };
+  },
+});
+
+export const checkLoginThrottle = internalQuery({
+  args: { client_key: v.string(), now_epoch: v.number() },
+  handler: async (ctx, args) => {
+    const row = await ctx.db
+      .query("login_throttle")
+      .withIndex("by_client_key", (q) => q.eq("client_key", args.client_key))
+      .first();
+    if (!row) {
+      return { blocked: false, retry_after_seconds: 0, failed_attempts: 0 };
+    }
+    if (row.locked_until_epoch > args.now_epoch) {
+      return {
+        blocked: true,
+        retry_after_seconds: Math.ceil(row.locked_until_epoch - args.now_epoch),
+        failed_attempts: row.failed_attempts,
+      };
+    }
+    return { blocked: false, retry_after_seconds: 0, failed_attempts: row.failed_attempts };
+  },
+});
+
+export const recordLoginFailure = internalMutation({
+  args: {
+    client_key: v.string(),
+    now_epoch: v.number(),
+    max_attempts: v.number(),
+    window_seconds: v.number(),
+    cooldown_seconds: v.number(),
+  },
+  handler: async (ctx, args) => {
+    const row = await ctx.db
+      .query("login_throttle")
+      .withIndex("by_client_key", (q) => q.eq("client_key", args.client_key))
+      .first();
+    if (!row || args.now_epoch - row.first_failed_epoch > args.window_seconds) {
+      const doc = {
+        client_key: args.client_key,
+        failed_attempts: 1,
+        first_failed_epoch: args.now_epoch,
+        locked_until_epoch: 0,
+        updated_at_epoch: args.now_epoch,
+      };
+      if (row) {
+        await ctx.db.patch(row._id, doc);
+      } else {
+        await ctx.db.insert("login_throttle", doc);
+      }
+      return { blocked: false, failed_attempts: 1, retry_after_seconds: 0 };
+    }
+    const nextAttempts = row.failed_attempts + 1;
+    const lockedUntil = nextAttempts >= args.max_attempts ? args.now_epoch + args.cooldown_seconds : 0;
+    await ctx.db.patch(row._id, {
+      failed_attempts: nextAttempts,
+      locked_until_epoch: lockedUntil,
+      updated_at_epoch: args.now_epoch,
+    });
+    return {
+      blocked: lockedUntil > args.now_epoch,
+      failed_attempts: nextAttempts,
+      retry_after_seconds: lockedUntil > args.now_epoch ? args.cooldown_seconds : 0,
+    };
+  },
+});
+
+export const resetLoginThrottle = internalMutation({
+  args: { client_key: v.string() },
+  handler: async (ctx, args) => {
+    const row = await ctx.db
+      .query("login_throttle")
+      .withIndex("by_client_key", (q) => q.eq("client_key", args.client_key))
+      .first();
+    if (row) {
+      await ctx.db.delete(row._id);
     }
     return { ok: true };
   },

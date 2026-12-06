@@ -19,6 +19,8 @@ services:
         sync: false
       - key: CONVEX_DEPLOY_KEY
         sync: false
+      - key: SUKOON_CONVEX_GATEWAY_SECRET
+        sync: false
       - key: SUKOON_SESSION_SECRET
         sync: false
       - key: SUKOON_RAM_CEILING_MB

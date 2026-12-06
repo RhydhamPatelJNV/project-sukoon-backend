@@ -276,28 +276,39 @@ class ValidationEngine:
             }
 
         regimes: Dict[str, List[float]] = {"calm": [], "normal": [], "volatile": []}
+        episodes: Dict[str, List[List[float]]] = {"calm": [], "normal": [], "volatile": []}
+        prev_label: Optional[str] = None
         for t in range(lookback, len(periodic_returns)):
             prior_vol = [float(v) for v in market_volatility[max(0, t - lookback) : t] if math.isfinite(float(v))]
             curr_vol = float(market_volatility[t])
             curr_ret = float(periodic_returns[t])
             if not prior_vol or not math.isfinite(curr_vol) or not math.isfinite(curr_ret):
+                prev_label = None
                 continue
             q33 = float(np.quantile(prior_vol, 0.33))
             q67 = float(np.quantile(prior_vol, 0.67))
             if curr_vol <= q33:
-                regimes["calm"].append(curr_ret)
+                label = "calm"
             elif curr_vol >= q67:
-                regimes["volatile"].append(curr_ret)
+                label = "volatile"
             else:
-                regimes["normal"].append(curr_ret)
+                label = "normal"
+            regimes[label].append(curr_ret)
+            if label != prev_label:
+                episodes[label].append([curr_ret])
+            else:
+                episodes[label][-1].append(curr_ret)
+            prev_label = label
 
         counts = {k: len(v) for k, v in regimes.items()}
+        episode_counts = {k: len(v) for k, v in episodes.items()}
         if any(c < min_per_regime for c in counts.values()):
             return {
                 "status": "INSUFFICIENT_EVIDENCE",
                 "threshold_method": "prior_rolling_terciles",
                 "lookback": lookback,
                 "regime_counts": counts,
+                "episode_counts": episode_counts,
                 "is_valid": False,
             }
 
@@ -307,11 +318,15 @@ class ValidationEngine:
             for k, v in regimes.items()
         }
         max_dds = {}
-        for k, v in regimes.items():
-            eq = np.cumprod(1.0 + np.array(v, dtype=np.float64))
-            rm = np.maximum.accumulate(eq)
-            dd = float(abs(np.min((eq - rm) / rm))) if len(eq) > 0 else 0.0
-            max_dds[k] = round(dd, 4)
+        for k, ep_list in episodes.items():
+            worst_dd = 0.0
+            for ep in ep_list:
+                eq = np.concatenate([np.array([1.0], dtype=np.float64), np.cumprod(1.0 + np.array(ep, dtype=np.float64))])
+                rm = np.maximum.accumulate(eq)
+                dd = float(abs(np.min((eq / rm) - 1.0))) if len(eq) > 0 else 0.0
+                if dd > worst_dd:
+                    worst_dd = dd
+            max_dds[k] = round(worst_dd, 4)
         valid = all(m > -0.005 for m in means.values()) and all(d <= 0.15 for d in max_dds.values())
         return {
             "status": "EVALUATED",
@@ -319,6 +334,7 @@ class ValidationEngine:
             "lookback": lookback,
             "min_per_regime": min_per_regime,
             "regime_counts": counts,
+            "episode_counts": episode_counts,
             "regime_means": means,
             "regime_std_errors": std_errors,
             "regime_max_drawdowns": max_dds,

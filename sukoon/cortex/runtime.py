@@ -129,28 +129,57 @@ class CortexRuntime:
                         headers={"Authorization": f"Bearer {self.groq_api_key}"},
                     )
                 if resp.status_code == 200:
-                    data = resp.json()
-                    model_ids = [m.get("id") for m in (data.get("data") or []) if isinstance(m, dict) and m.get("id")]
-                    if model_ids and self.model_id not in model_ids:
+                    try:
+                        data = resp.json()
+                    except Exception:
+                        data = None
+                    raw_models = data.get("data") if isinstance(data, dict) else None
+                    if not isinstance(raw_models, list) or len(raw_models) == 0:
                         res = {
-                            "status": "MODEL_UNSUPPORTED",
+                            "status": "UNAVAILABLE",
                             "connected": False,
                             "is_mock": False,
                             "provider": "Groq Cloud",
                             "model_id": self.model_id,
-                            "reason": f"Configured GROQ_MODEL_ID '{self.model_id}' is not available on this Groq account.",
+                            "reason": "Groq Cloud model-list response was empty or malformed.",
                             "checked_at_utc": checked_at,
                         }
                     else:
-                        res = {
-                            "status": "CONNECTED",
-                            "connected": True,
-                            "is_mock": False,
-                            "provider": "Groq Cloud",
-                            "model_id": self.model_id,
-                            "reason": "Groq Cloud authenticated and model verified.",
-                            "checked_at_utc": checked_at,
-                        }
+                        model_ids = [
+                            m.get("id")
+                            for m in raw_models
+                            if isinstance(m, dict) and isinstance(m.get("id"), str) and m.get("id").strip()
+                        ]
+                        if not model_ids:
+                            res = {
+                                "status": "UNAVAILABLE",
+                                "connected": False,
+                                "is_mock": False,
+                                "provider": "Groq Cloud",
+                                "model_id": self.model_id,
+                                "reason": "Groq Cloud model-list contained no valid model IDs.",
+                                "checked_at_utc": checked_at,
+                            }
+                        elif self.model_id not in model_ids:
+                            res = {
+                                "status": "MODEL_UNSUPPORTED",
+                                "connected": False,
+                                "is_mock": False,
+                                "provider": "Groq Cloud",
+                                "model_id": self.model_id,
+                                "reason": f"Configured GROQ_MODEL_ID '{self.model_id}' is not available on this Groq account.",
+                                "checked_at_utc": checked_at,
+                            }
+                        else:
+                            res = {
+                                "status": "CONNECTED",
+                                "connected": True,
+                                "is_mock": False,
+                                "provider": "Groq Cloud",
+                                "model_id": self.model_id,
+                                "reason": "Groq Cloud authenticated and model verified.",
+                                "checked_at_utc": checked_at,
+                            }
                 elif resp.status_code in (401, 403):
                     res = {
                         "status": "AUTH_FAILED",

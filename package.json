@@ -3,9 +3,12 @@
   "version": "1.0.0",
   "private": true,
   "scripts": {
-    "convex:deploy": "convex deploy --prod"
+    "convex:deploy": "convex deploy --prod",
+    "convex:typecheck": "tsc -p convex/tsconfig.json --noEmit"
   },
   "devDependencies": {
-    "convex": "^1.51.0"
+    "@types/node": "^20.11.0",
+    "convex": "^1.51.0",
+    "typescript": "^5.3.3"
   }
 }

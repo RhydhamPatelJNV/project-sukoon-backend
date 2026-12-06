@@ -146,3 +146,81 @@ def clear_session_cookie(response: Response, request: Request, deploy_env: str) 
 
 def format_exp_utc(exp_ts: int) -> str:
     return datetime.fromtimestamp(exp_ts, tz=timezone.utc).isoformat()
+
+
+# Local in-process fallback stores when Convex is not active (e.g. local dev/testing)
+_LOCAL_REVOKED_JTIS: Dict[str, int] = {}
+_LOCAL_LOGIN_THROTTLE: Dict[str, Dict[str, int]] = {}
+
+
+def revoke_session_jti(jti: str, exp_epoch: int, ledger: Any = None) -> None:
+    now_epoch = int(time.time())
+    if ledger is not None and getattr(ledger, "backend_type", "sqlite") == "convex" and getattr(ledger, "convex", None) is not None:
+        ledger.convex.revoke_session(jti=jti, revoked_at_epoch=now_epoch, expires_at_epoch=exp_epoch)
+        return
+    _LOCAL_REVOKED_JTIS[jti] = exp_epoch
+    # Opportunistic cleanup of expired local revocations
+    for k in [k for k, v in _LOCAL_REVOKED_JTIS.items() if v < now_epoch]:
+        _LOCAL_REVOKED_JTIS.pop(k, None)
+
+
+def is_session_jti_revoked(jti: str, ledger: Any = None) -> bool:
+    if not jti:
+        return True
+    if ledger is not None and getattr(ledger, "backend_type", "sqlite") == "convex" and getattr(ledger, "convex", None) is not None:
+        return ledger.convex.is_session_revoked(jti)
+    exp = _LOCAL_REVOKED_JTIS.get(jti)
+    if exp is None:
+        return False
+    return True
+
+
+def _client_throttle_key(request: Request) -> str:
+    fwd = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+    ip = fwd or (request.client.host if request.client else "unknown")
+    return hashlib.sha256(ip.encode("utf-8")).hexdigest()[:24]
+
+
+def check_login_throttle(request: Request, ledger: Any = None) -> Tuple[bool, int]:
+    now_epoch = int(time.time())
+    key = _client_throttle_key(request)
+    if ledger is not None and getattr(ledger, "backend_type", "sqlite") == "convex" and getattr(ledger, "convex", None) is not None:
+        res = ledger.convex.check_login_throttle(client_key=key, now_epoch=now_epoch)
+        return bool(res.get("blocked", False)), int(res.get("retry_after_seconds", 0))
+    entry = _LOCAL_LOGIN_THROTTLE.get(key)
+    if not entry:
+        return False, 0
+    if entry["locked_until"] > now_epoch:
+        return True, entry["locked_until"] - now_epoch
+    return False, 0
+
+
+def record_login_failure(request: Request, ledger: Any = None, max_attempts: int = 5, window_seconds: int = 300, cooldown_seconds: int = 300) -> Tuple[bool, int]:
+    now_epoch = int(time.time())
+    key = _client_throttle_key(request)
+    if ledger is not None and getattr(ledger, "backend_type", "sqlite") == "convex" and getattr(ledger, "convex", None) is not None:
+        res = ledger.convex.record_login_failure(
+            client_key=key,
+            now_epoch=now_epoch,
+            max_attempts=max_attempts,
+            window_seconds=window_seconds,
+            cooldown_seconds=cooldown_seconds,
+        )
+        return bool(res.get("blocked", False)), int(res.get("retry_after_seconds", 0))
+    entry = _LOCAL_LOGIN_THROTTLE.get(key)
+    if not entry or (now_epoch - entry["first_failed"]) > window_seconds:
+        _LOCAL_LOGIN_THROTTLE[key] = {"count": 1, "first_failed": now_epoch, "locked_until": 0}
+        return False, 0
+    entry["count"] += 1
+    if entry["count"] >= max_attempts:
+        entry["locked_until"] = now_epoch + cooldown_seconds
+        return True, cooldown_seconds
+    return False, 0
+
+
+def reset_login_throttle(request: Request, ledger: Any = None) -> None:
+    key = _client_throttle_key(request)
+    if ledger is not None and getattr(ledger, "backend_type", "sqlite") == "convex" and getattr(ledger, "convex", None) is not None:
+        ledger.convex.reset_login_throttle(client_key=key)
+        return
+    _LOCAL_LOGIN_THROTTLE.pop(key, None)

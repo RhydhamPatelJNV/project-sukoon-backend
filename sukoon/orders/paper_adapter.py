@@ -667,25 +667,30 @@ class PaperPortfolio:
             return {"verified": True, "replayed_fills": 0, "cash_delta": 0.0, "position_mismatches": []}
         if getattr(self.ledger, "backend_type", "sqlite") == "convex" and self.ledger.convex is not None:
             snap = self.ledger.convex.query("sukoon:getPortfolioSnapshot", {}) or {}
-            fills_raw = sorted(snap.get("fills") or [], key=lambda f: f.get("_creationTime", 0))
-            rows = [
-                (
-                    f.get("fill_uid", ""),
-                    f.get("order_id", ""),
-                    f.get("symbol", ""),
-                    f.get("action", "BUY"),
-                    f.get("delta_qty", "0"),
-                    f.get("incremental_price", "0"),
-                    f.get("fee", "0"),
-                    f.get("processed_at_utc", ""),
-                )
-                for f in fills_raw
-            ]
+            fills_raw = sorted(
+                snap.get("fills") or [],
+                key=lambda f: (str(f.get("processed_at_utc", "")), float(f.get("_creationTime", 0)), str(f.get("fill_uid", ""))),
+            )
+            rows = []
+            for f in fills_raw:
+                for req_field in ("fill_uid", "order_id", "symbol", "action", "delta_qty", "incremental_price", "fee", "processed_at_utc"):
+                    if f.get(req_field) is None or str(f.get(req_field)).strip() == "":
+                        raise PersistenceError(f"Corrupt Convex fill_event missing required field '{req_field}'")
+                rows.append((
+                    f["fill_uid"],
+                    f["order_id"],
+                    f["symbol"],
+                    f["action"],
+                    f["delta_qty"],
+                    f["incremental_price"],
+                    f["fee"],
+                    f["processed_at_utc"],
+                ))
         else:
             conn = self.ledger._get_connection()
             try:
                 rows = conn.execute(
-                    "SELECT fill_uid, order_id, symbol, action, delta_qty, incremental_price, fee, processed_at_utc FROM fill_events ORDER BY rowid ASC"
+                    "SELECT fill_uid, order_id, symbol, action, delta_qty, incremental_price, fee, processed_at_utc FROM fill_events ORDER BY processed_at_utc ASC, rowid ASC"
                 ).fetchall()
             finally:
                 if self.ledger._shared_conn is None:
@@ -693,13 +698,21 @@ class PaperPortfolio:
 
         replay = PaperPortfolio(initial_cash=self.initial_cash, persistence_path=None, offline_mode=True, ledger=None)
         for r in rows:
+            qty_parsed = _parse_broker_qty(r[4])
+            qty_dec = Decimal(str(qty_parsed))
+            price_dec = Decimal(str(r[5]))
+            fee_dec = Decimal(str(r[6]))
+            if not (qty_dec.is_finite() and price_dec.is_finite() and fee_dec.is_finite()):
+                raise PersistenceError(f"Non-finite numeric field in fill_event '{r[0]}'")
+            if qty_dec <= 0 or price_dec <= 0 or fee_dec < 0:
+                raise PersistenceError(f"Invalid fill_event quantities/prices in '{r[0]}': qty={qty_dec}, price={price_dec}, fee={fee_dec}")
             fr = FillResult(
                 order_id=r[1],
                 symbol=r[2],
                 action=OrderAction(r[3]),
-                filled_qty=_parse_broker_qty(r[4]),
-                fill_price=float(Decimal(str(r[5]))),
-                commission=float(Decimal(str(r[6]))),
+                filled_qty=qty_parsed,
+                fill_price=float(price_dec),
+                commission=float(fee_dec),
                 slippage_bps=0.0,
                 is_complete=True,
                 timestamp_utc=r[7],

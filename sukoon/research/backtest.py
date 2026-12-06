@@ -302,23 +302,28 @@ class BacktestEngine:
                 period_metrics=empty_pm,
             )
 
+        if annualization_factor <= 0:
+            raise ValueError(f"annualization_factor must be positive, got {annualization_factor}")
         returns = np.array(series_src, dtype=np.float64)
+        if np.any(~np.isfinite(returns)) or np.any(returns <= -1.0):
+            raise ValueError("Invalid return value: returns must be finite and > -1.0")
         n_samples = len(returns)
 
-        cum_equity = np.cumprod(1.0 + returns)
-        total_return = float(cum_equity[-1] - 1.0)
+        # Equity path with initial capital equity[0] = 1.0
+        equity_path = np.concatenate([np.array([1.0], dtype=np.float64), np.cumprod(1.0 + returns)])
+        total_return = float(equity_path[-1] - 1.0)
 
         # Geometric CAGR over elapsed calendar years (or observed period count / annualization_factor)
         years = float(elapsed_years) if (elapsed_years is not None and elapsed_years > 0) else max(n_samples / annualization_factor, 1.0 / annualization_factor)
-        if cum_equity[-1] > 0:
-            log_eq = math.log(float(cum_equity[-1]))
+        if equity_path[-1] > 0:
+            log_eq = math.log(float(equity_path[-1]))
             exp_val = min(50.0, max(-50.0, log_eq / max(years, 1e-6)))
             cagr = math.exp(exp_val) - 1.0
         else:
             cagr = -1.0
 
-        running_max = np.maximum.accumulate(cum_equity)
-        drawdowns = (cum_equity - running_max) / running_max
+        running_max = np.maximum.accumulate(equity_path)
+        drawdowns = (equity_path / running_max) - 1.0
         max_dd = float(np.min(drawdowns)) if len(drawdowns) > 0 else 0.0
         abs_max_dd = abs(max_dd)
 
@@ -329,11 +334,13 @@ class BacktestEngine:
         ann_ret_arith = mean_excess * annualization_factor
         sharpe = (ann_ret_arith / ann_vol) if ann_vol > 1e-9 else 0.0
 
-        # Downside deviation against MAR (Sortino)
-        downside_diff = np.minimum(0.0, returns - mar_periodic)
+        # Downside deviation and excess return against MAR (Sortino)
+        mar_excess = returns - mar_periodic
+        ann_mar_excess = float(np.mean(mar_excess)) * annualization_factor
+        downside_diff = np.minimum(0.0, mar_excess)
         downside_dev = math.sqrt(float(np.mean(downside_diff ** 2)))
         ann_downside_vol = downside_dev * math.sqrt(annualization_factor)
-        sortino = (ann_ret_arith / ann_downside_vol) if ann_downside_vol > 1e-9 else 0.0
+        sortino = (ann_mar_excess / ann_downside_vol) if ann_downside_vol > 1e-9 else 0.0
 
         calmar = (cagr / abs_max_dd) if abs_max_dd > 1e-6 else 0.0
 
