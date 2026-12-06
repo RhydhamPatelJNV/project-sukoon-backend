@@ -1142,32 +1142,32 @@ class StrategyEvolutionManager:
     ) -> Tuple[Dict[str, List[List[float]]], List[Dict[str, Any]]]:
         """
         Builds a deterministic >=20-candidate x 8-block CSCV return matrix strictly from
-        train/validation (`dev_bars`) data only, never from holdout bars or client payloads.
-        Uses equal-sized contiguous blocks (differing by at most 1 observation) and verifies
-        all candidates share identical return timestamps and block boundaries.
+        persisted development-only candidate trials in `experiment_registry` (including the
+        selected candidate), evaluated on `dev_bars` only (never holdout bars or client payloads).
+        Returns empty ({}, []) if fewer than `min_candidates` persisted trials exist.
         """
         if len(dev_bars) < max(40, n_blocks * 4):
             return {}, []
-        base = normalize_parameters(strat.parameters)
-        candidates: List[Dict[str, Any]] = []
-        fast_base = int(base.get("fast_period", 5))
-        slow_base = int(base.get("slow_period", 20))
-        lookback_base = int(base.get("lookback_period", base.get("rsi_period", 14)))
-        for f_off in (-2, -1, 0, 1, 2):
-            for s_off in (-4, -2, 0, 2):
-                cand = dict(base)
-                if "fast_period" in cand or strat.factor_type == FactorType.MOMENTUM:
-                    f_val = max(2, fast_base + f_off)
-                    s_val = max(f_val + 2, slow_base + s_off)
-                    cand["fast_period"] = f_val
-                    cand["slow_period"] = s_val
-                else:
-                    cand["lookback_period"] = max(3, lookback_base + f_off + s_off)
-                candidates.append(normalize_parameters(cand))
-                if len(candidates) >= min_candidates:
-                    break
-            if len(candidates) >= min_candidates:
-                break
+
+        persisted_trials = self.experiment_registry.list_candidate_trials(strat.strategy_id, limit=200)
+        selected_norm = normalize_parameters(strat.parameters)
+        candidates_by_key: Dict[str, Dict[str, Any]] = {}
+        selected_key = json.dumps(selected_norm, sort_keys=True)
+        candidates_by_key[selected_key] = selected_norm
+
+        for tr in persisted_trials:
+            try:
+                norm_p = normalize_parameters(tr["params"])
+            except Exception:
+                continue
+            key = json.dumps(norm_p, sort_keys=True)
+            if key not in candidates_by_key:
+                candidates_by_key[key] = norm_p
+
+        if len(candidates_by_key) < min_candidates:
+            return {}, []
+
+        candidates = list(candidates_by_key.values())
 
         raw_runs: List[Tuple[List[str], List[float]]] = []
         common_ts_set: Optional[set[str]] = None

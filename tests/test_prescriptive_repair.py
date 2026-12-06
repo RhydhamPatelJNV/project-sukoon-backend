@@ -216,6 +216,25 @@ class TestPrescriptivePersonalTradingRepair(unittest.TestCase):
         mgr.strategies["AUTO_EMA_TREND_MOMENTUM"].universe = ["SPY"]
         mgr.strategies["AUTO_EMA_TREND_MOMENTUM"].parameters = {"fast_period": 5, "slow_period": 15, "rsi_min": 30.0, "rsi_max": 95.0, "take_profit_pct": 5.0, "stop_loss_pct": 3.0}
         mgr.save_to_disk()
+        idx = 0
+        for f in (3, 4, 5, 6, 7):
+            for s in (11, 13, 15, 17):
+                p = dict(mgr.strategies["AUTO_EMA_TREND_MOMENTUM"].parameters)
+                p["fast_period"] = f
+                p["slow_period"] = s
+                mgr.experiment_registry.record_trial(
+                    experiment_id=f"exp-presc-{idx}",
+                    strategy_id="AUTO_EMA_TREND_MOMENTUM",
+                    strategy_family="MOMENTUM",
+                    symbol_universe=["SPY"],
+                    parameters=p,
+                    sample_count=576,
+                    observed_sharpe=1.2,
+                    deflated_sharpe_p_value=0.05,
+                    passed_validation=(f == 5 and s == 15),
+                    data_window="train_val",
+                )
+                idx += 1
 
         # Pass volatility points matching holdout
         bt_preview = split_chronological_bars(qual_bars)["holdout"]

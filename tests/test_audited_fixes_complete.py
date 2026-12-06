@@ -346,22 +346,64 @@ class TestAuditedFixesComplete(unittest.TestCase):
         self.assertEqual(res["total_events"], 520)
 
     def test_cscv_equal_blocks_divisible_and_non_divisible_and_mismatched_rejection(self):
-        # Non-divisible length -> block sizes differ by at most 1
-        base = datetime(2025, 1, 2, 14, 30, tzinfo=timezone.utc)
-        bars = []
-        px = 100.0
-        for i in range(105):
-            px += 0.2
-            bars.append({
-                "timestamp_utc": (base + timedelta(days=i)).isoformat(),
-                "open": px - 0.1, "high": px + 0.3, "low": px - 0.3, "close": px, "volume": 500000,
-            })
-        mgr = StrategyEvolutionManager(persistence_path=None)
-        strat = mgr.strategies["AUTO_EMA_TREND_MOMENTUM"]
-        mat, meta = mgr._build_server_cscv_matrix(strat, bars, 252.0, n_blocks=8, min_candidates=20)
-        self.assertEqual(len(meta), 8)
-        counts = [m["count"] for m in meta]
-        self.assertLessEqual(max(counts) - min(counts), 1)
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ledger = EventLedger(db_path=os.path.join(tmpdir, "cscv_blocks.db"))
+            base = datetime(2025, 1, 2, 14, 30, tzinfo=timezone.utc)
+            bars = []
+            px = 100.0
+            for i in range(105):
+                px += 0.2
+                bars.append({
+                    "timestamp_utc": (base + timedelta(days=i)).isoformat(),
+                    "open": px - 0.1, "high": px + 0.3, "low": px - 0.3, "close": px, "volume": 500000,
+                })
+            mgr = StrategyEvolutionManager(persistence_path=None, ledger=ledger)
+            strat = mgr.strategies["AUTO_EMA_TREND_MOMENTUM"]
+            # Without persisted trials -> missing/incomplete returns empty
+            empty_mat, empty_meta = mgr._build_server_cscv_matrix(strat, bars, 252.0, n_blocks=8, min_candidates=20)
+            self.assertEqual(empty_mat, {})
+            self.assertEqual(empty_meta, [])
+
+            # Seed 20 persisted development-only trials
+            idx = 0
+            for f in (3, 4, 5, 6, 7):
+                for s in (11, 13, 15, 17):
+                    p = dict(strat.parameters)
+                    p["fast_period"] = f
+                    p["slow_period"] = s
+                    mgr.experiment_registry.record_trial(
+                        experiment_id=f"exp-blk-{idx}",
+                        strategy_id="AUTO_EMA_TREND_MOMENTUM",
+                        strategy_family="MOMENTUM",
+                        symbol_universe=["SPY"],
+                        parameters=p,
+                        sample_count=105,
+                        observed_sharpe=1.0,
+                        deflated_sharpe_p_value=0.05,
+                        passed_validation=(idx == 0),
+                        data_window="train_val",
+                    )
+                    idx += 1
+
+            mat, meta = mgr._build_server_cscv_matrix(strat, bars, 252.0, n_blocks=8, min_candidates=20)
+            self.assertEqual(len(meta), 8)
+            counts = [m["count"] for m in meta]
+            self.assertLessEqual(max(counts) - min(counts), 1)
+
+            # High PBO (> 0.20) rejection check
+            high_pbo_mat = {}
+            for k in range(20):
+                # Alternating blocks so best-IS is worst-OOS -> PBO = 1.0
+                if k < 10:
+                    high_pbo_mat[f"C_{k}"] = [[0.03, 0.02], [-0.02, -0.01]] * 4
+                else:
+                    high_pbo_mat[f"C_{k}"] = [[-0.02, -0.01], [0.03, 0.02]] * 4
+            hi_res = ValidationEngine.evaluate_cscv_pbo(high_pbo_mat, n_splits=8, min_candidates=20, max_pbo=0.20)
+            self.assertEqual(hi_res["status"], "EVALUATED")
+            self.assertGreater(hi_res["pbo"], 0.20)
+            self.assertFalse(hi_res["is_valid"])
+
         # Mismatched block lengths rejected by evaluate_cscv_pbo
         bad_mat = {
             "A": [[0.01, 0.02]] * 8,
@@ -370,6 +412,97 @@ class TestAuditedFixesComplete(unittest.TestCase):
         bad_res = ValidationEngine.evaluate_cscv_pbo(bad_mat)
         self.assertFalse(bad_res["is_valid"])
         self.assertEqual(bad_res["status"], "INSUFFICIENT_EVIDENCE")
+
+    def test_bounded_all_legacy_fill_replay_memory_and_out_of_order_rejection(self):
+        import tracemalloc
+        total_fills = 1200
+        start_dt = datetime(2025, 1, 1, 0, 0, tzinfo=timezone.utc)
+
+        def _gen_page(cursor):
+            off = int(cursor) if cursor is not None else 0
+            end = min(total_fills, off + 200)
+            items = [
+                {
+                    "fill_uid": f"leg-{i:04d}",
+                    "order_id": f"ord-{i:04d}",
+                    "symbol": "SPY",
+                    "action": "BUY",
+                    "delta_qty": "1",
+                    "incremental_price": "100.0",
+                    "fee": "0.0",
+                    "processed_at_utc": (start_dt + timedelta(seconds=i)).isoformat(),
+                    "_creationTime": float(i),
+                }
+                for i in range(off, end)
+            ]
+            done = end >= total_fills
+            return {"items": items, "continue_cursor": None if done else str(end), "is_done": done}
+
+        mock_convex = MagicMock()
+        mock_convex.query.side_effect = lambda op, args=None: (
+            {"state_revision": 0} if op == "sukoon:getAccountRevision"
+            else _gen_page((args or {}).get("cursor")) if op == "sukoon:queryFillsPage"
+            else {}
+        )
+        ledger = EventLedger(convex_store=mock_convex)
+        port = PaperPortfolio(initial_cash=500_000.0, persistence_path=None, offline_mode=True, ledger=None)
+        port.ledger = ledger
+        port.cash = 500_000.0 - (1200 * 100.0)
+        port.positions = {"SPY": 1200}
+
+        tracemalloc.start()
+        res = port.rebuild_projections_from_fills()
+        _, peak_bytes = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+
+        self.assertTrue(res["verified"])
+        self.assertEqual(res["replayed_fills"], 1200)
+        self.assertLess(peak_bytes, 5 * 1024 * 1024)  # Strictly bounded well under 5 MiB
+
+        # Legacy fill arriving out-of-order beyond flushed window must fail closed
+        def _bad_page(cursor):
+            if cursor is None:
+                return {
+                    "items": [
+                        {
+                            "fill_uid": f"leg-{i:04d}",
+                            "order_id": f"ord-{i:04d}",
+                            "symbol": "SPY",
+                            "action": "BUY",
+                            "delta_qty": "1",
+                            "incremental_price": "100.0",
+                            "fee": "0.0",
+                            "processed_at_utc": (start_dt + timedelta(seconds=i + 100)).isoformat(),
+                            "_creationTime": float(i),
+                        }
+                        for i in range(400)
+                    ],
+                    "continue_cursor": "400",
+                    "is_done": False,
+                }
+            return {
+                "items": [{
+                    "fill_uid": "leg-too-old",
+                    "order_id": "ord-old",
+                    "symbol": "SPY",
+                    "action": "BUY",
+                    "delta_qty": "1",
+                    "incremental_price": "100.0",
+                    "fee": "0.0",
+                    "processed_at_utc": start_dt.isoformat(),
+                    "_creationTime": 999.0,
+                }],
+                "continue_cursor": None,
+                "is_done": True,
+            }
+
+        mock_convex.query.side_effect = lambda op, args=None: (
+            {"state_revision": 0} if op == "sukoon:getAccountRevision"
+            else _bad_page((args or {}).get("cursor")) if op == "sukoon:queryFillsPage"
+            else {}
+        )
+        with self.assertRaises(PersistenceError):
+            port.rebuild_projections_from_fills()
 
 
 if __name__ == "__main__":

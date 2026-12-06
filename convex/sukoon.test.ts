@@ -275,7 +275,7 @@ describe("Convex Sukoon core & governance invariants", () => {
     expect(okRes.holdout_conflict).toBe(false);
     expect(okRes.idempotent_retry).toBe(false);
 
-    // 5. Same-reservation retry is idempotent
+    // 5. Same-reservation retry with identical payload is idempotent
     const retryRes = await t.mutation(internal.governance.saveQualificationAndConsumeHoldout, {
       qualification_id: "q-ok-1",
       strategy_id: "S_ATOM",
@@ -293,6 +293,95 @@ describe("Convex Sukoon core & governance invariants", () => {
     });
     expect(retryRes.holdout_conflict).toBe(false);
     expect(retryRes.idempotent_retry).toBe(true);
+
+    // 5b. Altered-payload retry from same reservation fails closed
+    const alteredRetry = await t.mutation(internal.governance.saveQualificationAndConsumeHoldout, {
+      qualification_id: "q-ok-1",
+      strategy_id: "S_ATOM",
+      strategy_version: "1.0",
+      parameter_hash: "ph1",
+      experiment_id: "exp1",
+      backtest_config_hash: "bh1",
+      code_version: "sha1",
+      decision: "PASS",
+      payload_json: "{\"tampered\":true}",
+      evaluated_at_utc: "2026-01-01T00:02:00Z",
+      attempt_id: "att-retry-altered",
+      holdout_key: "S_ATOM:2025-01-01:2025-02-01",
+      reservation_id: "res-atom-1",
+    });
+    expect(alteredRetry.holdout_conflict).toBe(true);
+    expect(alteredRetry.reason).toBe("HOLDOUT_RETRY_PAYLOAD_MISMATCH");
+
+    // 5c. CONSUMED is terminal: finalizeHoldout cannot transition out of CONSUMED
+    await expect(
+      t.mutation(internal.governance.finalizeHoldout, {
+        holdout_key: "S_ATOM:2025-01-01:2025-02-01",
+        reservation_id: "res-atom-1",
+        state: "ABORTED",
+        finalized_at_utc: "2026-01-01T00:03:00Z",
+      })
+    ).rejects.toThrow(/HOLDOUT_INVALID_TRANSITION/);
+
+    // 5d. Idempotent reserveHoldout retry + ABORTED reuse patches existing row without duplicates
+    const rAbr1 = await t.mutation(internal.governance.reserveHoldout, {
+      holdout_key: "S_ABR:2025-01-01:2025-02-01",
+      reservation_id: "res-abr-1",
+      strategy_id: "S_ABR",
+      strategy_version: "1.0",
+      parameter_hash: "ph1",
+      dataset_manifest_id: "m1",
+      start_epoch_ms: 1_735_689_600_000,
+      end_epoch_ms: 1_738_368_000_000,
+      embargo_ms: 86_400_000,
+      reserved_at_utc: "2026-01-01T00:00:00Z",
+    });
+    expect(rAbr1.reserved).toBe(true);
+
+    const rAbrRetry = await t.mutation(internal.governance.reserveHoldout, {
+      holdout_key: "S_ABR:2025-01-01:2025-02-01",
+      reservation_id: "res-abr-1",
+      strategy_id: "S_ABR",
+      strategy_version: "1.0",
+      parameter_hash: "ph1",
+      dataset_manifest_id: "m1",
+      start_epoch_ms: 1_735_689_600_000,
+      end_epoch_ms: 1_738_368_000_000,
+      embargo_ms: 86_400_000,
+      reserved_at_utc: "2026-01-01T00:00:00Z",
+    });
+    expect(rAbrRetry.reserved).toBe(true);
+    expect(rAbrRetry.idempotent_retry).toBe(true);
+
+    await expect(
+      t.mutation(internal.governance.finalizeHoldout, {
+        holdout_key: "S_ABR:2025-01-01:2025-02-01",
+        reservation_id: "res-abr-1",
+        state: "INVALID_STATE",
+        finalized_at_utc: "2026-01-01T00:01:00Z",
+      })
+    ).rejects.toThrow(/INVALID_FINALIZE_STATE/);
+
+    await t.mutation(internal.governance.finalizeHoldout, {
+      holdout_key: "S_ABR:2025-01-01:2025-02-01",
+      reservation_id: "res-abr-1",
+      state: "ABORTED",
+      finalized_at_utc: "2026-01-01T00:01:00Z",
+    });
+
+    const rAbr2 = await t.mutation(internal.governance.reserveHoldout, {
+      holdout_key: "S_ABR:2025-01-01:2025-02-01",
+      reservation_id: "res-abr-2",
+      strategy_id: "S_ABR",
+      strategy_version: "1.0",
+      parameter_hash: "ph1",
+      dataset_manifest_id: "m1",
+      start_epoch_ms: 1_735_689_600_000,
+      end_epoch_ms: 1_738_368_000_000,
+      embargo_ms: 86_400_000,
+      reserved_at_utc: "2026-01-01T00:02:00Z",
+    });
+    expect(rAbr2.reserved).toBe(true);
 
     // 6. getPortfolioSnapshot returns only primary portfolio row
     const snap: any = await t.query(internal.sukoon.getPortfolioSnapshot, {});

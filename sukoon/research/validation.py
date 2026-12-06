@@ -510,3 +510,37 @@ class ExperimentRegistry:
         finally:
             if should_close:
                 conn.close()
+
+    def list_candidate_trials(self, strategy_id: str, limit: int = 200) -> List[Dict[str, Any]]:
+        """Returns persisted development-only candidate trials for `strategy_id` from experiment_registry."""
+        import json
+        conn, should_close = self._get_conn()
+        try:
+            rows = conn.execute(
+                "SELECT experiment_id, parameters_json, sharpe_ratio, selected, created_at_utc "
+                "FROM experiment_registry WHERE strategy_id = ? ORDER BY created_at_utc ASC LIMIT ?",
+                (strategy_id, int(limit)),
+            ).fetchall()
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                try:
+                    payload = json.loads(r[1])
+                except Exception:
+                    continue
+                params = payload.get("params") if isinstance(payload, dict) else None
+                if not isinstance(params, dict):
+                    continue
+                data_win = str(payload.get("data_window", "")).lower()
+                if "holdout" in data_win:
+                    continue
+                out.append({
+                    "experiment_id": r[0],
+                    "params": params,
+                    "sharpe_ratio": float(r[2]),
+                    "selected": bool(r[3]),
+                    "created_at_utc": r[4],
+                })
+            return out
+        finally:
+            if should_close:
+                conn.close()

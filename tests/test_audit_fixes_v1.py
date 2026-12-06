@@ -58,6 +58,30 @@ def _make_qualifiable_bars(n: int = 960, start_price: float = 100.0):
     return bars
 
 
+def _seed_candidate_trials(mgr, strategy_id: str, base_params: dict, count: int = 20):
+    idx = 0
+    for f in (3, 4, 5, 6, 7):
+        for s in (11, 13, 15, 17):
+            p = dict(base_params)
+            p["fast_period"] = f
+            p["slow_period"] = s
+            mgr.experiment_registry.record_trial(
+                experiment_id=f"exp-seed-{strategy_id}-{idx}",
+                strategy_id=strategy_id,
+                strategy_family="MOMENTUM",
+                symbol_universe=["SPY"],
+                parameters=p,
+                sample_count=576,
+                observed_sharpe=1.2,
+                deflated_sharpe_p_value=0.05,
+                passed_validation=(f == base_params["fast_period"] and s == base_params["slow_period"]),
+                data_window="train_val",
+            )
+            idx += 1
+            if idx >= count:
+                return
+
+
 def _make_bars(n: int = 240, start_price: float = 100.0, step: float = 0.45):
     base = datetime(2025, 1, 2, 14, 30, tzinfo=timezone.utc)
     bars = []
@@ -175,6 +199,7 @@ class TestAuditFixesV1(unittest.TestCase):
         strat.universe = ["SPY"]
         strat.timeframe = "1Day"
         mgr.save_to_disk()
+        _seed_candidate_trials(mgr, "AUTO_EMA_TREND_MOMENTUM", strat.parameters, count=20)
 
         qual = mgr.evaluate_paper_qualification("AUTO_EMA_TREND_MOMENTUM", historical_bars=bars, market_volatility=vols)
         self.assertTrue(qual["qualified"], qual)
@@ -276,6 +301,7 @@ class TestAuditFixesV1(unittest.TestCase):
         mgr.strategies["AUTO_EMA_TREND_MOMENTUM"].universe = ["SPY"]
         mgr.strategies["AUTO_EMA_TREND_MOMENTUM"].parameters = {"fast_period": 5, "slow_period": 15, "rsi_min": 30.0, "rsi_max": 95.0, "take_profit_pct": 5.0, "stop_loss_pct": 3.0}
         mgr.save_to_disk()
+        _seed_candidate_trials(mgr, "AUTO_EMA_TREND_MOMENTUM", mgr.strategies["AUTO_EMA_TREND_MOMENTUM"].parameters, count=20)
         qual = mgr.evaluate_paper_qualification("AUTO_EMA_TREND_MOMENTUM", historical_bars=bars, market_volatility=vols)
         self.assertTrue(qual["qualified"], qual)
 

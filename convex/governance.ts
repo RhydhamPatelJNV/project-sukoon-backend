@@ -54,6 +54,14 @@ export const reserveHoldout = internalMutation({
       .withIndex("by_holdout_key", (q) => q.eq("holdout_key", args.holdout_key))
       .first();
     if (exact && exact.state !== "ABORTED") {
+      if (exact.state === "RESERVED" && exact.reservation_id === args.reservation_id) {
+        return {
+          reserved: true,
+          conflict: false,
+          reservation_id: args.reservation_id,
+          idempotent_retry: true,
+        };
+      }
       return { reserved: false, conflict: true, reason: "HOLD_OUT_KEY_ALREADY_CONSUMED" };
     }
 
@@ -70,7 +78,6 @@ export const reserveHoldout = internalMutation({
     for (const row of prior) {
       if (row.state === "ABORTED") continue;
       if (row.start_epoch_ms === undefined || row.end_epoch_ms === undefined) {
-        // Legacy row without epoch bounds: only exact key conflict applies (already checked above)
         continue;
       }
       const existingEmbargo = row.embargo_ms ?? 0;
@@ -86,7 +93,7 @@ export const reserveHoldout = internalMutation({
       }
     }
 
-    await ctx.db.insert("consumed_holdouts", {
+    const doc = {
       holdout_key: args.holdout_key,
       reservation_id: args.reservation_id,
       strategy_id: args.strategy_id,
@@ -99,8 +106,15 @@ export const reserveHoldout = internalMutation({
       state: "RESERVED",
       reserved_at_utc: args.reserved_at_utc,
       consumed_at_utc: args.reserved_at_utc,
-    });
-    return { reserved: true, conflict: false, reservation_id: args.reservation_id };
+      finalized_at_utc: undefined,
+      qualification_id: undefined,
+    };
+    if (exact && exact.state === "ABORTED") {
+      await ctx.db.patch(exact._id, doc);
+    } else {
+      await ctx.db.insert("consumed_holdouts", doc);
+    }
+    return { reserved: true, conflict: false, reservation_id: args.reservation_id, idempotent_retry: false };
   },
 });
 
@@ -113,6 +127,9 @@ export const finalizeHoldout = internalMutation({
     finalized_at_utc: v.string(),
   },
   handler: async (ctx, args) => {
+    if (args.state !== "CONSUMED" && args.state !== "ABORTED") {
+      throw new Error(`INVALID_FINALIZE_STATE: ${args.state}`);
+    }
     const row = await ctx.db
       .query("consumed_holdouts")
       .withIndex("by_holdout_key", (q) => q.eq("holdout_key", args.holdout_key))
@@ -120,8 +137,11 @@ export const finalizeHoldout = internalMutation({
     if (!row) {
       throw new Error(`Holdout reservation not found for key ${args.holdout_key}`);
     }
-    if (row.reservation_id && row.reservation_id !== args.reservation_id) {
+    if (!row.reservation_id || row.reservation_id !== args.reservation_id) {
       throw new Error(`Holdout reservation_id mismatch for key ${args.holdout_key}`);
+    }
+    if (row.state !== "RESERVED") {
+      throw new Error(`HOLDOUT_INVALID_TRANSITION: cannot finalize from state ${row.state}`);
     }
     await ctx.db.patch(row._id, {
       state: args.state,
@@ -205,7 +225,28 @@ export const saveQualificationAndConsumeHoldout = internalMutation({
         };
       }
       if (ch.state === "CONSUMED") {
-        // Idempotent retry from the exact same reservation
+        const existingQual = await ctx.db
+          .query("qualification_records")
+          .withIndex("by_qualification_id", (q) => q.eq("qualification_id", args.qualification_id))
+          .first();
+        const identityMatches =
+          ch.qualification_id === args.qualification_id &&
+          existingQual !== null &&
+          existingQual.strategy_id === args.strategy_id &&
+          existingQual.strategy_version === args.strategy_version &&
+          existingQual.parameter_hash === args.parameter_hash &&
+          existingQual.experiment_id === args.experiment_id &&
+          existingQual.backtest_config_hash === args.backtest_config_hash &&
+          existingQual.code_version === args.code_version &&
+          existingQual.decision === args.decision &&
+          existingQual.payload_json === args.payload_json;
+        if (!identityMatches) {
+          return {
+            ok: false,
+            holdout_conflict: true,
+            reason: "HOLDOUT_RETRY_PAYLOAD_MISMATCH",
+          };
+        }
         return {
           ok: true,
           holdout_conflict: false,

@@ -830,16 +830,19 @@ class PaperPortfolio:
             in_sequenced_phase = False
             last_seq = 0
             seen_seqs: set[int] = set()
+            legacy_window_size = 200
             legacy_buffer: List[Dict[str, Any]] = []
+            last_flushed_legacy_ts: Optional[str] = None
 
-            def _flush_legacy_buffer() -> None:
-                nonlocal replayed_count
+            def _flush_legacy_buffer(limit_count: Optional[int] = None) -> None:
+                nonlocal replayed_count, last_flushed_legacy_ts
                 if not legacy_buffer:
                     return
                 legacy_buffer.sort(
                     key=lambda f: (str(f["processed_at_utc"]), float(f.get("_creationTime", 0)), str(f["fill_uid"]))
                 )
-                for lf in legacy_buffer:
+                to_apply = legacy_buffer if limit_count is None else legacy_buffer[:limit_count]
+                for lf in to_apply:
                     self._apply_fill_row_to_replay(
                         replay,
                         (
@@ -854,7 +857,11 @@ class PaperPortfolio:
                         ),
                     )
                     replayed_count += 1
-                legacy_buffer.clear()
+                    last_flushed_legacy_ts = str(lf["processed_at_utc"])
+                if limit_count is None:
+                    legacy_buffer.clear()
+                else:
+                    del legacy_buffer[:limit_count]
 
             for batch in self._iter_convex_pages("sukoon:queryFillsPage"):
                 for raw_f in batch:
@@ -865,7 +872,13 @@ class PaperPortfolio:
                             raise PersistenceError(
                                 f"MISSING_ACCOUNT_SEQUENCE: unsequenced fill '{f['fill_uid']}' encountered in sequenced range"
                             )
+                        if last_flushed_legacy_ts is not None and str(f["processed_at_utc"]) < last_flushed_legacy_ts:
+                            raise PersistenceError(
+                                f"LEGACY_FILL_OUT_OF_ORDER_BEYOND_WINDOW: fill '{f['fill_uid']}' ts={f['processed_at_utc']} < {last_flushed_legacy_ts}"
+                            )
                         legacy_buffer.append(f)
+                        if len(legacy_buffer) >= legacy_window_size * 2:
+                            _flush_legacy_buffer(limit_count=legacy_window_size)
                     else:
                         seq = int(seq_raw)
                         if seq <= 0:
