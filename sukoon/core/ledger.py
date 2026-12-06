@@ -1049,22 +1049,21 @@ class EventLedger:
     def append(self, event: EventEnvelope, destinations: Optional[List[str]] = None) -> int:
         """Atomically append an event to the ledger and enqueue to the outbox."""
         if self.backend_type == "convex" and self.convex is not None:
-            res = self.convex.mutation(
-                "sukoon:appendEvent",
-                {
-                    "event_id": event.event_id,
-                    "event_type": event.event_type,
-                    "schema_version": event.schema_version,
-                    "occurred_at_utc": event.occurred_at_utc,
-                    "recorded_at_utc": event.received_at_utc,
-                    "correlation_id": event.correlation_id,
-                    "source": event.source,
-                    "environment": event.environment,
-                    "payload_json": json.dumps(event.payload, sort_keys=True),
-                    "payload_hash": event.payload_hash,
-                    "outbox_destination": destinations[0] if destinations else None,
-                },
-            )
+            args = {
+                "event_id": event.event_id,
+                "event_type": event.event_type,
+                "schema_version": event.schema_version,
+                "occurred_at_utc": event.occurred_at_utc,
+                "recorded_at_utc": event.received_at_utc,
+                "correlation_id": event.correlation_id,
+                "source": event.source,
+                "environment": event.environment,
+                "payload_json": json.dumps(event.payload, sort_keys=True),
+                "payload_hash": event.payload_hash,
+            }
+            if destinations:
+                args["outbox_destination"] = destinations[0]
+            res = self.convex.mutation("sukoon:appendEvent", args)
             return int((res or {}).get("sequence_id", 0))
         with self.begin_immediate() as conn:
             cursor = conn.cursor()
