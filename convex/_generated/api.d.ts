@@ -9,6 +9,7 @@
  */
 
 import type * as governance from "../governance.js";
+import type * as http from "../http.js";
 import type * as sukoon from "../sukoon.js";
 
 import type {
@@ -19,6 +20,7 @@ import type {
 
 declare const fullApi: ApiFromModules<{
   governance: typeof governance;
+  http: typeof http;
   sukoon: typeof sukoon;
 }>;
 
