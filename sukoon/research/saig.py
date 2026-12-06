@@ -336,13 +336,22 @@ class SAIGEngine:
 
         reg = strategy_spec.get("experiment_registry") or self.experiment_registry
         if reg is not None:
+            from sukoon.core.convex_store import get_runtime_build_sha
+            resolved_sha = str(strategy_spec.get("code_version") or get_runtime_build_sha())
+            resolved_win = str(strategy_spec.get("data_window", "")) or f"samples={n_is + n_oos}"
+            resolved_tf = str(strategy_spec.get("timeframe", "1Day"))
             exp_id = reg.compute_experiment_id(
                 strategy_id=str(strat_id),
                 strategy_version=str(strategy_spec.get("version", "1.0.0")),
                 strategy_family=str(strategy_spec.get("factor_type", "MOMENTUM")),
                 parameters=dict(params),
-                data_window=str(strategy_spec.get("data_window", "")),
+                data_window=resolved_win,
                 eval_config=str(strategy_spec.get("eval_config", "saig_v1")),
+                universe=list(universe),
+                timeframe=resolved_tf,
+                data_hash=str(strategy_spec.get("data_hash", "")),
+                fill_model_version=str(strategy_spec.get("fill_model_version", "fill_cost_v3")),
+                code_revision=resolved_sha,
             )
             reg.record_trial(
                 experiment_id=exp_id,
@@ -358,6 +367,13 @@ class SAIGEngine:
                 skewness=skew_actual,
                 kurtosis=kurt_actual,
                 outcome=verdict if dsr_p_value_actual is not None else f"{verdict}_INSUFFICIENT_DSR",
+                data_window=resolved_win,
+                code_version=resolved_sha,
+                strategy_version=str(strategy_spec.get("version", "1.0.0")),
+                timeframe=resolved_tf,
+                eval_config_hash=str(strategy_spec.get("eval_config", "saig_v1")),
+                data_hash=str(strategy_spec.get("data_hash", "")),
+                fill_model_version=str(strategy_spec.get("fill_model_version", "fill_cost_v3")),
             )
 
         return SAIGVerdict(

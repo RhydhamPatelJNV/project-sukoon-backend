@@ -341,6 +341,65 @@ class ConvexStore:
         result = self.mutation("governance:finalizeHoldout", args)
         return result if isinstance(result, dict) else {"ok": True}
 
+    def record_experiment_trial(self, trial_doc: Dict[str, Any]) -> Dict[str, Any]:
+        result = self.mutation("governance:recordExperimentTrial", trial_doc)
+        if not isinstance(result, dict) or "experiment_id" not in result:
+            raise ConvexStorageError("Invalid response contract from governance:recordExperimentTrial")
+        return result
+
+    def count_experiment_trials(
+        self,
+        strategy_family: Optional[str] = None,
+        evaluation_status: str = "TESTED",
+    ) -> int:
+        total = 0
+        cursor: Optional[str] = None
+        seen_cursors: set[str] = set()
+        while True:
+            args: Dict[str, Any] = {"evaluation_status": evaluation_status, "cursor": cursor, "limit": 200}
+            if strategy_family is not None:
+                args["strategy_family"] = strategy_family
+            page = self.query("governance:countExperimentTrials", args)
+            if not isinstance(page, dict) or not isinstance(page.get("count"), int) or not isinstance(page.get("is_done"), bool):
+                raise ConvexStorageError("Invalid response contract from governance:countExperimentTrials")
+            total += int(page["count"])
+            if page["is_done"]:
+                break
+            nxt = page.get("continue_cursor")
+            if not isinstance(nxt, str) or not nxt or nxt in seen_cursors:
+                raise ConvexStorageError("Convex pagination stalled or repeated cursor on governance:countExperimentTrials")
+            seen_cursors.add(nxt)
+            cursor = nxt
+        return total
+
+    def query_experiment_candidates_page(
+        self,
+        strategy_id: str,
+        evaluation_status: str = "TESTED",
+        eval_config_hash: Optional[str] = None,
+        data_hash: Optional[str] = None,
+        cursor: Optional[str] = None,
+        limit: int = 200,
+    ) -> Dict[str, Any]:
+        args: Dict[str, Any] = {
+            "strategy_id": strategy_id,
+            "evaluation_status": evaluation_status,
+            "cursor": cursor,
+            "limit": int(limit),
+        }
+        if eval_config_hash is not None:
+            args["eval_config_hash"] = eval_config_hash
+        if data_hash is not None:
+            args["data_hash"] = data_hash
+        page = self.query("governance:queryExperimentCandidatesPage", args)
+        if (
+            not isinstance(page, dict)
+            or not isinstance(page.get("items"), list)
+            or not isinstance(page.get("is_done"), bool)
+        ):
+            raise ConvexStorageError("Invalid response contract from governance:queryExperimentCandidatesPage")
+        return page
+
     # ── Housekeeping ──────────────────────────────────────────────────────
 
     def close(self) -> None:

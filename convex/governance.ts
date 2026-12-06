@@ -49,20 +49,22 @@ export const reserveHoldout = internalMutation({
       throw new Error("Invalid holdout embargo_ms: must be >= 0");
     }
 
-    const exact = await ctx.db
+    const existingForKey = await ctx.db
       .query("consumed_holdouts")
       .withIndex("by_holdout_key", (q) => q.eq("holdout_key", args.holdout_key))
-      .first();
-    if (exact && exact.state !== "ABORTED") {
-      if (exact.state === "RESERVED" && exact.reservation_id === args.reservation_id) {
-        return {
-          reserved: true,
-          conflict: false,
-          reservation_id: args.reservation_id,
-          idempotent_retry: true,
-        };
+      .take(50);
+    for (const exact of existingForKey) {
+      if (exact.state !== "ABORTED") {
+        if (exact.state === "RESERVED" && exact.reservation_id === args.reservation_id) {
+          return {
+            reserved: true,
+            conflict: false,
+            reservation_id: args.reservation_id,
+            idempotent_retry: true,
+          };
+        }
+        return { reserved: false, conflict: true, reason: "HOLD_OUT_KEY_ALREADY_CONSUMED" };
       }
-      return { reserved: false, conflict: true, reason: "HOLD_OUT_KEY_ALREADY_CONSUMED" };
     }
 
     const prior = await ctx.db
@@ -93,7 +95,8 @@ export const reserveHoldout = internalMutation({
       }
     }
 
-    const doc = {
+    // Append-only insert: prior ABORTED rows remain untouched in audit history
+    await ctx.db.insert("consumed_holdouts", {
       holdout_key: args.holdout_key,
       reservation_id: args.reservation_id,
       strategy_id: args.strategy_id,
@@ -106,14 +109,7 @@ export const reserveHoldout = internalMutation({
       state: "RESERVED",
       reserved_at_utc: args.reserved_at_utc,
       consumed_at_utc: args.reserved_at_utc,
-      finalized_at_utc: undefined,
-      qualification_id: undefined,
-    };
-    if (exact && exact.state === "ABORTED") {
-      await ctx.db.patch(exact._id, doc);
-    } else {
-      await ctx.db.insert("consumed_holdouts", doc);
-    }
+    });
     return { reserved: true, conflict: false, reservation_id: args.reservation_id, idempotent_retry: false };
   },
 });
@@ -130,10 +126,11 @@ export const finalizeHoldout = internalMutation({
     if (args.state !== "CONSUMED" && args.state !== "ABORTED") {
       throw new Error(`INVALID_FINALIZE_STATE: ${args.state}`);
     }
-    const row = await ctx.db
+    const candidates = await ctx.db
       .query("consumed_holdouts")
       .withIndex("by_holdout_key", (q) => q.eq("holdout_key", args.holdout_key))
-      .first();
+      .take(50);
+    const row = candidates.find((r) => r.reservation_id === args.reservation_id) ?? candidates[0];
     if (!row) {
       throw new Error(`Holdout reservation not found for key ${args.holdout_key}`);
     }
@@ -206,10 +203,11 @@ export const saveQualificationAndConsumeHoldout = internalMutation({
           reason: "HOLDOUT_RESERVATION_ID_REQUIRED",
         };
       }
-      const ch = await ctx.db
+      const chCandidates = await ctx.db
         .query("consumed_holdouts")
         .withIndex("by_holdout_key", (q) => q.eq("holdout_key", args.holdout_key!))
-        .first();
+        .take(50);
+      const ch = chCandidates.find((r) => r.reservation_id === args.reservation_id) ?? chCandidates[0];
       if (!ch) {
         return {
           ok: false,
@@ -553,6 +551,158 @@ export const listStrategyReviewsByStrategy = internalQuery({
       .withIndex("by_strategy_id", (q) => q.eq("strategy_id", args.strategy_id))
       .order("desc")
       .take(safeLimit);
+  },
+});
+
+export const recordExperimentTrial = internalMutation({
+  args: {
+    experiment_id: v.string(),
+    strategy_id: v.string(),
+    strategy_version: v.string(),
+    strategy_family: v.string(),
+    parameters_json: v.string(),
+    parameter_hash: v.string(),
+    universe_json: v.string(),
+    timeframe: v.string(),
+    eval_config_hash: v.string(),
+    data_window: v.string(),
+    data_hash: v.string(),
+    fill_model_version: v.string(),
+    code_revision: v.string(),
+    evaluation_status: v.string(),
+    sample_count: v.number(),
+    sharpe_ratio: v.number(),
+    deflated_sharpe_json: v.string(),
+    max_drawdown: v.number(),
+    outcome: v.string(),
+    selected: v.number(),
+    created_at_utc: v.string(),
+    evaluated_at_utc: v.string(),
+  },
+  handler: async (ctx, args) => {
+    if (args.evaluation_status !== "TESTED" && args.evaluation_status !== "PROPOSED") {
+      throw new Error(`INVALID_EVALUATION_STATUS: ${args.evaluation_status}`);
+    }
+    if (args.evaluation_status === "TESTED" && args.sample_count <= 0) {
+      throw new Error("INVALID_TESTED_TRIAL: TESTED trial requires sample_count > 0");
+    }
+    const existing = await ctx.db
+      .query("experiment_registry")
+      .withIndex("by_experiment_id", (q) => q.eq("experiment_id", args.experiment_id))
+      .first();
+    if (existing) {
+      const sameIdentity =
+        existing.strategy_id === args.strategy_id &&
+        (existing.strategy_version ?? "") === args.strategy_version &&
+        existing.strategy_family === args.strategy_family &&
+        existing.parameters_json === args.parameters_json &&
+        (existing.parameter_hash ?? "") === args.parameter_hash &&
+        (existing.universe_json ?? "") === args.universe_json &&
+        (existing.timeframe ?? "") === args.timeframe &&
+        (existing.eval_config_hash ?? "") === args.eval_config_hash &&
+        (existing.data_window ?? "") === args.data_window &&
+        (existing.data_hash ?? "") === args.data_hash &&
+        (existing.fill_model_version ?? "") === args.fill_model_version &&
+        (existing.code_revision ?? "") === args.code_revision &&
+        (existing.evaluation_status ?? "") === args.evaluation_status &&
+        (existing.sample_count ?? 0) === args.sample_count &&
+        existing.sharpe_ratio === args.sharpe_ratio &&
+        existing.max_drawdown === args.max_drawdown &&
+        (existing.outcome ?? "") === args.outcome &&
+        existing.selected === args.selected;
+      if (!sameIdentity) {
+        throw new Error(
+          `EXPERIMENT_ID_CONFLICT: experiment_id=${args.experiment_id} exists with different canonical payload`
+        );
+      }
+      return { ok: true, idempotent_retry: true, experiment_id: args.experiment_id };
+    }
+    await ctx.db.insert("experiment_registry", args);
+    return { ok: true, idempotent_retry: false, experiment_id: args.experiment_id };
+  },
+});
+
+export const countExperimentTrials = internalQuery({
+  args: {
+    strategy_family: v.optional(v.string()),
+    evaluation_status: v.optional(v.string()),
+    cursor: v.optional(v.union(v.string(), v.null())),
+    limit: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
+    const targetStatus = args.evaluation_status ?? "TESTED";
+    const safeLimit = Math.min(Math.max(1, args.limit ?? 200), 200);
+    let page;
+    if (args.strategy_family) {
+      page = await ctx.db
+        .query("experiment_registry")
+        .withIndex("by_family_status", (q) =>
+          q.eq("strategy_family", args.strategy_family!).eq("evaluation_status", targetStatus)
+        )
+        .order("asc")
+        .paginate({ numItems: safeLimit, cursor: args.cursor ?? null });
+    } else {
+      page = await ctx.db
+        .query("experiment_registry")
+        .order("asc")
+        .paginate({ numItems: safeLimit, cursor: args.cursor ?? null });
+    }
+    const matchingCount = page.page.filter((r) => {
+      const st = r.evaluation_status ?? ((r.sample_count ?? 0) > 0 ? "TESTED" : "PROPOSED");
+      if (st !== targetStatus) return false;
+      if (targetStatus === "TESTED" && (r.sample_count ?? 0) <= 0) return false;
+      return true;
+    }).length;
+    return {
+      count: matchingCount,
+      continue_cursor: page.continueCursor,
+      is_done: page.isDone,
+    };
+  },
+});
+
+export const queryExperimentCandidatesPage = internalQuery({
+  args: {
+    strategy_id: v.string(),
+    evaluation_status: v.optional(v.string()),
+    eval_config_hash: v.optional(v.string()),
+    data_hash: v.optional(v.string()),
+    cursor: v.optional(v.union(v.string(), v.null())),
+    limit: v.number(),
+  },
+  handler: async (ctx, args) => {
+    if (args.limit <= 0 || args.limit > 200) {
+      throw new Error("Invalid pagination bounds: 1 <= limit <= 200 required.");
+    }
+    const safeLimit = Math.min(Math.max(1, args.limit), 200);
+    const targetStatus = args.evaluation_status ?? "TESTED";
+    let page;
+    if (args.eval_config_hash && args.data_hash) {
+      page = await ctx.db
+        .query("experiment_registry")
+        .withIndex("by_eval_identity", (q) =>
+          q
+            .eq("strategy_id", args.strategy_id)
+            .eq("eval_config_hash", args.eval_config_hash!)
+            .eq("data_hash", args.data_hash!)
+            .eq("evaluation_status", targetStatus)
+        )
+        .order("asc")
+        .paginate({ numItems: safeLimit, cursor: args.cursor ?? null });
+    } else {
+      page = await ctx.db
+        .query("experiment_registry")
+        .withIndex("by_strategy_status", (q) =>
+          q.eq("strategy_id", args.strategy_id).eq("evaluation_status", targetStatus)
+        )
+        .order("asc")
+        .paginate({ numItems: safeLimit, cursor: args.cursor ?? null });
+    }
+    return {
+      items: page.page,
+      continue_cursor: page.continueCursor,
+      is_done: page.isDone,
+    };
   },
 });
 

@@ -3,11 +3,31 @@ import { v } from "convex/values";
 
 const FIXED_SCALE = 1_000_000_000_000n; // 1e12 fixed-point precision for exact FIFO arithmetic
 const MAX_FIFO_UPDATES_PER_FILL = 50;
+const TERMINAL_ORDER_STATES = new Set(["FILLED", "CANCELED", "REJECTED", "EXPIRED"]);
+const ALLOWED_ORDER_TRANSITIONS: Record<string, Set<string>> = {
+  CREATED: new Set(["CREATED", "VALIDATED", "REJECTED", "CANCELED"]),
+  VALIDATED: new Set(["VALIDATED", "GUARDIAN_APPROVED", "REJECTED", "CANCELED"]),
+  GUARDIAN_APPROVED: new Set(["GUARDIAN_APPROVED", "SUBMITTED", "REJECTED", "CANCELED"]),
+  SUBMITTED: new Set(["SUBMITTED", "ACKNOWLEDGED", "PARTIALLY_FILLED", "FILLED", "REJECTED", "CANCELED", "EXPIRED", "UNKNOWN_REQUIRES_RECONCILIATION"]),
+  ACKNOWLEDGED: new Set(["ACKNOWLEDGED", "PARTIALLY_FILLED", "FILLED", "CANCELED", "EXPIRED", "UNKNOWN_REQUIRES_RECONCILIATION"]),
+  PARTIALLY_FILLED: new Set(["PARTIALLY_FILLED", "FILLED", "CANCELED", "EXPIRED", "UNKNOWN_REQUIRES_RECONCILIATION"]),
+  UNKNOWN_REQUIRES_RECONCILIATION: new Set(["UNKNOWN_REQUIRES_RECONCILIATION", "ACKNOWLEDGED", "PARTIALLY_FILLED", "FILLED", "CANCELED", "REJECTED", "EXPIRED"]),
+  FILLED: new Set(["FILLED"]),
+  CANCELED: new Set(["CANCELED"]),
+  REJECTED: new Set(["REJECTED"]),
+  EXPIRED: new Set(["EXPIRED"]),
+};
 
-function parseFixed12(raw: string): bigint {
+export function parseFixed12(raw: string): bigint {
+  if (typeof raw !== "string") {
+    throw new Error("Invalid decimal input: must be string");
+  }
   const s = raw.trim();
+  if (s.length === 0 || s !== raw) {
+    throw new Error(`Invalid decimal string (empty or whitespace): '${raw}'`);
+  }
   if (!/^-?\d+(\.\d+)?$/.test(s)) {
-    throw new Error(`Invalid decimal string: ${raw}`);
+    throw new Error(`Invalid decimal string: '${raw}'`);
   }
   const neg = s.startsWith("-");
   const unsigned = neg ? s.slice(1) : s;
@@ -15,7 +35,7 @@ function parseFixed12(raw: string): bigint {
   if (fracPart.length > 12) {
     const extra = fracPart.slice(12);
     if (!/^0*$/.test(extra)) {
-      throw new Error(`Decimal precision exceeds 12 places: ${raw}`);
+      throw new Error(`Decimal precision exceeds 12 places: '${raw}'`);
     }
   }
   const paddedFrac = fracPart.slice(0, 12).padEnd(12, "0");
@@ -23,13 +43,31 @@ function parseFixed12(raw: string): bigint {
   return neg ? -val : val;
 }
 
-function formatFixed12(val: bigint): string {
+export function formatFixed12(val: bigint): string {
   const neg = val < 0n;
   const abs = neg ? -val : val;
   const intPart = abs / FIXED_SCALE;
   const fracPart = (abs % FIXED_SCALE).toString().padStart(12, "0").replace(/0+$/, "");
   const body = fracPart.length > 0 ? `${intPart}.${fracPart}` : `${intPart}`;
   return neg && abs !== 0n ? `-${body}` : body;
+}
+
+function validateOrderLifecycleTransition(
+  currentState: string,
+  nextState: string,
+  currentFilledQty: string,
+  nextFilledQty: string
+): void {
+  const allowed = ALLOWED_ORDER_TRANSITIONS[currentState];
+  if (!allowed || !allowed.has(nextState)) {
+    throw new Error(`INVALID_ORDER_TRANSITION: ${currentState} -> ${nextState}`);
+  }
+  if (TERMINAL_ORDER_STATES.has(currentState) && currentState !== nextState) {
+    throw new Error(`TERMINAL_ORDER_IMMUTABLE: ${currentState} -> ${nextState}`);
+  }
+  if (parseFixed12(nextFilledQty) < parseFixed12(currentFilledQty)) {
+    throw new Error(`FILL_QUANTITY_REGRESSION: ${nextFilledQty} < ${currentFilledQty}`);
+  }
 }
 
 async function bumpAccountRevision(ctx: any, updatedAtUtc?: string): Promise<number> {
@@ -326,14 +364,65 @@ export const upsertOrderIntent = internalMutation({
       .withIndex("by_idempotency_key", (q) => q.eq("idempotency_key", args.idempotency_key))
       .first();
     if (existing) {
+      let exPayload: Record<string, any> = {};
+      let newPayload: Record<string, any> = {};
+      try {
+        exPayload = JSON.parse(existing.payload_json || "{}");
+        newPayload = JSON.parse(args.payload_json || "{}");
+      } catch {
+        throw new Error("ORDER_INTENT_INVALID_PAYLOAD_JSON");
+      }
+      const immutableMismatch =
+        existing.client_order_id !== args.client_order_id ||
+        existing.environment !== args.environment ||
+        existing.strategy_id !== args.strategy_id ||
+        existing.symbol !== args.symbol ||
+        existing.action !== args.action ||
+        parseFixed12(existing.quantity) !== parseFixed12(args.quantity) ||
+        existing.order_type !== args.order_type ||
+        (existing.limit_price ?? "") !== (args.limit_price ?? "") ||
+        String(exPayload.strategy_version ?? "") !== String(newPayload.strategy_version ?? "") ||
+        String(exPayload.time_in_force ?? "") !== String(newPayload.time_in_force ?? "") ||
+        Boolean(exPayload.extended_hours ?? false) !== Boolean(newPayload.extended_hours ?? false);
+      if (immutableMismatch) {
+        throw new Error(
+          `ORDER_IDEMPOTENCY_CONFLICT: idempotency_key=${args.idempotency_key} reused for different order identity`
+        );
+      }
+      if (
+        existing.broker_order_id &&
+        args.broker_order_id &&
+        existing.broker_order_id !== args.broker_order_id &&
+        existing.broker_order_id !== existing.intent_id
+      ) {
+        throw new Error(
+          `ORDER_BROKER_ID_CONFLICT: cannot reassign broker_order_id from ${existing.broker_order_id} to ${args.broker_order_id}`
+        );
+      }
+      validateOrderLifecycleTransition(
+        existing.lifecycle_state,
+        args.lifecycle_state,
+        existing.filled_quantity,
+        args.filled_quantity
+      );
+      const nextBrokerId = args.broker_order_id || existing.broker_order_id;
       await ctx.db.patch(existing._id, {
-        broker_order_id: args.broker_order_id,
+        broker_order_id: nextBrokerId,
         filled_quantity: args.filled_quantity,
         filled_avg_price: args.filled_avg_price,
         lifecycle_state: args.lifecycle_state,
         payload_json: args.payload_json,
         updated_at_utc: args.updated_at_utc,
       });
+      if (nextBrokerId) {
+        const idem = await ctx.db
+          .query("idempotency_keys")
+          .withIndex("by_idempotency_key", (q) => q.eq("idempotency_key", args.idempotency_key))
+          .first();
+        if (idem && idem.order_id !== nextBrokerId) {
+          await ctx.db.patch(idem._id, { order_id: nextBrokerId });
+        }
+      }
     } else {
       await ctx.db.insert("order_intents", args);
       const idem = await ctx.db
@@ -417,6 +506,7 @@ export const applyFillTransactionally = internalMutation({
       .first();
     const currentRevision = ps?.state_revision ?? 0;
 
+    // ── Phase A: Read-only validation (ZERO writes allowed in Phase A) ──────────
     const already = await ctx.db
       .query("processed_fills")
       .withIndex("by_fill_uid", (q) => q.eq("fill_uid", args.fill_uid))
@@ -426,14 +516,19 @@ export const applyFillTransactionally = internalMutation({
         .query("fill_events")
         .withIndex("by_fill_uid", (q) => q.eq("fill_uid", args.fill_uid))
         .first();
-      if (
-        existingFill &&
-        (existingFill.order_id !== args.order_id ||
-          existingFill.symbol !== args.symbol ||
-          existingFill.action !== args.action ||
-          existingFill.delta_qty !== args.delta_qty ||
-          existingFill.incremental_price !== args.incremental_price)
-      ) {
+      const economicMismatch =
+        !existingFill ||
+        existingFill.order_id !== args.order_id ||
+        existingFill.symbol !== args.symbol ||
+        existingFill.action !== args.action ||
+        existingFill.delta_qty !== args.delta_qty ||
+        existingFill.incremental_price !== args.incremental_price ||
+        (existingFill.cumulative_qty ?? "") !== args.cumulative_qty ||
+        (existingFill.cumulative_avg_price ?? "") !== args.cumulative_avg_price ||
+        (existingFill.fee ?? "") !== args.fee ||
+        (existingFill.processed_at_utc ?? "") !== args.processed_at_utc ||
+        (existingFill.payload_json ?? "") !== args.fill_payload_json;
+      if (economicMismatch) {
         throw new Error(`IDEMPOTENCY_PAYLOAD_CONFLICT: fill_uid=${args.fill_uid} payload mismatch`);
       }
       return { duplicate: true, conflict: false, current_revision: currentRevision };
@@ -453,25 +548,40 @@ export const applyFillTransactionally = internalMutation({
 
     const actionUpper = args.action.toUpperCase();
     const deltaFixed = parseFixed12(args.delta_qty);
-    if (deltaFixed <= 0n) {
-      throw new Error(`Invalid delta_qty: ${args.delta_qty}`);
+    const incPriceFixed = parseFixed12(args.incremental_price);
+    const feeFixed = parseFixed12(args.fee);
+    const cashFixed = parseFixed12(args.portfolio.cash);
+    const initCashFixed = parseFixed12(args.portfolio.initial_cash);
+    parseFixed12(args.portfolio.start_of_day_equity);
+    parseFixed12(args.portfolio.peak_equity);
+    parseFixed12(args.portfolio.realized_pnl);
+    const totalFeesFixed = parseFixed12(args.portfolio.total_fees);
+    if (deltaFixed <= 0n || incPriceFixed <= 0n || feeFixed < 0n || cashFixed < 0n || initCashFixed <= 0n || totalFeesFixed < 0n) {
+      throw new Error("INVALID_FILL_OR_PORTFOLIO_AMOUNTS");
     }
+
+    type PlannedLotOp = { docId: any; newRemaining: bigint };
+    const plannedLotOps: PlannedLotOp[] = [];
 
     if (actionUpper === "BUY") {
       if (fifoUpdates.length !== 0 || fifoInserts.length !== 1) {
         throw new Error("BUY fill must provide exactly 1 fifo_insert and 0 fifo_updates");
       }
       const ins = fifoInserts[0];
-      if (ins.symbol !== args.symbol || parseFixed12(ins.remaining_qty) !== deltaFixed) {
-        throw new Error("BUY fifo_insert symbol or remaining_qty mismatch");
+      if (ins.symbol !== args.symbol || parseFixed12(ins.remaining_qty) !== deltaFixed || parseFixed12(ins.unit_cost) <= 0n) {
+        throw new Error("BUY fifo_insert symbol, remaining_qty, or unit_cost invalid");
       }
-      await ctx.db.insert("fifo_lots", ins);
     } else if (actionUpper === "SELL") {
       if (fifoInserts.length !== 0) {
         throw new Error("SELL fill cannot include fifo_inserts");
       }
+      const seenLotIds = new Set<string>();
       let totalConsumed = 0n;
       for (const upd of fifoUpdates) {
+        if (seenLotIds.has(upd.lot_id)) {
+          throw new Error(`FIFO_DUPLICATE_LOT_ID: lot_id=${upd.lot_id}`);
+        }
+        seenLotIds.add(upd.lot_id);
         const lot = await ctx.db
           .query("fifo_lots")
           .withIndex("by_lot_id", (q) => q.eq("lot_id", upd.lot_id))
@@ -492,12 +602,7 @@ export const applyFillTransactionally = internalMutation({
           throw new Error(`FIFO_INVALID_CONSUMPTION: lot_id=${upd.lot_id}`);
         }
         totalConsumed += consumed;
-        const newRemaining = lotRemaining - consumed;
-        if (newRemaining === 0n) {
-          await ctx.db.delete(lot._id);
-        } else {
-          await ctx.db.patch(lot._id, { remaining_qty: formatFixed12(newRemaining) });
-        }
+        plannedLotOps.push({ docId: lot._id, newRemaining: lotRemaining - consumed });
       }
       if (totalConsumed !== deltaFixed) {
         throw new Error(
@@ -506,6 +611,35 @@ export const applyFillTransactionally = internalMutation({
       }
     } else {
       throw new Error(`Unsupported fill action: ${args.action}`);
+    }
+
+    let existingOrderIntent: any = null;
+    if (args.order_intent) {
+      existingOrderIntent = await ctx.db
+        .query("order_intents")
+        .withIndex("by_client_order_id", (q) => q.eq("client_order_id", args.order_intent!.client_order_id))
+        .first();
+      if (existingOrderIntent) {
+        validateOrderLifecycleTransition(
+          existingOrderIntent.lifecycle_state,
+          args.order_intent.lifecycle_state,
+          existingOrderIntent.filled_quantity,
+          args.order_intent.filled_quantity
+        );
+      }
+    }
+
+    // ── Phase B: Atomic writes (all Phase A checks passed) ───────────────────
+    if (actionUpper === "BUY") {
+      await ctx.db.insert("fifo_lots", fifoInserts[0]);
+    } else {
+      for (const op of plannedLotOps) {
+        if (op.newRemaining === 0n) {
+          await ctx.db.delete(op.docId);
+        } else {
+          await ctx.db.patch(op.docId, { remaining_qty: formatFixed12(op.newRemaining) });
+        }
+      }
     }
 
     const nextRevision = currentRevision + 1;
@@ -531,21 +665,15 @@ export const applyFillTransactionally = internalMutation({
       payload_json: args.fill_payload_json,
     });
 
-    if (args.order_intent) {
-      const oi = await ctx.db
-        .query("order_intents")
-        .withIndex("by_client_order_id", (q) => q.eq("client_order_id", args.order_intent!.client_order_id))
-        .first();
-      if (oi) {
-        await ctx.db.patch(oi._id, {
-          broker_order_id: args.order_intent.broker_order_id,
-          filled_quantity: args.order_intent.filled_quantity,
-          filled_avg_price: args.order_intent.filled_avg_price,
-          lifecycle_state: args.order_intent.lifecycle_state,
-          payload_json: args.order_intent.payload_json,
-          updated_at_utc: args.order_intent.updated_at_utc,
-        });
-      }
+    if (args.order_intent && existingOrderIntent) {
+      await ctx.db.patch(existingOrderIntent._id, {
+        broker_order_id: args.order_intent.broker_order_id,
+        filled_quantity: args.order_intent.filled_quantity,
+        filled_avg_price: args.order_intent.filled_avg_price,
+        lifecycle_state: args.order_intent.lifecycle_state,
+        payload_json: args.order_intent.payload_json,
+        updated_at_utc: args.order_intent.updated_at_utc,
+      });
     }
 
     if (ps) {

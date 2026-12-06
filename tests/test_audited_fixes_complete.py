@@ -270,6 +270,102 @@ class TestAuditedFixesComplete(unittest.TestCase):
         with self.assertRaises(PersistenceError):
             port.rebuild_projections_from_fills()
 
+    def test_convex_experiment_registry_never_opens_sqlite_and_separates_proposals(self):
+        mock_convex = MagicMock()
+        mock_convex.record_experiment_trial.return_value = {"ok": True, "idempotent_retry": False, "experiment_id": "exp-c-1"}
+        mock_convex.count_experiment_trials.return_value = 3
+        mock_convex.query_experiment_candidates_page.return_value = {
+            "items": [{
+                "experiment_id": "exp-c-1",
+                "parameters_json": '{"params": {"fast_period": 5}, "sample_count": 100, "evaluation_status": "TESTED"}',
+                "sharpe_ratio": 1.2,
+                "selected": 1,
+                "sample_count": 100,
+                "evaluation_status": "TESTED",
+            }],
+            "is_done": True,
+            "continue_cursor": None,
+        }
+        ledger = MagicMock(backend_type="convex", convex=mock_convex)
+        ledger._get_connection.side_effect = AssertionError("Convex mode must never call _get_connection")
+        from sukoon.research.validation import ExperimentRegistry
+        with patch("sqlite3.connect", side_effect=AssertionError("Convex mode must never call sqlite3.connect")):
+            reg = ExperimentRegistry(ledger=ledger)
+            reg.record_trial(
+                experiment_id="exp-c-1",
+                strategy_id="S1",
+                strategy_family="MOMENTUM",
+                symbol_universe=["SPY"],
+                parameters={"fast_period": 5},
+                sample_count=100,
+                observed_sharpe=1.2,
+                deflated_sharpe_p_value=0.05,
+                passed_validation=True,
+                code_version="sha1",
+            )
+            self.assertEqual(reg.get_trial_count("MOMENTUM"), 3)
+            cands = reg.list_candidate_trials("S1")
+            self.assertEqual(len(cands), 1)
+            self.assertEqual(cands[0]["experiment_id"], "exp-c-1")
+
+    def test_guardian_concentration_uses_mark_price_and_rejects_nonfinite_inputs(self):
+        from sukoon.guardian.engine import SukoonGuardianEngine
+        from sukoon.guardian.models import GuardianPolicy
+        g = SukoonGuardianEngine(policy=GuardianPolicy(max_position_pct=0.10, max_order_notional=50_000.0))
+        # Existing 10 shares marked at $100 = $1,000; new BUY limit $10 x 50 = $500 -> $1,500 / $10,000 = 15% > 10% VETO!
+        low_limit_buy = Order.create("S1", "1.0", "AAPL", OrderAction.BUY, 50, OrderType.LIMIT, limit_price=10.0)
+        dec = g.evaluate_order(
+            order=low_limit_buy,
+            current_cash=5000.0,
+            portfolio_equity=10000.0,
+            current_position_qty=10,
+            latest_quote_age_seconds=1.0,
+            is_reconciled=True,
+            intraday_loss_pct=0.0,
+            trailing_drawdown_pct=0.0,
+            active_feed="iex",
+            quote_spread_pct=0.001,
+            current_mark_price=100.0,
+        )
+        self.assertFalse(dec.approved)
+        self.assertFalse(dec.check_results["position_concentration_ok"])
+
+        # Unknown feed rejects MARKET orders
+        mkt = Order.create("S1", "1.0", "AAPL", OrderAction.BUY, 1, OrderType.MARKET)
+        dec_mkt = g.evaluate_order(
+            order=mkt,
+            current_cash=5000.0,
+            portfolio_equity=10000.0,
+            current_position_qty=0,
+            latest_quote_age_seconds=1.0,
+            is_reconciled=True,
+            intraday_loss_pct=0.0,
+            trailing_drawdown_pct=0.0,
+            active_feed="unknown",
+            quote_spread_pct=0.001,
+            current_mark_price=100.0,
+        )
+        self.assertFalse(dec_mkt.approved)
+        self.assertFalse(dec_mkt.check_results["iex_limit_only_ok"])
+
+        # NaN risk input fails closed
+        ok_lim = Order.create("S1", "1.0", "AAPL", OrderAction.BUY, 1, OrderType.LIMIT, limit_price=100.0)
+        dec_nan = g.evaluate_order(
+            order=ok_lim,
+            current_cash=float("nan"),
+            portfolio_equity=10000.0,
+            current_position_qty=0,
+            latest_quote_age_seconds=1.0,
+            is_reconciled=True,
+            intraday_loss_pct=0.0,
+            trailing_drawdown_pct=0.0,
+            active_feed="iex",
+            quote_spread_pct=0.001,
+            current_mark_price=100.0,
+        )
+        self.assertFalse(dec_nan.approved)
+        self.assertFalse(dec_nan.check_results["valid_account_inputs"])
+
         # Missing sequence in sequenced range must fail closed
         missing_seq = list(fills) + [{
             "fill_uid": "f-seq-none", "order_id": "o4", "symbol": "AAPL", "action": "BUY",
@@ -282,6 +378,102 @@ class TestAuditedFixesComplete(unittest.TestCase):
         )
         with self.assertRaises(PersistenceError):
             port.rebuild_projections_from_fills()
+
+    def test_convex_experiment_registry_never_opens_sqlite_and_separates_proposals(self):
+        mock_convex = MagicMock()
+        mock_convex.record_experiment_trial.return_value = {"ok": True, "idempotent_retry": False, "experiment_id": "exp-c-1"}
+        mock_convex.count_experiment_trials.return_value = 3
+        mock_convex.query_experiment_candidates_page.return_value = {
+            "items": [{
+                "experiment_id": "exp-c-1",
+                "parameters_json": '{"params": {"fast_period": 5}, "sample_count": 100, "evaluation_status": "TESTED"}',
+                "sharpe_ratio": 1.2,
+                "selected": 1,
+                "sample_count": 100,
+                "evaluation_status": "TESTED",
+            }],
+            "is_done": True,
+            "continue_cursor": None,
+        }
+        ledger = MagicMock(backend_type="convex", convex=mock_convex)
+        ledger._get_connection.side_effect = AssertionError("Convex mode must never call _get_connection")
+        from sukoon.research.validation import ExperimentRegistry
+        with patch("sqlite3.connect", side_effect=AssertionError("Convex mode must never call sqlite3.connect")):
+            reg = ExperimentRegistry(ledger=ledger)
+            reg.record_trial(
+                experiment_id="exp-c-1",
+                strategy_id="S1",
+                strategy_family="MOMENTUM",
+                symbol_universe=["SPY"],
+                parameters={"fast_period": 5},
+                sample_count=100,
+                observed_sharpe=1.2,
+                deflated_sharpe_p_value=0.05,
+                passed_validation=True,
+                code_version="sha1",
+            )
+            self.assertEqual(reg.get_trial_count("MOMENTUM"), 3)
+            cands = reg.list_candidate_trials("S1")
+            self.assertEqual(len(cands), 1)
+            self.assertEqual(cands[0]["experiment_id"], "exp-c-1")
+
+    def test_guardian_concentration_uses_mark_price_and_rejects_nonfinite_inputs(self):
+        from sukoon.guardian.engine import SukoonGuardianEngine
+        from sukoon.guardian.models import GuardianPolicy
+        g = SukoonGuardianEngine(policy=GuardianPolicy(max_position_pct=0.10, max_order_notional=50_000.0))
+        # Existing 10 shares marked at $100 = $1,000; new BUY limit $10 x 50 = $500 -> $1,500 / $10,000 = 15% > 10% VETO!
+        low_limit_buy = Order.create("S1", "1.0", "AAPL", OrderAction.BUY, 50, OrderType.LIMIT, limit_price=10.0)
+        dec = g.evaluate_order(
+            order=low_limit_buy,
+            current_cash=5000.0,
+            portfolio_equity=10000.0,
+            current_position_qty=10,
+            latest_quote_age_seconds=1.0,
+            is_reconciled=True,
+            intraday_loss_pct=0.0,
+            trailing_drawdown_pct=0.0,
+            active_feed="iex",
+            quote_spread_pct=0.001,
+            current_mark_price=100.0,
+        )
+        self.assertFalse(dec.approved)
+        self.assertFalse(dec.check_results["position_concentration_ok"])
+
+        # Unknown feed rejects MARKET orders
+        mkt = Order.create("S1", "1.0", "AAPL", OrderAction.BUY, 1, OrderType.MARKET)
+        dec_mkt = g.evaluate_order(
+            order=mkt,
+            current_cash=5000.0,
+            portfolio_equity=10000.0,
+            current_position_qty=0,
+            latest_quote_age_seconds=1.0,
+            is_reconciled=True,
+            intraday_loss_pct=0.0,
+            trailing_drawdown_pct=0.0,
+            active_feed="unknown",
+            quote_spread_pct=0.001,
+            current_mark_price=100.0,
+        )
+        self.assertFalse(dec_mkt.approved)
+        self.assertFalse(dec_mkt.check_results["iex_limit_only_ok"])
+
+        # NaN risk input fails closed
+        ok_lim = Order.create("S1", "1.0", "AAPL", OrderAction.BUY, 1, OrderType.LIMIT, limit_price=100.0)
+        dec_nan = g.evaluate_order(
+            order=ok_lim,
+            current_cash=float("nan"),
+            portfolio_equity=10000.0,
+            current_position_qty=0,
+            latest_quote_age_seconds=1.0,
+            is_reconciled=True,
+            intraday_loss_pct=0.0,
+            trailing_drawdown_pct=0.0,
+            active_feed="iex",
+            quote_spread_pct=0.001,
+            current_mark_price=100.0,
+        )
+        self.assertFalse(dec_nan.approved)
+        self.assertFalse(dec_nan.check_results["valid_account_inputs"])
 
     def test_alpaca_pagination_completeness_and_missing_metadata_fail_closed(self):
         broker = AlpacaPaperBroker(api_key="k", secret_key="s")
@@ -503,6 +695,102 @@ class TestAuditedFixesComplete(unittest.TestCase):
         )
         with self.assertRaises(PersistenceError):
             port.rebuild_projections_from_fills()
+
+    def test_convex_experiment_registry_never_opens_sqlite_and_separates_proposals(self):
+        mock_convex = MagicMock()
+        mock_convex.record_experiment_trial.return_value = {"ok": True, "idempotent_retry": False, "experiment_id": "exp-c-1"}
+        mock_convex.count_experiment_trials.return_value = 3
+        mock_convex.query_experiment_candidates_page.return_value = {
+            "items": [{
+                "experiment_id": "exp-c-1",
+                "parameters_json": '{"params": {"fast_period": 5}, "sample_count": 100, "evaluation_status": "TESTED"}',
+                "sharpe_ratio": 1.2,
+                "selected": 1,
+                "sample_count": 100,
+                "evaluation_status": "TESTED",
+            }],
+            "is_done": True,
+            "continue_cursor": None,
+        }
+        ledger = MagicMock(backend_type="convex", convex=mock_convex)
+        ledger._get_connection.side_effect = AssertionError("Convex mode must never call _get_connection")
+        from sukoon.research.validation import ExperimentRegistry
+        with patch("sqlite3.connect", side_effect=AssertionError("Convex mode must never call sqlite3.connect")):
+            reg = ExperimentRegistry(ledger=ledger)
+            reg.record_trial(
+                experiment_id="exp-c-1",
+                strategy_id="S1",
+                strategy_family="MOMENTUM",
+                symbol_universe=["SPY"],
+                parameters={"fast_period": 5},
+                sample_count=100,
+                observed_sharpe=1.2,
+                deflated_sharpe_p_value=0.05,
+                passed_validation=True,
+                code_version="sha1",
+            )
+            self.assertEqual(reg.get_trial_count("MOMENTUM"), 3)
+            cands = reg.list_candidate_trials("S1")
+            self.assertEqual(len(cands), 1)
+            self.assertEqual(cands[0]["experiment_id"], "exp-c-1")
+
+    def test_guardian_concentration_uses_mark_price_and_rejects_nonfinite_inputs(self):
+        from sukoon.guardian.engine import SukoonGuardianEngine
+        from sukoon.guardian.models import GuardianPolicy
+        g = SukoonGuardianEngine(policy=GuardianPolicy(max_position_pct=0.10, max_order_notional=50_000.0))
+        # Existing 10 shares marked at $100 = $1,000; new BUY limit $10 x 50 = $500 -> $1,500 / $10,000 = 15% > 10% VETO!
+        low_limit_buy = Order.create("S1", "1.0", "AAPL", OrderAction.BUY, 50, OrderType.LIMIT, limit_price=10.0)
+        dec = g.evaluate_order(
+            order=low_limit_buy,
+            current_cash=5000.0,
+            portfolio_equity=10000.0,
+            current_position_qty=10,
+            latest_quote_age_seconds=1.0,
+            is_reconciled=True,
+            intraday_loss_pct=0.0,
+            trailing_drawdown_pct=0.0,
+            active_feed="iex",
+            quote_spread_pct=0.001,
+            current_mark_price=100.0,
+        )
+        self.assertFalse(dec.approved)
+        self.assertFalse(dec.check_results["position_concentration_ok"])
+
+        # Unknown feed rejects MARKET orders
+        mkt = Order.create("S1", "1.0", "AAPL", OrderAction.BUY, 1, OrderType.MARKET)
+        dec_mkt = g.evaluate_order(
+            order=mkt,
+            current_cash=5000.0,
+            portfolio_equity=10000.0,
+            current_position_qty=0,
+            latest_quote_age_seconds=1.0,
+            is_reconciled=True,
+            intraday_loss_pct=0.0,
+            trailing_drawdown_pct=0.0,
+            active_feed="unknown",
+            quote_spread_pct=0.001,
+            current_mark_price=100.0,
+        )
+        self.assertFalse(dec_mkt.approved)
+        self.assertFalse(dec_mkt.check_results["iex_limit_only_ok"])
+
+        # NaN risk input fails closed
+        ok_lim = Order.create("S1", "1.0", "AAPL", OrderAction.BUY, 1, OrderType.LIMIT, limit_price=100.0)
+        dec_nan = g.evaluate_order(
+            order=ok_lim,
+            current_cash=float("nan"),
+            portfolio_equity=10000.0,
+            current_position_qty=0,
+            latest_quote_age_seconds=1.0,
+            is_reconciled=True,
+            intraday_loss_pct=0.0,
+            trailing_drawdown_pct=0.0,
+            active_feed="iex",
+            quote_spread_pct=0.001,
+            current_mark_price=100.0,
+        )
+        self.assertFalse(dec_nan.approved)
+        self.assertFalse(dec_nan.check_results["valid_account_inputs"])
 
 
 if __name__ == "__main__":

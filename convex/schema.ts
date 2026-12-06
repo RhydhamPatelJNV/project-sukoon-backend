@@ -267,15 +267,33 @@ export default defineSchema({
   experiment_registry: defineTable({
     experiment_id: v.string(),
     strategy_id: v.string(),
+    strategy_version: v.optional(v.string()),
     strategy_family: v.string(),
     parameters_json: v.string(),
+    parameter_hash: v.optional(v.string()),
+    universe_json: v.optional(v.string()),
+    timeframe: v.optional(v.string()),
+    eval_config_hash: v.optional(v.string()),
+    data_window: v.optional(v.string()),
+    data_hash: v.optional(v.string()),
+    fill_model_version: v.optional(v.string()),
+    code_revision: v.optional(v.string()),
+    evaluation_status: v.optional(v.string()), // "TESTED" | "PROPOSED"
+    sample_count: v.optional(v.number()),
     sharpe_ratio: v.number(),
+    deflated_sharpe_json: v.optional(v.string()),
     max_drawdown: v.number(),
+    outcome: v.optional(v.string()),
     selected: v.number(),
     created_at_utc: v.string(),
+    evaluated_at_utc: v.optional(v.string()),
   })
     .index("by_experiment_id", ["experiment_id"])
-    .index("by_strategy_family", ["strategy_family"]),
+    .index("by_strategy_id", ["strategy_id"])
+    .index("by_strategy_family", ["strategy_family"])
+    .index("by_strategy_status", ["strategy_id", "evaluation_status"])
+    .index("by_family_status", ["strategy_family", "evaluation_status"])
+    .index("by_eval_identity", ["strategy_id", "eval_config_hash", "data_hash", "evaluation_status"]),
 
   telegram_outbox: defineTable({
     alert_key: v.string(),

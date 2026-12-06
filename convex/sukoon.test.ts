@@ -3,6 +3,7 @@ import { convexTest } from "convex-test";
 import { describe, expect, it } from "vitest";
 import schema from "./schema";
 import { internal } from "./_generated/api";
+import { parseFixed12, formatFixed12 } from "./sukoon";
 
 const modules = import.meta.glob("./**/*.ts");
 
@@ -418,5 +419,290 @@ describe("Convex Sukoon core & governance invariants", () => {
       body: "x".repeat(1024 * 1024 + 64),
     });
     expect(tooBig.status).toBe(413);
+  });
+
+  it("enforces two-phase SELL FIFO atomicity, fixed12 grammar, duplicate fill fields, and order idempotency", async () => {
+    // 1. parseFixed12 / formatFixed12 round-trips & invalid inputs
+    expect(formatFixed12(parseFixed12("100.5000"))).toBe("100.5");
+    expect(formatFixed12(parseFixed12("0"))).toBe("0");
+    expect(formatFixed12(parseFixed12("-12.345678901234000"))).toBe("-12.345678901234");
+    for (const bad of ["", " 10", "1e5", "NaN", "Infinity", "1.2.3", "0.0000000000001"]) {
+      expect(() => parseFixed12(bad)).toThrow();
+    }
+
+    const t = convexTest(schema, modules);
+    // Seed 2 AAPL BUY lots (lot-a: 5, lot-b: 5)
+    for (const [uid, lid, seq] of [
+      ["f-b1", "lot-a", 0],
+      ["f-b2", "lot-b", 1],
+    ] as const) {
+      await t.mutation(internal.sukoon.applyFillTransactionally, {
+        fill_uid: uid,
+        order_id: `ord-${lid}`,
+        symbol: "AAPL",
+        action: "BUY",
+        delta_qty: "5",
+        incremental_price: "100",
+        cumulative_qty: "5",
+        cumulative_avg_price: "100",
+        fee: "0",
+        processed_at_utc: "2026-01-01T00:00:00Z",
+        fill_payload_json: JSON.stringify({ uid }),
+        expected_state_revision: seq,
+        portfolio: {
+          initial_cash: "10000",
+          cash: "9000",
+          start_of_day_equity: "10000",
+          peak_equity: "10000",
+          realized_pnl: "0",
+          total_fees: "0",
+          updated_at_utc: "2026-01-01T00:00:00Z",
+        },
+        fifo_inserts: [
+          {
+            lot_id: lid,
+            symbol: "AAPL",
+            remaining_qty: "5",
+            unit_cost: "100",
+            acquired_at_utc: "2026-01-01T00:00:00Z",
+            order_id: `ord-${lid}`,
+          },
+        ],
+        fifo_updates: [],
+      });
+    }
+
+    // 2. Two-phase SELL FIFO: lot-a matches expected_remaining_qty=5, lot-b has WRONG expected_remaining_qty=99.
+    // Must return conflict=true WITHOUT mutating lot-a!
+    const sellConflict = await t.mutation(internal.sukoon.applyFillTransactionally, {
+      fill_uid: "f-s-conflict",
+      order_id: "ord-sell",
+      symbol: "AAPL",
+      action: "SELL",
+      delta_qty: "8",
+      incremental_price: "110",
+      cumulative_qty: "8",
+      cumulative_avg_price: "110",
+      fee: "0",
+      processed_at_utc: "2026-01-02T00:00:00Z",
+      fill_payload_json: "{}",
+      expected_state_revision: 2,
+      portfolio: {
+        initial_cash: "10000",
+        cash: "9880",
+        start_of_day_equity: "10000",
+        peak_equity: "10000",
+        realized_pnl: "80",
+        total_fees: "0",
+        updated_at_utc: "2026-01-02T00:00:00Z",
+      },
+      fifo_inserts: [],
+      fifo_updates: [
+        { lot_id: "lot-a", consumed_qty: "5", expected_remaining_qty: "5" },
+        { lot_id: "lot-b", consumed_qty: "3", expected_remaining_qty: "99" },
+      ],
+    });
+    expect(sellConflict).toEqual({ duplicate: false, conflict: true, current_revision: 2 });
+
+    // Verify lot-a is untouched (still remaining_qty === "5")!
+    const lotsAfter = await t.query(internal.sukoon.queryLotsPage, { limit: 10, cursor: null });
+    const lotA = lotsAfter.items.find((l: any) => l.lot_id === "lot-a");
+    expect(lotA).toBeDefined();
+    expect(lotA!.remaining_qty).toBe("5");
+
+    // 3. Duplicate fill with mutated fee throws IDEMPOTENCY_PAYLOAD_CONFLICT
+    await expect(
+      t.mutation(internal.sukoon.applyFillTransactionally, {
+        fill_uid: "f-b1",
+        order_id: "ord-lot-a",
+        symbol: "AAPL",
+        action: "BUY",
+        delta_qty: "5",
+        incremental_price: "100",
+        cumulative_qty: "5",
+        cumulative_avg_price: "100",
+        fee: "1.25",
+        processed_at_utc: "2026-01-01T00:00:00Z",
+        fill_payload_json: JSON.stringify({ uid: "f-b1" }),
+        portfolio: {
+          initial_cash: "10000",
+          cash: "9000",
+          start_of_day_equity: "10000",
+          peak_equity: "10000",
+          realized_pnl: "0",
+          total_fees: "0",
+          updated_at_utc: "2026-01-01T00:00:00Z",
+        },
+        fifo_inserts: [],
+        fifo_updates: [],
+      })
+    ).rejects.toThrow(/IDEMPOTENCY_PAYLOAD_CONFLICT/);
+
+    // 4. upsertOrderIntent rejects changed immutable identity and backward terminal transition
+    await t.mutation(internal.sukoon.upsertOrderIntent, {
+      intent_id: "int-1",
+      client_order_id: "coid-1",
+      idempotency_key: "idem-1",
+      broker_order_id: "brk-1",
+      strategy_id: "S1",
+      symbol: "AAPL",
+      action: "BUY",
+      quantity: "10",
+      filled_quantity: "10",
+      filled_avg_price: "100",
+      order_type: "LIMIT",
+      limit_price: "101",
+      environment: "PAPER",
+      lifecycle_state: "FILLED",
+      payload_json: JSON.stringify({ strategy_version: "1.0", time_in_force: "DAY" }),
+      created_at_utc: "2026-01-01T00:00:00Z",
+      updated_at_utc: "2026-01-01T00:00:00Z",
+    });
+
+    await expect(
+      t.mutation(internal.sukoon.upsertOrderIntent, {
+        intent_id: "int-1",
+        client_order_id: "coid-1",
+        idempotency_key: "idem-1",
+        broker_order_id: "brk-1",
+        strategy_id: "S1",
+        symbol: "MSFT",
+        action: "BUY",
+        quantity: "10",
+        filled_quantity: "10",
+        filled_avg_price: "100",
+        order_type: "LIMIT",
+        limit_price: "101",
+        environment: "PAPER",
+        lifecycle_state: "FILLED",
+        payload_json: JSON.stringify({ strategy_version: "1.0", time_in_force: "DAY" }),
+        created_at_utc: "2026-01-01T00:00:00Z",
+        updated_at_utc: "2026-01-01T00:01:00Z",
+      })
+    ).rejects.toThrow(/ORDER_IDEMPOTENCY_CONFLICT/);
+
+    await expect(
+      t.mutation(internal.sukoon.upsertOrderIntent, {
+        intent_id: "int-1",
+        client_order_id: "coid-1",
+        idempotency_key: "idem-1",
+        broker_order_id: "brk-1",
+        strategy_id: "S1",
+        symbol: "AAPL",
+        action: "BUY",
+        quantity: "10",
+        filled_quantity: "10",
+        filled_avg_price: "100",
+        order_type: "LIMIT",
+        limit_price: "101",
+        environment: "PAPER",
+        lifecycle_state: "SUBMITTED",
+        payload_json: JSON.stringify({ strategy_version: "1.0", time_in_force: "DAY" }),
+        created_at_utc: "2026-01-01T00:00:00Z",
+        updated_at_utc: "2026-01-01T00:01:00Z",
+      })
+    ).rejects.toThrow(/INVALID_ORDER_TRANSITION/);
+  });
+
+  it("records and paginates Convex experiment_registry while separating proposals from tested trials", async () => {
+    const t = convexTest(schema, modules);
+    // Record a PROPOSED record (sample_count=0)
+    await t.mutation(internal.governance.recordExperimentTrial, {
+      experiment_id: "exp-prop-1",
+      strategy_id: "S_REG",
+      strategy_version: "1.0",
+      strategy_family: "MOMENTUM",
+      parameters_json: JSON.stringify({ params: { fast: 5 } }),
+      parameter_hash: "ph-p",
+      universe_json: JSON.stringify(["SPY"]),
+      timeframe: "1Day",
+      eval_config_hash: "cfg-1",
+      data_window: "train_val",
+      data_hash: "dh-1",
+      fill_model_version: "fill_cost_v3",
+      code_revision: "sha-1",
+      evaluation_status: "PROPOSED",
+      sample_count: 0,
+      sharpe_ratio: 0,
+      deflated_sharpe_json: "{}",
+      max_drawdown: 0,
+      outcome: "PROPOSED",
+      selected: 0,
+      created_at_utc: "2026-01-01T00:00:00Z",
+      evaluated_at_utc: "2026-01-01T00:00:00Z",
+    });
+
+    // Record 3 TESTED trials
+    for (let i = 1; i <= 3; i++) {
+      await t.mutation(internal.governance.recordExperimentTrial, {
+        experiment_id: `exp-test-${i}`,
+        strategy_id: "S_REG",
+        strategy_version: "1.0",
+        strategy_family: "MOMENTUM",
+        parameters_json: JSON.stringify({ params: { fast: i } }),
+        parameter_hash: `ph-${i}`,
+        universe_json: JSON.stringify(["SPY"]),
+        timeframe: "1Day",
+        eval_config_hash: "cfg-1",
+        data_window: "train_val",
+        data_hash: "dh-1",
+        fill_model_version: "fill_cost_v3",
+        code_revision: "sha-1",
+        evaluation_status: "TESTED",
+        sample_count: 100,
+        sharpe_ratio: 1.5,
+        deflated_sharpe_json: "{}",
+        max_drawdown: 0.05,
+        outcome: "REJECTED",
+        selected: 0,
+        created_at_utc: "2026-01-01T00:00:00Z",
+        evaluated_at_utc: "2026-01-01T00:00:00Z",
+      });
+    }
+
+    // Conflicting retry with same experiment_id throws EXPERIMENT_ID_CONFLICT
+    await expect(
+      t.mutation(internal.governance.recordExperimentTrial, {
+        experiment_id: "exp-test-1",
+        strategy_id: "S_REG",
+        strategy_version: "1.0",
+        strategy_family: "MOMENTUM",
+        parameters_json: JSON.stringify({ params: { fast: 999 } }),
+        parameter_hash: "ph-1",
+        universe_json: JSON.stringify(["SPY"]),
+        timeframe: "1Day",
+        eval_config_hash: "cfg-1",
+        data_window: "train_val",
+        data_hash: "dh-1",
+        fill_model_version: "fill_cost_v3",
+        code_revision: "sha-1",
+        evaluation_status: "TESTED",
+        sample_count: 100,
+        sharpe_ratio: 1.5,
+        deflated_sharpe_json: "{}",
+        max_drawdown: 0.05,
+        outcome: "REJECTED",
+        selected: 0,
+        created_at_utc: "2026-01-01T00:00:00Z",
+        evaluated_at_utc: "2026-01-01T00:00:00Z",
+      })
+    ).rejects.toThrow(/EXPERIMENT_ID_CONFLICT/);
+
+    const cnt = await t.query(internal.governance.countExperimentTrials, {
+      strategy_family: "MOMENTUM",
+      evaluation_status: "TESTED",
+    });
+    expect(cnt.count).toBe(3);
+
+    const candPage = await t.query(internal.governance.queryExperimentCandidatesPage, {
+      strategy_id: "S_REG",
+      evaluation_status: "TESTED",
+      eval_config_hash: "cfg-1",
+      data_hash: "dh-1",
+      limit: 2,
+      cursor: null,
+    });
+    expect(candPage.items).toHaveLength(2);
+    expect(candPage.is_done).toBe(false);
   });
 });

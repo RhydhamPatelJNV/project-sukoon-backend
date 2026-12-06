@@ -31,6 +31,8 @@ REQUIRED_READ_OPS = [
     ("sukoon:getSystemControlState", {}),
     ("governance:queryActiveDeploymentsPage", {"limit": 1, "cursor": None}),
     ("governance:listStrategyLifecycles", {}),
+    ("governance:countExperimentTrials", {"evaluation_status": "TESTED", "limit": 1, "cursor": None}),
+    ("governance:queryExperimentCandidatesPage", {"strategy_id": "AUTO_EMA_TREND_MOMENTUM", "evaluation_status": "TESTED", "limit": 1, "cursor": None}),
 ]
 
 

@@ -1,33 +1,55 @@
 """
-Project Sukoon — India-Resident LRS & Regulatory Checkpoint (G12-R01)
-Programmatically enforces RBI LRS & FEMA restrictions: Cash-only, zero margin borrowing.
+Project Sukoon — Cash-Only & Short-Sale Guard
+Programmatically enforces cash-only (no margin borrowing) and long-only (no short selling)
+paper-trading account rules. Note: Technical paper-trading controls do not by themselves
+constitute legal or regulatory compliance verification under RBI LRS or FEMA.
 """
 from __future__ import annotations
 
+import math
 from typing import Tuple
-from sukoon.orders.models import Order, OrderAction
+from sukoon.orders.models import Order, OrderAction, OrderType
 
 
-class LRSComplianceChecker:
-    """Verifies that trades comply with Indian foreign exchange regulations."""
+class CashOnlyShortSaleGuard:
+    """Enforces deterministic cash-only and no-short-sale account guardrails."""
 
     @staticmethod
-    def verify_order_compliance(order: Order, current_cash: float, current_positions_qty: int) -> Tuple[bool, str]:
+    def verify_order_compliance(
+        order: Order,
+        current_cash: float,
+        current_positions_qty: float,
+        estimated_cost: float | None = None,
+    ) -> Tuple[bool, str]:
+        if not (math.isfinite(current_cash) and math.isfinite(current_positions_qty) and math.isfinite(order.quantity)):
+            return False, "POLICY VETO: Non-finite cash, position, or order quantity."
+
         # Rule 1: No Short Selling
         if order.action == OrderAction.SELL:
             if order.quantity > current_positions_qty:
                 return False, (
-                    f"LRS VETO: Short selling strictly prohibited. Attempting to sell {order.quantity} shares "
+                    f"CASH-ONLY VETO: Short selling prohibited. Attempting to sell {order.quantity} shares "
                     f"with only {current_positions_qty} shares in custody."
                 )
 
         # Rule 2: Cash-Only Basis (No Margin Borrowing)
         if order.action == OrderAction.BUY:
-            est_cost = order.quantity * (order.limit_price or 0.0)
+            if estimated_cost is not None:
+                est_cost = estimated_cost
+            elif order.order_type == OrderType.LIMIT and order.limit_price is not None:
+                est_cost = order.quantity * order.limit_price
+            else:
+                return False, "CASH-ONLY VETO: Missing conservative worst-case notional for BUY order."
+            if not math.isfinite(est_cost) or est_cost <= 0.0:
+                return False, "CASH-ONLY VETO: Invalid or non-finite BUY order notional."
             if est_cost > current_cash:
                 return False, (
-                    f"LRS VETO: Margin borrowing prohibited by RBI LRS. Required cash: ${est_cost:,.2f}, "
+                    f"CASH-ONLY VETO: Margin borrowing prohibited. Required cash: ${est_cost:,.2f}, "
                     f"Available cash: ${current_cash:,.2f}."
                 )
 
-        return True, "LRS COMPLIANT (Cash-Only)"
+        return True, "CASH_ONLY_POLICY_PASSED"
+
+
+# Backward-compatible alias for legacy imports
+LRSComplianceChecker = CashOnlyShortSaleGuard

@@ -271,6 +271,15 @@ const rpcHandler = httpAction(async (ctx, request) => {
       case "governance:getQualificationAndLifecycle":
         value = await ctx.runQuery(internal.governance.getQualificationAndLifecycle, args as any);
         break;
+      case "governance:recordExperimentTrial":
+        value = await ctx.runMutation(internal.governance.recordExperimentTrial, args as any);
+        break;
+      case "governance:countExperimentTrials":
+        value = await ctx.runQuery(internal.governance.countExperimentTrials, args as any);
+        break;
+      case "governance:queryExperimentCandidatesPage":
+        value = await ctx.runQuery(internal.governance.queryExperimentCandidatesPage, args as any);
+        break;
 
       default:
         return jsonResponse({ status: "error", errorMessage: "Unsupported operation." }, 400, requestId);

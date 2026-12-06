@@ -116,11 +116,19 @@ class ValidationEngine:
     ) -> DeflatedSharpeResult:
         """
         Bailey & López de Prado (2014) Deflated Sharpe Ratio (DSR).
-        Computes the probability that observed Sharpe exceeds expected maximum Sharpe of N trials.
+        Computes the test statistic that observed Sharpe exceeds expected maximum Sharpe of N trials.
+        Convention: `kurtosis` is Pearson kurtosis (Normal = 3.0); `annualized=True` converts
+        annualized Sharpe to periodic Sharpe once via `sqrt(annualization_factor)` (`annualization_factor > 0`).
         Uses honest full trial count unless a measured `trial_correlation_matrix` is supplied,
         in which case effective independent trials are computed via eigenvalue participation ratio.
         """
-        if not math.isfinite(observed_sharpe) or not math.isfinite(skewness) or not math.isfinite(kurtosis):
+        if (
+            not math.isfinite(observed_sharpe)
+            or not math.isfinite(skewness)
+            or not math.isfinite(kurtosis)
+            or not math.isfinite(annualization_factor)
+            or annualization_factor <= 0.0
+        ):
             return DeflatedSharpeResult(
                 observed_sharpe=0.0,
                 deflated_sharpe_p_value=0.0,
@@ -370,8 +378,108 @@ class ValidationEngine:
         }
 
 
-class ExperimentRegistry:
-    """SQLite-backed registry of research hypothesis trials for honest Deflated Sharpe counting."""
+class _ExperimentRegistryAdapter:
+    """Explicit storage contract for ExperimentRegistry backends."""
+
+    def record_trial(self, trial_doc: Dict[str, Any]) -> Dict[str, Any]:
+        raise NotImplementedError
+
+    def get_trial_count(self, strategy_family: Optional[str] = None, evaluation_status: str = "TESTED") -> int:
+        raise NotImplementedError
+
+    def list_candidate_trials(
+        self,
+        strategy_id: str,
+        evaluation_status: str = "TESTED",
+        eval_config_hash: Optional[str] = None,
+        data_hash: Optional[str] = None,
+        limit: int = 200,
+    ) -> List[Dict[str, Any]]:
+        raise NotImplementedError
+
+
+class _ConvexExperimentRegistryAdapter(_ExperimentRegistryAdapter):
+    """Authoritative Convex-backed experiment registry adapter."""
+
+    def __init__(self, convex_store: Any) -> None:
+        if convex_store is None:
+            raise RuntimeError("ConvexStore is required for Convex ExperimentRegistry mode.")
+        self.convex = convex_store
+
+    def record_trial(self, trial_doc: Dict[str, Any]) -> Dict[str, Any]:
+        return self.convex.record_experiment_trial(trial_doc)
+
+    def get_trial_count(self, strategy_family: Optional[str] = None, evaluation_status: str = "TESTED") -> int:
+        return int(
+            self.convex.count_experiment_trials(
+                strategy_family=strategy_family,
+                evaluation_status=evaluation_status,
+            )
+        )
+
+    def list_candidate_trials(
+        self,
+        strategy_id: str,
+        evaluation_status: str = "TESTED",
+        eval_config_hash: Optional[str] = None,
+        data_hash: Optional[str] = None,
+        limit: int = 200,
+    ) -> List[Dict[str, Any]]:
+        import json
+        out: List[Dict[str, Any]] = []
+        cursor: Optional[str] = None
+        seen_cursors: set[str] = set()
+        page_limit = min(max(1, int(limit)), 200)
+        while True:
+            page = self.convex.query_experiment_candidates_page(
+                strategy_id=strategy_id,
+                evaluation_status=evaluation_status,
+                eval_config_hash=eval_config_hash,
+                data_hash=data_hash,
+                cursor=cursor,
+                limit=page_limit,
+            )
+            for r in page.get("items", []):
+                try:
+                    payload = json.loads(r.get("parameters_json", "{}"))
+                except Exception:
+                    continue
+                params = payload.get("params") if isinstance(payload, dict) else None
+                if not isinstance(params, dict):
+                    continue
+                data_win = str(r.get("data_window") or payload.get("data_window", "")).lower()
+                if "holdout" in data_win:
+                    continue
+                sc = int(r.get("sample_count") if r.get("sample_count") is not None else payload.get("sample_count", 0))
+                ev_st = str(r.get("evaluation_status") or ("TESTED" if sc > 0 else "PROPOSED"))
+                if evaluation_status == "TESTED" and (ev_st != "TESTED" or sc <= 0):
+                    continue
+                out.append({
+                    "experiment_id": r["experiment_id"],
+                    "params": params,
+                    "sharpe_ratio": float(r["sharpe_ratio"]),
+                    "selected": bool(r.get("selected", 0)),
+                    "sample_count": sc,
+                    "evaluation_status": ev_st,
+                    "eval_config_hash": r.get("eval_config_hash") or payload.get("eval_config_hash", ""),
+                    "data_hash": r.get("data_hash") or payload.get("data_hash", ""),
+                    "data_window": data_win,
+                    "universe": payload.get("universe", []),
+                    "timeframe": r.get("timeframe") or payload.get("timeframe", ""),
+                    "created_at_utc": r.get("created_at_utc", ""),
+                })
+            if page["is_done"]:
+                break
+            nxt = page.get("continue_cursor")
+            if not isinstance(nxt, str) or not nxt or nxt in seen_cursors:
+                raise RuntimeError("Convex pagination stalled or missing cursor on queryExperimentCandidatesPage")
+            seen_cursors.add(nxt)
+            cursor = nxt
+        return out
+
+
+class _SQLiteExperimentRegistryAdapter(_ExperimentRegistryAdapter):
+    """Explicit local/test-only SQLite adapter for ExperimentRegistry."""
 
     def __init__(self, ledger: Any = None, db_path: str = "data/sukoon_ledger.db") -> None:
         self.ledger = ledger
@@ -379,6 +487,8 @@ class ExperimentRegistry:
         if self.ledger is None:
             import os
             import sqlite3
+            if db_path == ":convex:":
+                raise RuntimeError("Refusing to open ':convex:' with sqlite3.connect.")
             os.makedirs(os.path.dirname(db_path) if os.path.dirname(db_path) else ".", exist_ok=True)
             conn = sqlite3.connect(db_path, check_same_thread=False)
             conn.execute(
@@ -404,6 +514,151 @@ class ExperimentRegistry:
         import sqlite3
         return sqlite3.connect(self.db_path, check_same_thread=False), True
 
+    def record_trial(self, trial_doc: Dict[str, Any]) -> Dict[str, Any]:
+        import json
+        conn, should_close = self._get_conn()
+        try:
+            existing = conn.execute(
+                "SELECT strategy_id, strategy_family, parameters_json, sharpe_ratio, max_drawdown, selected "
+                "FROM experiment_registry WHERE experiment_id = ?",
+                (trial_doc["experiment_id"],),
+            ).fetchone()
+            if existing is not None:
+                same = (
+                    existing[0] == trial_doc["strategy_id"]
+                    and existing[1] == trial_doc["strategy_family"]
+                    and existing[2] == trial_doc["parameters_json"]
+                    and float(existing[3]) == float(trial_doc["sharpe_ratio"])
+                    and float(existing[4]) == float(trial_doc["max_drawdown"])
+                    and int(existing[5]) == int(trial_doc["selected"])
+                )
+                if not same:
+                    raise ValueError(
+                        f"EXPERIMENT_ID_CONFLICT: experiment_id={trial_doc['experiment_id']} exists with different canonical payload"
+                    )
+                return {"ok": True, "idempotent_retry": True, "experiment_id": trial_doc["experiment_id"]}
+            conn.execute(
+                """
+                INSERT INTO experiment_registry (
+                    experiment_id, strategy_id, strategy_family,
+                    parameters_json, sharpe_ratio, max_drawdown,
+                    selected, created_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    trial_doc["experiment_id"],
+                    trial_doc["strategy_id"],
+                    trial_doc["strategy_family"],
+                    trial_doc["parameters_json"],
+                    float(trial_doc["sharpe_ratio"]),
+                    float(trial_doc["max_drawdown"]),
+                    int(trial_doc["selected"]),
+                    trial_doc["created_at_utc"],
+                ),
+            )
+            conn.commit()
+            return {"ok": True, "idempotent_retry": False, "experiment_id": trial_doc["experiment_id"]}
+        finally:
+            if should_close:
+                conn.close()
+
+    def get_trial_count(self, strategy_family: Optional[str] = None, evaluation_status: str = "TESTED") -> int:
+        import json
+        conn, should_close = self._get_conn()
+        try:
+            if strategy_family:
+                rows = conn.execute(
+                    "SELECT parameters_json FROM experiment_registry WHERE strategy_family = ?",
+                    (strategy_family,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT parameters_json FROM experiment_registry").fetchall()
+            count = 0
+            for r in rows:
+                try:
+                    p = json.loads(r[0])
+                except Exception:
+                    continue
+                sc = int(p.get("sample_count", 0)) if isinstance(p, dict) else 0
+                ev_st = str(p.get("evaluation_status") or ("TESTED" if sc > 0 else "PROPOSED"))
+                if ev_st == evaluation_status and (evaluation_status != "TESTED" or sc > 0):
+                    count += 1
+            return count
+        finally:
+            if should_close:
+                conn.close()
+
+    def list_candidate_trials(
+        self,
+        strategy_id: str,
+        evaluation_status: str = "TESTED",
+        eval_config_hash: Optional[str] = None,
+        data_hash: Optional[str] = None,
+        limit: int = 200,
+    ) -> List[Dict[str, Any]]:
+        import json
+        conn, should_close = self._get_conn()
+        try:
+            rows = conn.execute(
+                "SELECT experiment_id, parameters_json, sharpe_ratio, selected, created_at_utc "
+                "FROM experiment_registry WHERE strategy_id = ? ORDER BY created_at_utc ASC",
+                (strategy_id,),
+            ).fetchall()
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                try:
+                    payload = json.loads(r[1])
+                except Exception:
+                    continue
+                params = payload.get("params") if isinstance(payload, dict) else None
+                if not isinstance(params, dict):
+                    continue
+                data_win = str(payload.get("data_window", "")).lower()
+                if "holdout" in data_win:
+                    continue
+                sc = int(payload.get("sample_count", 0))
+                ev_st = str(payload.get("evaluation_status") or ("TESTED" if sc > 0 else "PROPOSED"))
+                if evaluation_status == "TESTED" and (ev_st != "TESTED" or sc <= 0):
+                    continue
+                if eval_config_hash and str(payload.get("eval_config_hash", "")) != eval_config_hash:
+                    continue
+                if data_hash and str(payload.get("data_hash", "")) != data_hash:
+                    continue
+                out.append({
+                    "experiment_id": r[0],
+                    "params": params,
+                    "sharpe_ratio": float(r[2]),
+                    "selected": bool(r[3]),
+                    "sample_count": sc,
+                    "evaluation_status": ev_st,
+                    "eval_config_hash": str(payload.get("eval_config_hash", "")),
+                    "data_hash": str(payload.get("data_hash", "")),
+                    "data_window": data_win,
+                    "universe": payload.get("universe", []),
+                    "timeframe": str(payload.get("timeframe", "")),
+                    "created_at_utc": r[4],
+                })
+            return out
+        finally:
+            if should_close:
+                conn.close()
+
+
+class ExperimentRegistry:
+    """Durable registry of research hypothesis trials and proposals (Convex in deployed mode, SQLite in local/test)."""
+
+    def __init__(self, ledger: Any = None, db_path: str = "data/sukoon_ledger.db") -> None:
+        self.ledger = ledger
+        self.db_path = db_path
+        backend_type = getattr(ledger, "backend_type", "sqlite") if ledger is not None else "sqlite"
+        if backend_type == "convex":
+            convex_store = getattr(ledger, "convex", None)
+            if convex_store is None:
+                raise RuntimeError("Convex backend selected for ExperimentRegistry, but ledger.convex is None.")
+            self._adapter: _ExperimentRegistryAdapter = _ConvexExperimentRegistryAdapter(convex_store)
+        else:
+            self._adapter = _SQLiteExperimentRegistryAdapter(ledger=ledger, db_path=db_path)
+
     def record_trial(
         self,
         experiment_id: str,
@@ -420,46 +675,70 @@ class ExperimentRegistry:
         kurtosis: float = 3.0,
         outcome: str = "",
         data_window: str = "",
-        code_version: str = "1.0.0",
-    ) -> None:
+        code_version: str = "",
+        strategy_version: str = "1.0.0",
+        timeframe: str = "1Day",
+        eval_config_hash: str = "default",
+        data_hash: str = "",
+        fill_model_version: str = "fill_cost_v3",
+        evaluation_status: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        import hashlib
         import json
         from datetime import datetime, timezone
-        conn, should_close = self._get_conn()
-        try:
-            payload = {
-                "params": parameters,
-                "universe": symbol_universe,
-                "sample_count": int(sample_count),
-                "deflated_sharpe_p_value": float(deflated_sharpe_p_value),
-                "skewness": float(skewness),
-                "kurtosis": float(kurtosis),
-                "outcome": outcome or ("SELECTED" if passed_validation else "REJECTED"),
-                "data_window": data_window,
-                "code_version": code_version,
-            }
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO experiment_registry (
-                    experiment_id, strategy_id, strategy_family,
-                    parameters_json, sharpe_ratio, max_drawdown,
-                    selected, created_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    experiment_id,
-                    strategy_id,
-                    strategy_family,
-                    json.dumps(payload, sort_keys=True),
-                    float(observed_sharpe),
-                    float(max_drawdown),
-                    1 if passed_validation else 0,
-                    datetime.now(timezone.utc).isoformat(),
-                ),
-            )
-            conn.commit()
-        finally:
-            if should_close:
-                conn.close()
+        if not code_version:
+            from sukoon.core.convex_store import get_runtime_build_sha
+            code_version = get_runtime_build_sha()
+
+        resolved_status = evaluation_status or ("TESTED" if int(sample_count) > 0 else "PROPOSED")
+        if resolved_status == "TESTED" and int(sample_count) <= 0:
+            raise ValueError("TESTED experiment trial requires sample_count > 0; proposals must use evaluation_status='PROPOSED'.")
+
+        norm_universe = sorted([str(u).upper() for u in symbol_universe])
+        param_hash = hashlib.sha256(json.dumps(parameters, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+        now_utc = datetime.now(timezone.utc).isoformat()
+        payload = {
+            "params": parameters,
+            "parameter_hash": param_hash,
+            "universe": norm_universe,
+            "timeframe": timeframe,
+            "eval_config_hash": eval_config_hash,
+            "data_hash": data_hash,
+            "fill_model_version": fill_model_version,
+            "evaluation_status": resolved_status,
+            "sample_count": int(sample_count),
+            "deflated_sharpe_p_value": float(deflated_sharpe_p_value),
+            "skewness": float(skewness),
+            "kurtosis": float(kurtosis),
+            "outcome": outcome or ("PROPOSED" if resolved_status == "PROPOSED" else ("SELECTED" if passed_validation else "REJECTED")),
+            "data_window": data_window,
+            "code_version": code_version,
+        }
+        trial_doc = {
+            "experiment_id": experiment_id,
+            "strategy_id": strategy_id,
+            "strategy_version": strategy_version,
+            "strategy_family": strategy_family,
+            "parameters_json": json.dumps(payload, sort_keys=True),
+            "parameter_hash": param_hash,
+            "universe_json": json.dumps(norm_universe),
+            "timeframe": timeframe,
+            "eval_config_hash": eval_config_hash,
+            "data_window": data_window,
+            "data_hash": data_hash,
+            "fill_model_version": fill_model_version,
+            "code_revision": code_version,
+            "evaluation_status": resolved_status,
+            "sample_count": int(sample_count),
+            "sharpe_ratio": float(observed_sharpe),
+            "deflated_sharpe_json": json.dumps({"p_value": float(deflated_sharpe_p_value), "skewness": float(skewness), "kurtosis": float(kurtosis)}, sort_keys=True),
+            "max_drawdown": float(max_drawdown),
+            "outcome": payload["outcome"],
+            "selected": 1 if (passed_validation and resolved_status == "TESTED") else 0,
+            "created_at_utc": now_utc,
+            "evaluated_at_utc": now_utc,
+        }
+        return self._adapter.record_trial(trial_doc)
 
     @staticmethod
     def compute_experiment_id(
@@ -496,51 +775,21 @@ class ExperimentRegistry:
         )
         return f"exp-{hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:32]}"
 
-    def get_trial_count(self, strategy_family: Optional[str] = None) -> int:
-        conn, should_close = self._get_conn()
-        try:
-            if strategy_family:
-                row = conn.execute(
-                    "SELECT COUNT(*) FROM experiment_registry WHERE strategy_family = ?",
-                    (strategy_family,),
-                ).fetchone()
-            else:
-                row = conn.execute("SELECT COUNT(*) FROM experiment_registry").fetchone()
-            return int(row[0]) if row else 0
-        finally:
-            if should_close:
-                conn.close()
+    def get_trial_count(self, strategy_family: Optional[str] = None, evaluation_status: str = "TESTED") -> int:
+        return self._adapter.get_trial_count(strategy_family=strategy_family, evaluation_status=evaluation_status)
 
-    def list_candidate_trials(self, strategy_id: str, limit: int = 200) -> List[Dict[str, Any]]:
-        """Returns persisted development-only candidate trials for `strategy_id` from experiment_registry."""
-        import json
-        conn, should_close = self._get_conn()
-        try:
-            rows = conn.execute(
-                "SELECT experiment_id, parameters_json, sharpe_ratio, selected, created_at_utc "
-                "FROM experiment_registry WHERE strategy_id = ? ORDER BY created_at_utc ASC LIMIT ?",
-                (strategy_id, int(limit)),
-            ).fetchall()
-            out: List[Dict[str, Any]] = []
-            for r in rows:
-                try:
-                    payload = json.loads(r[1])
-                except Exception:
-                    continue
-                params = payload.get("params") if isinstance(payload, dict) else None
-                if not isinstance(params, dict):
-                    continue
-                data_win = str(payload.get("data_window", "")).lower()
-                if "holdout" in data_win:
-                    continue
-                out.append({
-                    "experiment_id": r[0],
-                    "params": params,
-                    "sharpe_ratio": float(r[2]),
-                    "selected": bool(r[3]),
-                    "created_at_utc": r[4],
-                })
-            return out
-        finally:
-            if should_close:
-                conn.close()
+    def list_candidate_trials(
+        self,
+        strategy_id: str,
+        evaluation_status: str = "TESTED",
+        eval_config_hash: Optional[str] = None,
+        data_hash: Optional[str] = None,
+        limit: int = 200,
+    ) -> List[Dict[str, Any]]:
+        return self._adapter.list_candidate_trials(
+            strategy_id=strategy_id,
+            evaluation_status=evaluation_status,
+            eval_config_hash=eval_config_hash,
+            data_hash=data_hash,
+            limit=limit,
+        )

@@ -791,8 +791,10 @@ def submit_paper_order(req: PaperOrderRequest, _auth: str = Depends(require_oper
 
     # 3-5. Atomically evaluate Guardian, verify token, persist intent, and dispatch under ExecutionControl lock
     def _atomic_guard_and_dispatch(_ctx):
-        risk_metrics = paper_portfolio.get_risk_metrics({sym_upper: (market_bid + market_ask) / 2.0})
+        mark_p = (market_bid + market_ask) / 2.0
+        risk_metrics = paper_portfolio.get_risk_metrics({sym_upper: mark_p})
         pending_exp = paper_portfolio.get_pending_exposure(sym_upper)
+        feed_src = str((q or {}).get("feed") or "unknown").lower()
         decision = guardian.evaluate_order(
             order=order,
             current_cash=risk_metrics["cash"],
@@ -802,12 +804,13 @@ def submit_paper_order(req: PaperOrderRequest, _auth: str = Depends(require_oper
             is_reconciled=risk_metrics["is_reconciled"],
             intraday_loss_pct=risk_metrics["intraday_loss_pct"],
             trailing_drawdown_pct=risk_metrics["trailing_drawdown_pct"],
-            active_feed="iex",
+            active_feed=feed_src,
             quote_spread_pct=spread_pct,
             is_paused=state_mgr.is_paused,
             safe_mode=state_mgr.safe_mode,
             pending_buy_qty=pending_exp["pending_buy_qty"],
             pending_buy_notional=pending_exp["pending_buy_notional"],
+            current_mark_price=mark_p,
         )
         if not decision.approved:
             return {"vetoed": True, "decision": decision, "fill": None}

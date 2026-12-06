@@ -595,11 +595,12 @@ class AutonomousTrader:
                         is_reconciled=risk_metrics["is_reconciled"],
                         intraday_loss_pct=risk_metrics["intraday_loss_pct"],
                         trailing_drawdown_pct=risk_metrics["trailing_drawdown_pct"],
-                        active_feed="iex",
+                        active_feed=str(q.get("feed") or "unknown").lower(),
                         quote_spread_pct=spread_pct,
                         is_paused=self.execution_control.is_paused() if self.execution_control else False,
                         pending_buy_qty=pending_exp["pending_buy_qty"],
                         pending_buy_notional=pending_exp["pending_buy_notional"],
+                        current_mark_price=float(q["mid"]),
                     )
                     if not decision.approved:
                         return {"vetoed": True, "decision": decision, "fill": None}

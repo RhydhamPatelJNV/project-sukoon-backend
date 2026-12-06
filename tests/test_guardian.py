@@ -61,7 +61,7 @@ class TestSukoonGuardian(unittest.TestCase):
         )
         self.assertFalse(dec.approved)
         self.assertIsNone(dec.pass_token)
-        self.assertTrue(any("Short selling strictly prohibited" in r for r in dec.reasons))
+        self.assertTrue(any("Short selling prohibited" in r for r in dec.reasons))
 
     def test_lrs_veto_margin_borrowing(self):
         order = Order.create(
@@ -128,7 +128,7 @@ class TestSukoonGuardian(unittest.TestCase):
             active_feed="iex"
         )
         self.assertFalse(dec.approved)
-        self.assertTrue(any("MARKET orders prohibited on Alpaca Basic IEX" in r for r in dec.reasons))
+        self.assertTrue(any("MARKET orders prohibited on feed 'iex'" in r for r in dec.reasons))
 
     def test_veto_live_trading_default_zero(self):
         order = Order.create(
