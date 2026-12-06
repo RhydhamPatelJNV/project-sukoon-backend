@@ -234,15 +234,19 @@ class ConvexStore:
         strategy_id: str,
         strategy_version: str,
         parameter_hash: str,
+        code_version: Optional[str] = None,
+        backtest_config_hash: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        result = self.query(
-            "governance:getQualificationForDeploy",
-            {
-                "strategy_id": strategy_id,
-                "strategy_version": strategy_version,
-                "parameter_hash": parameter_hash,
-            },
-        )
+        args: Dict[str, Any] = {
+            "strategy_id": strategy_id,
+            "strategy_version": strategy_version,
+            "parameter_hash": parameter_hash,
+        }
+        if code_version is not None:
+            args["code_version"] = code_version
+        if backtest_config_hash is not None:
+            args["backtest_config_hash"] = backtest_config_hash
+        result = self.query("governance:getQualificationForDeploy", args)
         return result if isinstance(result, dict) else None
 
     def get_qualification_and_lifecycle(
@@ -271,6 +275,9 @@ class ConvexStore:
         attempt_id: str,
         holdout_key: Optional[str] = None,
         reservation_id: Optional[str] = None,
+        dataset_manifest_id: Optional[str] = None,
+        start_epoch_ms: Optional[int] = None,
+        end_epoch_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
         args: Dict[str, Any] = {
             "qualification_id": qualification_id,
@@ -289,6 +296,12 @@ class ConvexStore:
             args["holdout_key"] = holdout_key
         if reservation_id is not None:
             args["reservation_id"] = reservation_id
+        if dataset_manifest_id is not None:
+            args["dataset_manifest_id"] = dataset_manifest_id
+        if start_epoch_ms is not None:
+            args["start_epoch_ms"] = int(start_epoch_ms)
+        if end_epoch_ms is not None:
+            args["end_epoch_ms"] = int(end_epoch_ms)
         result = self.mutation("governance:saveQualificationAndConsumeHoldout", args)
         return result if isinstance(result, dict) else {"ok": True, "holdout_conflict": False}
 

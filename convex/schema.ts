@@ -163,6 +163,7 @@ export default defineSchema({
     strategy_version: v.string(),
     parameter_hash: v.string(),
     qualification_id: v.string(),
+    qualification_attempt_id: v.optional(v.string()),
     experiment_id: v.string(),
     code_version: v.string(),
     state: v.string(),
@@ -178,6 +179,7 @@ export default defineSchema({
 
   qualification_records: defineTable({
     qualification_id: v.string(),
+    attempt_id: v.optional(v.string()),
     strategy_id: v.string(),
     strategy_version: v.string(),
     parameter_hash: v.string(),
@@ -189,7 +191,8 @@ export default defineSchema({
     evaluated_at_utc: v.string(),
   })
     .index("by_qualification_id", ["qualification_id"])
-    .index("by_strategy_id", ["strategy_id"]),
+    .index("by_strategy_id", ["strategy_id"])
+    .index("by_identity", ["strategy_id", "strategy_version", "parameter_hash", "code_version"]),
 
   dataset_manifests: defineTable({
     manifest_id: v.string(),
@@ -233,6 +236,24 @@ export default defineSchema({
     reserved_at_utc: v.optional(v.string()),
     finalized_at_utc: v.optional(v.string()),
     qualification_id: v.optional(v.string()),
+  })
+    .index("by_holdout_key", ["holdout_key"])
+    .index("by_strategy_start", ["strategy_id", "start_epoch_ms"]),
+
+  holdout_active_locks: defineTable({
+    holdout_key: v.string(),
+    reservation_id: v.string(),
+    strategy_id: v.string(),
+    strategy_version: v.string(),
+    parameter_hash: v.string(),
+    dataset_manifest_id: v.string(),
+    start_epoch_ms: v.number(),
+    end_epoch_ms: v.number(),
+    embargo_ms: v.number(),
+    state: v.string(), // "RESERVED" | "CONSUMED"
+    qualification_id: v.optional(v.string()),
+    attempt_id: v.optional(v.string()),
+    updated_at_utc: v.string(),
   })
     .index("by_holdout_key", ["holdout_key"])
     .index("by_strategy_start", ["strategy_id", "start_epoch_ms"]),

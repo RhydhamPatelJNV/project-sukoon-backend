@@ -221,6 +221,7 @@ class SAIGEngine:
                 kurtosis=bm.kurtosis,
                 annualized=True,
                 annualization_factor=ann_factor,
+                returns_series=out_of_sample_returns,
             )
             dsr_p_value_actual = float(dsr.deflated_sharpe_p_value)
             if bm.annualized_volatility_pct <= 1e-8 or bm.sharpe_ratio <= 0.0:

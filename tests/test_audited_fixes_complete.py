@@ -792,6 +792,179 @@ class TestAuditedFixesComplete(unittest.TestCase):
         self.assertFalse(dec_nan.approved)
         self.assertFalse(dec_nan.check_results["valid_account_inputs"])
 
+    def test_broker_reconciliation_fail_closed_on_mismatches(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "reconcile.db")
+            ledger = EventLedger(db_path=db_path)
+
+            def _make_broker(orders):
+                broker = MagicMock()
+                broker.is_configured = True
+                broker.fetch_account_checked.return_value = MagicMock(
+                    success=True, data={"cash": "100000", "equity": "100000", "buying_power": "100000"}
+                )
+                broker.fetch_positions_checked.return_value = MagicMock(success=True, data=[])
+                broker.fetch_orders_checked.return_value = MagicMock(success=True, data=orders)
+                broker.fetch_order_by_client_id_checked.return_value = MagicMock(success=False, error_code="NOT_FOUND", data=None)
+                return broker
+
+            # Case 1: Unknown broker order (orphan on broker) keeps synchronization disabled
+            broker1 = _make_broker([
+                {"id": "brk-orphan-1", "client_order_id": "coid-orphan-1", "symbol": "AAPL", "side": "buy", "qty": "5", "filled_qty": "0", "status": "new"}
+            ])
+            port1 = PaperPortfolio(
+                initial_cash=100_000.0,
+                persistence_path=None,
+                offline_mode=False,
+                ledger=ledger,
+                alpaca_broker=broker1,
+            )
+            port1.alpaca_broker = broker1
+            res1 = port1.reconcile_with_broker()
+            self.assertFalse(res1.is_synchronized)
+            self.assertTrue(any("Broker-orphan" in m for m in res1.position_mismatches))
+            broker1.cancel_order.assert_not_called()
+
+            # Case 2: Mismatched client_order_id for same broker_order_id keeps synchronization disabled
+            ord2 = Order.create("S1", "1.0", "AAPL", OrderAction.BUY, 5, OrderType.LIMIT, limit_price=100.0)
+            ord2.broker_order_id = "brk-2"
+            ord2.current_state = OrderState.SUBMITTED
+            port1.orders[ord2.order_id] = ord2
+            port1.alpaca_broker = _make_broker([
+                {"id": "brk-2", "client_order_id": "wrong-coid", "symbol": "AAPL", "side": "buy", "qty": "5", "filled_qty": "0", "status": "new"}
+            ])
+            res2 = port1.reconcile_with_broker()
+            self.assertFalse(res2.is_synchronized)
+            self.assertTrue(any("client_order_id mismatch" in m for m in res2.position_mismatches))
+
+            # Case 3: Conflicting symbol/side for matching broker_order_id & client_order_id keeps synchronization disabled
+            port1.alpaca_broker = _make_broker([
+                {"id": "brk-2", "client_order_id": ord2.client_order_id, "symbol": "MSFT", "side": "sell", "qty": "5", "filled_qty": "0", "status": "new"}
+            ])
+            res3 = port1.reconcile_with_broker()
+            self.assertFalse(res3.is_synchronized)
+            self.assertTrue(any("intent conflict" in m for m in res3.position_mismatches))
+
+    def test_sqlite_qualification_latest_attempt_rejects_pass_then_fail(self):
+        import hashlib
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "qual.db")
+            ledger = EventLedger(db_path=db_path)
+            conn = ledger._get_connection()
+            try:
+                strat_payload = {
+                    "strategy_id": "S_SQL",
+                    "version": "1.0",
+                    "factor_type": "MOMENTUM",
+                    "universe": ["SPY"],
+                    "timeframe": "1Day",
+                    "parameters": {"fast": 5},
+                }
+                from sukoon.research.strategy_interface import normalize_parameters
+                param_hash = hashlib.sha256(
+                    json.dumps(normalize_parameters(strat_payload["parameters"]), sort_keys=True).encode("utf-8")
+                ).hexdigest()[:16]
+                conn.execute(
+                    """
+                    INSERT INTO strategy_lifecycle_state (strategy_id, lifecycle, confidence_score, payload_json, updated_at_utc)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    ("S_SQL", "CANDIDATE", 0.9, json.dumps(strat_payload), "2026-01-01T00:00:00Z"),
+                )
+                base_payload = {
+                    "strategy_id": "S_SQL",
+                    "strategy_version": "1.0",
+                    "parameter_hash": param_hash,
+                    "code_version": "code-sql",
+                    "backtest_config_hash": "cfg-sql",
+                }
+                conn.execute(
+                    """
+                    INSERT INTO qualification_records (
+                        qualification_id, strategy_id, strategy_version, parameter_hash,
+                        experiment_id, backtest_config_hash, code_version, decision,
+                        payload_json, evaluated_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    ("q-pass", "S_SQL", "1.0", param_hash, "exp-sql", "cfg-sql", "code-sql", "PASS", json.dumps({**base_payload, "decision": "PASS"}), "2026-01-01T00:00:00Z"),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO qualification_records (
+                        qualification_id, strategy_id, strategy_version, parameter_hash,
+                        experiment_id, backtest_config_hash, code_version, decision,
+                        payload_json, evaluated_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    ("q-fail", "S_SQL", "1.0", param_hash, "exp-sql", "cfg-sql", "code-sql", "FAIL", json.dumps({**base_payload, "decision": "FAIL"}), "2026-01-02T00:00:00Z"),
+                )
+                conn.commit()
+            finally:
+                if ledger._shared_conn is None:
+                    conn.close()
+
+            with self.assertRaises(ValueError):
+                ledger.deploy_strategy_to_paper(
+                    strategy_id="S_SQL",
+                    strategy_version="1.0",
+                    parameter_hash=param_hash,
+                    experiment_id="exp-sql",
+                    code_version="code-sql",
+                    operator="pytest",
+                    deploy_env="DEPLOYED_PAPER",
+                    readiness_ok=True,
+                    durable_storage_ok=True,
+                )
+
+    def test_cscv_pbo_degenerate_and_invalid_returns_fail_closed(self):
+        cases = [
+            {"A": [[0.0, 0.0]] * 8, "B": [[0.0, 0.0]] * 8},
+            {"A": [[-0.01, -0.01]] * 8, "B": [[-0.01, -0.01]] * 8},
+            {"A": [[0.01]] * 8, "B": [[0.02]] * 8},
+            {"A": [[0.01, float("nan")]] * 8, "B": [[0.01, 0.02]] * 8},
+            {"A": [[0.01, float("inf")]] * 8, "B": [[0.01, 0.02]] * 8},
+            {"A": [[0.01, -1.0]] * 8, "B": [[0.01, 0.02]] * 8},
+        ]
+        for mat in cases:
+            res = ValidationEngine.evaluate_cscv_pbo(mat)
+            self.assertEqual(res["status"], "INSUFFICIENT_EVIDENCE")
+            self.assertFalse(res["is_valid"])
+            self.assertIsNone(res["pbo"])
+
+    def test_dsr_serial_dependence_adjustment_and_degenerate_fail_closed(self):
+        # Construct strongly positively autocorrelated series (N=60)
+        base = [0.005 if (i // 6) % 2 == 0 else -0.002 for i in range(60)]
+        dsr_iid = ValidationEngine.calculate_deflated_sharpe(
+            observed_sharpe=1.8,
+            trials_count=10,
+            sample_length=60,
+        )
+        dsr_hac = ValidationEngine.calculate_deflated_sharpe(
+            observed_sharpe=1.8,
+            trials_count=10,
+            sample_length=60,
+            returns_series=base,
+        )
+        self.assertEqual(dsr_iid.dependence_estimator, "iid_unadjusted")
+        self.assertEqual(dsr_hac.dependence_estimator, "newey_west_bartlett")
+        self.assertEqual(dsr_hac.status, "EVALUATED")
+        self.assertLess(dsr_hac.effective_sample_length, 60)
+        self.assertLess(dsr_hac.deflated_sharpe_p_value, dsr_iid.deflated_sharpe_p_value)
+
+        # Too short, constant, or non-finite returns_series fails closed
+        for bad_series in [[0.01] * 5, [0.0] * 20, [0.01, float("nan")] * 10]:
+            bad_dsr = ValidationEngine.calculate_deflated_sharpe(
+                observed_sharpe=1.8,
+                trials_count=10,
+                sample_length=len(bad_series),
+                returns_series=bad_series,
+            )
+            self.assertEqual(bad_dsr.status, "INSUFFICIENT_EVIDENCE")
+            self.assertFalse(bad_dsr.is_statistically_significant)
+
 
 if __name__ == "__main__":
     unittest.main()

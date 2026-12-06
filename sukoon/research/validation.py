@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 
@@ -53,6 +53,10 @@ class DeflatedSharpeResult:
     haircut_sharpe: float
     trials_tested: int
     is_statistically_significant: bool  # p_value >= 0.95
+    effective_sample_length: Optional[int] = None
+    dependence_estimator: str = "iid_unadjusted"
+    status: str = "EVALUATED"
+    reason: str = ""
 
 
 class ValidationEngine:
@@ -113,6 +117,7 @@ class ValidationEngine:
         annualized: bool = True,
         annualization_factor: float = 252.0,
         trial_correlation_matrix: Optional[List[List[float]]] = None,
+        returns_series: Optional[List[float]] = None,
     ) -> DeflatedSharpeResult:
         """
         Bailey & López de Prado (2014) Deflated Sharpe Ratio (DSR).
@@ -121,6 +126,15 @@ class ValidationEngine:
         annualized Sharpe to periodic Sharpe once via `sqrt(annualization_factor)` (`annualization_factor > 0`).
         Uses honest full trial count unless a measured `trial_correlation_matrix` is supplied,
         in which case effective independent trials are computed via eigenvalue participation ratio.
+
+        Serial-dependence handling:
+        - When `returns_series` is supplied, estimates effective sample size N_eff using a
+          Newey-West / Bartlett kernel autocorrelation adjustment:
+            N_eff = N / (1 + 2 * sum_{k=1}^L (1 - k/(L+1)) * rho_k), L = min(max(1, round(N^(1/3))), N - 2).
+          Fails closed (`status="INSUFFICIENT_EVIDENCE"`, `is_statistically_significant=False`) if
+          N < 10, returns contain non-finite or <= -1.0 values, variance <= 1e-12, or N_eff cannot
+          be reliably estimated (non-finite or <= 1). Never silently falls back to raw `sample_length`.
+        - When `returns_series` is None, uses `sample_length` under an explicit `iid_unadjusted` assumption.
         """
         if (
             not math.isfinite(observed_sharpe)
@@ -135,6 +149,10 @@ class ValidationEngine:
                 haircut_sharpe=0.0,
                 trials_tested=max(0, trials_count),
                 is_statistically_significant=False,
+                effective_sample_length=0,
+                dependence_estimator="invalid_inputs",
+                status="INSUFFICIENT_EVIDENCE",
+                reason="Non-finite DSR input parameters",
             )
         if trials_count < 1 or sample_length < 2:
             return DeflatedSharpeResult(
@@ -142,8 +160,90 @@ class ValidationEngine:
                 deflated_sharpe_p_value=0.0,
                 haircut_sharpe=0.0,
                 trials_tested=trials_count,
-                is_statistically_significant=False
+                is_statistically_significant=False,
+                effective_sample_length=max(0, sample_length),
+                dependence_estimator="insufficient_sample",
+                status="INSUFFICIENT_EVIDENCE",
+                reason="trials_count < 1 or sample_length < 2",
             )
+
+        effective_n = sample_length
+        dependence_estimator = "iid_unadjusted"
+        if returns_series is not None:
+            n_raw = len(returns_series)
+            if n_raw < 10:
+                return DeflatedSharpeResult(
+                    observed_sharpe=observed_sharpe,
+                    deflated_sharpe_p_value=0.0,
+                    haircut_sharpe=0.0,
+                    trials_tested=trials_count,
+                    is_statistically_significant=False,
+                    effective_sample_length=0,
+                    dependence_estimator="newey_west_bartlett",
+                    status="INSUFFICIENT_EVIDENCE",
+                    reason=f"Insufficient returns_series length ({n_raw} < 10) for autocorrelation adjustment",
+                )
+            arr = np.asarray(returns_series, dtype=np.float64)
+            if not np.all(np.isfinite(arr)) or np.any(arr <= -1.0):
+                return DeflatedSharpeResult(
+                    observed_sharpe=observed_sharpe,
+                    deflated_sharpe_p_value=0.0,
+                    haircut_sharpe=0.0,
+                    trials_tested=trials_count,
+                    is_statistically_significant=False,
+                    effective_sample_length=0,
+                    dependence_estimator="newey_west_bartlett",
+                    status="INSUFFICIENT_EVIDENCE",
+                    reason="Non-finite or <= -100% return in returns_series",
+                )
+            centered = arr - float(np.mean(arr))
+            gamma_0 = float(np.dot(centered, centered) / n_raw)
+            if not math.isfinite(gamma_0) or gamma_0 <= 1e-12:
+                return DeflatedSharpeResult(
+                    observed_sharpe=observed_sharpe,
+                    deflated_sharpe_p_value=0.0,
+                    haircut_sharpe=0.0,
+                    trials_tested=trials_count,
+                    is_statistically_significant=False,
+                    effective_sample_length=0,
+                    dependence_estimator="newey_west_bartlett",
+                    status="INSUFFICIENT_EVIDENCE",
+                    reason="Degenerate zero-variance returns_series",
+                )
+            max_lag = min(max(1, int(round(n_raw ** (1.0 / 3.0)))), n_raw - 2)
+            nw_factor = 1.0
+            for lag in range(1, max_lag + 1):
+                gamma_k = float(np.dot(centered[lag:], centered[:-lag]) / n_raw)
+                rho_k = gamma_k / gamma_0
+                weight = 1.0 - (lag / (max_lag + 1.0))
+                nw_factor += 2.0 * weight * rho_k
+            if not math.isfinite(nw_factor) or nw_factor <= 0.0:
+                return DeflatedSharpeResult(
+                    observed_sharpe=observed_sharpe,
+                    deflated_sharpe_p_value=0.0,
+                    haircut_sharpe=0.0,
+                    trials_tested=trials_count,
+                    is_statistically_significant=False,
+                    effective_sample_length=0,
+                    dependence_estimator="newey_west_bartlett",
+                    status="INSUFFICIENT_EVIDENCE",
+                    reason="Unreliable Newey-West autocorrelation denominator",
+                )
+            n_eff_float = n_raw / nw_factor
+            if not math.isfinite(n_eff_float) or n_eff_float < 2.0:
+                return DeflatedSharpeResult(
+                    observed_sharpe=observed_sharpe,
+                    deflated_sharpe_p_value=0.0,
+                    haircut_sharpe=0.0,
+                    trials_tested=trials_count,
+                    is_statistically_significant=False,
+                    effective_sample_length=0,
+                    dependence_estimator="newey_west_bartlett",
+                    status="INSUFFICIENT_EVIDENCE",
+                    reason=f"Effective sample size too small after autocorrelation adjustment ({n_eff_float:.2f})",
+                )
+            effective_n = max(2, min(n_raw, int(math.floor(n_eff_float))))
+            dependence_estimator = "newey_west_bartlett"
 
         effective_trials = trials_count
         if trial_correlation_matrix is not None and len(trial_correlation_matrix) > 1:
@@ -160,7 +260,7 @@ class ValidationEngine:
 
         # Standard error of per-period Sharpe estimator (non-excess kurtosis convention: normal=3.0)
         denom = 1.0 - skewness * periodic_sr + ((kurtosis - 1.0) / 4.0) * (periodic_sr ** 2)
-        sr_std = math.sqrt(max(denom, 1e-8) / max(sample_length - 1, 1))
+        sr_std = math.sqrt(max(denom, 1e-8) / max(effective_n - 1, 1))
 
         # Expected maximum per-period Sharpe under null hypothesis (Bailey & López de Prado 2014)
         euler_mascheroni = 0.5772156649
@@ -189,7 +289,10 @@ class ValidationEngine:
             deflated_sharpe_p_value=round(p_val, 4),
             haircut_sharpe=round(haircut_sr, 4),
             trials_tested=trials_count,
-            is_statistically_significant=p_val >= 0.95
+            is_statistically_significant=p_val >= 0.95,
+            effective_sample_length=effective_n,
+            dependence_estimator=dependence_estimator,
+            status="EVALUATED",
         )
 
     @staticmethod
@@ -229,12 +332,24 @@ class ValidationEngine:
         if s_blocks < max(8, n_splits) or s_blocks % 2 != 0:
             return {"status": "INSUFFICIENT_EVIDENCE", "reason": f"Requires even >= 8 contiguous blocks, got {s_blocks}", "pbo": None, "is_valid": False}
 
-        def _sharpe(vals: List[float]) -> float:
+        for sid in strat_ids:
+            for block in strategy_block_matrix[sid]:
+                for val in block:
+                    try:
+                        fval = float(val)
+                    except (TypeError, ValueError):
+                        return {"status": "INSUFFICIENT_EVIDENCE", "reason": "Non-numeric return in CSCV matrix", "pbo": None, "is_valid": False}
+                    if not math.isfinite(fval) or fval <= -1.0:
+                        return {"status": "INSUFFICIENT_EVIDENCE", "reason": "Non-finite or <= -100% return in CSCV matrix", "pbo": None, "is_valid": False}
+
+        def _sharpe(vals: List[float]) -> Optional[float]:
             if len(vals) < 2:
-                return 0.0
+                return None
             arr = np.array(vals, dtype=np.float64)
             sd = float(np.std(arr, ddof=1))
-            return (float(np.mean(arr)) / sd) if sd > 1e-12 else 0.0
+            if not math.isfinite(sd) or sd <= 1e-12:
+                return None
+            return float(np.mean(arr)) / sd
 
         half = s_blocks // 2
         overfit_count = 0
@@ -249,8 +364,17 @@ class ValidationEngine:
             for sid in strat_ids:
                 is_vals = [x for j in is_idx for x in strategy_block_matrix[sid][j]]
                 oos_vals = [x for j in oos_idx for x in strategy_block_matrix[sid][j]]
-                is_scores[sid] = _sharpe(is_vals)
-                oos_scores[sid] = _sharpe(oos_vals)
+                is_sr = _sharpe(is_vals)
+                oos_sr = _sharpe(oos_vals)
+                if is_sr is None or oos_sr is None:
+                    return {
+                        "status": "INSUFFICIENT_EVIDENCE",
+                        "reason": f"Degenerate zero/constant variance or too-few returns for candidate {sid}",
+                        "pbo": None,
+                        "is_valid": False,
+                    }
+                is_scores[sid] = is_sr
+                oos_scores[sid] = oos_sr
 
             best_is_sid = max(strat_ids, key=lambda s: is_scores[s])
             # Deterministic average-rank tie handling (1 = worst, N = best)

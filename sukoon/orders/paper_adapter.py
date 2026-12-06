@@ -1259,16 +1259,36 @@ class PaperPortfolio:
             broker_ids = {o.get("id") for o in broker_orders if o.get("id")}
             broker_cids = {o.get("client_order_id") for o in broker_orders if o.get("client_order_id")}
             local_ids = set(self.orders.keys())
-            local_cids = {o.client_order_id for o in self.orders.values() if o.client_order_id}
+            local_by_broker_id = {
+                getattr(o, "broker_order_id", None): o
+                for o in self.orders.values()
+                if getattr(o, "broker_order_id", None)
+            }
+            local_by_cid = {o.client_order_id: o for o in self.orders.values() if o.client_order_id}
+            local_cids = set(local_by_cid.keys())
 
             orphan_mismatches: List[str] = []
             for bo in broker_orders:
                 b_status = (bo.get("status") or "").upper()
                 b_id = bo.get("id")
                 b_cid = bo.get("client_order_id")
+                b_sym = str(bo.get("symbol") or "").upper()
+                b_side = str(bo.get("side") or "").upper()
                 if b_status in ("ACCEPTED", "PENDING_NEW", "NEW", "HELD", "PARTIALLY_FILLED"):
-                    if b_id not in local_ids and b_cid not in local_cids:
-                        orphan_mismatches.append(f"Broker-orphan open order detected: id={b_id}, cid={b_cid}, sym={bo.get('symbol')}")
+                    if b_id not in local_ids and b_id not in local_by_broker_id and b_cid not in local_cids:
+                        orphan_mismatches.append(f"Broker-orphan open order detected: id={b_id}, cid={b_cid}, sym={b_sym}")
+                matched_local = (self.orders.get(b_id) or local_by_broker_id.get(b_id)) if b_id else None
+                if matched_local is None and b_cid:
+                    matched_local = local_by_cid.get(b_cid)
+                if matched_local is not None:
+                    if b_cid and matched_local.client_order_id and b_cid != matched_local.client_order_id:
+                        orphan_mismatches.append(
+                            f"Broker/local client_order_id mismatch: id={b_id}, broker_cid={b_cid}, local_cid={matched_local.client_order_id}"
+                        )
+                    if (b_sym and b_sym != matched_local.symbol.upper()) or (b_side and b_side != matched_local.action.value.upper()):
+                        orphan_mismatches.append(
+                            f"Broker/local intent conflict: id={b_id}, cid={b_cid}, broker=({b_sym},{b_side}), local=({matched_local.symbol},{matched_local.action.value})"
+                        )
 
             for oid, ord_obj in self.orders.items():
                 if ord_obj.current_state in self.NON_TERMINAL_STATES:

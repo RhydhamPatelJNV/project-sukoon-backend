@@ -469,6 +469,7 @@ class EventLedger:
                 "strategy_version": strategy_version,
                 "parameter_hash": parameter_hash,
                 "qualification_id": (res or {}).get("qualification_id", ""),
+                "qualification_attempt_id": (res or {}).get("qualification_attempt_id", ""),
                 "experiment_id": experiment_id,
                 "code_version": code_version,
                 "state": "PAPER_ACTIVE",

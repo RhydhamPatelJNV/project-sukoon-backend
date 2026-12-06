@@ -1578,6 +1578,9 @@ class StrategyEvolutionManager:
                         attempt_id=f"att-{uuid.uuid4().hex[:12]}",
                         holdout_key=holdout_key if (holdout_key and not holdout_pre_blocked) else None,
                         reservation_id=holdout_reservation_id if (holdout_key and not holdout_pre_blocked) else None,
+                        dataset_manifest_id=dataset_manifest_id if (holdout_key and not holdout_pre_blocked) else None,
+                        start_epoch_ms=self._iso_to_epoch_ms(str(holdout_win_pre["start_utc"])) if (holdout_key and not holdout_pre_blocked) else None,
+                        end_epoch_ms=self._iso_to_epoch_ms(str(holdout_win_pre["end_utc"])) if (holdout_key and not holdout_pre_blocked) else None,
                     )
                     if result.get("holdout_conflict"):
                         failed_gates.append("HOLDOUT_ALREADY_CONSUMED")
@@ -1708,6 +1711,7 @@ class StrategyEvolutionManager:
                         strategy_id=strategy_id,
                         strategy_version=strat.version,
                         parameter_hash=param_hash,
+                        code_version=resolved_code_version,
                     )
                     if q_row:
                         manifest_id = json.loads(q_row.get("payload_json", "{}")).get("dataset_manifest_id", "")
@@ -1715,16 +1719,20 @@ class StrategyEvolutionManager:
                 except Exception as e:
                     print(f"[StrategyEvolution] Warning: Convex get_qualification_for_deploy failed: {e}")
             else:
-                # SQLite backend.
+                # SQLite backend: require the LATEST attempt for this exact identity to be PASS.
                 conn = self.ledger._get_connection()
                 try:
                     q_row = conn.execute(
-                        "SELECT payload_json, code_version FROM qualification_records "
-                        "WHERE strategy_id = ? AND strategy_version = ? AND parameter_hash = ? AND decision = 'PASS' "
-                        "ORDER BY evaluated_at_utc DESC LIMIT 1",
-                        (strategy_id, strat.version, param_hash),
+                        "SELECT payload_json, code_version, decision FROM qualification_records "
+                        "WHERE strategy_id = ? AND strategy_version = ? AND parameter_hash = ? AND code_version = ? "
+                        "ORDER BY evaluated_at_utc DESC, rowid DESC LIMIT 1",
+                        (strategy_id, strat.version, param_hash, resolved_code_version),
                     ).fetchone()
                     if q_row:
+                        if q_row[2] != "PASS":
+                            raise ValueError(
+                                f"Latest qualification attempt for {strategy_id} is {q_row[2]}; deployment rejected."
+                            )
                         manifest_id = json.loads(q_row[0]).get("dataset_manifest_id", "")
                         qualified_code_version = str(q_row[1] or "")
                 finally:

@@ -52,6 +52,25 @@ export function formatFixed12(val: bigint): string {
   return neg && abs !== 0n ? `-${body}` : body;
 }
 
+const CURRENCY_ROUND4_UNIT = 100_000_000n; // 0.0001 in 1e12 scale
+
+export function round4Fixed12(val: bigint): bigint {
+  const neg = val < 0n;
+  const abs = neg ? -val : val;
+  const half = CURRENCY_ROUND4_UNIT / 2n;
+  const rounded = ((abs + half) / CURRENCY_ROUND4_UNIT) * CURRENCY_ROUND4_UNIT;
+  return neg && rounded !== 0n ? -rounded : rounded;
+}
+
+export function mulFixed12Round12(a: bigint, b: bigint): bigint {
+  const prod = a * b; // 1e24 scale
+  const neg = prod < 0n;
+  const abs = neg ? -prod : prod;
+  const half = FIXED_SCALE / 2n;
+  const scaled = (abs + half) / FIXED_SCALE;
+  return neg && scaled !== 0n ? -scaled : scaled;
+}
+
 function validateOrderLifecycleTransition(
   currentState: string,
   nextState: string,
@@ -554,11 +573,27 @@ export const applyFillTransactionally = internalMutation({
     const initCashFixed = parseFixed12(args.portfolio.initial_cash);
     parseFixed12(args.portfolio.start_of_day_equity);
     parseFixed12(args.portfolio.peak_equity);
-    parseFixed12(args.portfolio.realized_pnl);
+    const realizedFixed = parseFixed12(args.portfolio.realized_pnl);
     const totalFeesFixed = parseFixed12(args.portfolio.total_fees);
     if (deltaFixed <= 0n || incPriceFixed <= 0n || feeFixed < 0n || cashFixed < 0n || initCashFixed <= 0n || totalFeesFixed < 0n) {
       throw new Error("INVALID_FILL_OR_PORTFOLIO_AMOUNTS");
     }
+
+    // Authoritative pre-fill Convex state (never trust caller-supplied totals blindly)
+    const initCashBefore = ps ? parseFixed12(ps.initial_cash) : initCashFixed;
+    const cashBefore = ps ? parseFixed12(ps.cash) : initCashFixed;
+    const feesBefore = ps ? parseFixed12(ps.total_fees) : 0n;
+    const realizedBefore = ps ? parseFixed12(ps.realized_pnl) : 0n;
+    if (initCashFixed !== initCashBefore) {
+      throw new Error(
+        `ACCOUNTING_INVARIANT_MISMATCH: initial_cash=${args.portfolio.initial_cash} != authoritative=${formatFixed12(initCashBefore)}`
+      );
+    }
+
+    const grossNotional = mulFixed12Round12(deltaFixed, incPriceFixed);
+    const expectedFeesAfter = round4Fixed12(feesBefore + feeFixed);
+    let expectedCashAfter = 0n;
+    let expectedRealizedAfter = realizedBefore;
 
     type PlannedLotOp = { docId: any; newRemaining: bigint };
     const plannedLotOps: PlannedLotOp[] = [];
@@ -568,15 +603,22 @@ export const applyFillTransactionally = internalMutation({
         throw new Error("BUY fill must provide exactly 1 fifo_insert and 0 fifo_updates");
       }
       const ins = fifoInserts[0];
-      if (ins.symbol !== args.symbol || parseFixed12(ins.remaining_qty) !== deltaFixed || parseFixed12(ins.unit_cost) <= 0n) {
+      if (
+        ins.symbol !== args.symbol ||
+        parseFixed12(ins.remaining_qty) !== deltaFixed ||
+        parseFixed12(ins.unit_cost) !== incPriceFixed
+      ) {
         throw new Error("BUY fifo_insert symbol, remaining_qty, or unit_cost invalid");
       }
+      expectedCashAfter = round4Fixed12(cashBefore - grossNotional - feeFixed);
+      expectedRealizedAfter = round4Fixed12(realizedBefore);
     } else if (actionUpper === "SELL") {
       if (fifoInserts.length !== 0) {
         throw new Error("SELL fill cannot include fifo_inserts");
       }
       const seenLotIds = new Set<string>();
       let totalConsumed = 0n;
+      let realizedDelta = -feeFixed;
       for (const upd of fifoUpdates) {
         if (seenLotIds.has(upd.lot_id)) {
           throw new Error(`FIFO_DUPLICATE_LOT_ID: lot_id=${upd.lot_id}`);
@@ -601,6 +643,8 @@ export const applyFillTransactionally = internalMutation({
         if (consumed <= 0n || consumed > lotRemaining) {
           throw new Error(`FIFO_INVALID_CONSUMPTION: lot_id=${upd.lot_id}`);
         }
+        const unitCostFixed = parseFixed12(lot.unit_cost);
+        realizedDelta += mulFixed12Round12(consumed, incPriceFixed - unitCostFixed);
         totalConsumed += consumed;
         plannedLotOps.push({ docId: lot._id, newRemaining: lotRemaining - consumed });
       }
@@ -609,12 +653,30 @@ export const applyFillTransactionally = internalMutation({
           `FIFO_CONSUMPTION_MISMATCH: consumed=${formatFixed12(totalConsumed)} delta_qty=${args.delta_qty}`
         );
       }
+      expectedCashAfter = round4Fixed12(cashBefore + grossNotional - feeFixed);
+      expectedRealizedAfter = round4Fixed12(realizedBefore + realizedDelta);
     } else {
       throw new Error(`Unsupported fill action: ${args.action}`);
     }
 
+    if (expectedCashAfter < 0n) {
+      throw new Error(`ACCOUNTING_INVARIANT_MISMATCH: negative resulting cash ${formatFixed12(expectedCashAfter)}`);
+    }
+    if (
+      round4Fixed12(cashFixed) !== expectedCashAfter ||
+      round4Fixed12(totalFeesFixed) !== expectedFeesAfter ||
+      round4Fixed12(realizedFixed) !== expectedRealizedAfter
+    ) {
+      throw new Error(
+        `ACCOUNTING_INVARIANT_MISMATCH: caller=(cash=${args.portfolio.cash},fees=${args.portfolio.total_fees},pnl=${args.portfolio.realized_pnl}) != authoritative=(cash=${formatFixed12(expectedCashAfter)},fees=${formatFixed12(expectedFeesAfter)},pnl=${formatFixed12(expectedRealizedAfter)})`
+      );
+    }
+
     let existingOrderIntent: any = null;
     if (args.order_intent) {
+      if (parseFixed12(args.order_intent.filled_quantity) !== parseFixed12(args.cumulative_qty)) {
+        throw new Error("ORDER_INTENT_FILLED_QTY_MISMATCH");
+      }
       existingOrderIntent = await ctx.db
         .query("order_intents")
         .withIndex("by_client_order_id", (q) => q.eq("client_order_id", args.order_intent!.client_order_id))

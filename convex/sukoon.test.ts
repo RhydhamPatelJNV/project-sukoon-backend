@@ -432,9 +432,9 @@ describe("Convex Sukoon core & governance invariants", () => {
 
     const t = convexTest(schema, modules);
     // Seed 2 AAPL BUY lots (lot-a: 5, lot-b: 5)
-    for (const [uid, lid, seq] of [
-      ["f-b1", "lot-a", 0],
-      ["f-b2", "lot-b", 1],
+    for (const [uid, lid, seq, expectedCash] of [
+      ["f-b1", "lot-a", 0, "9500"],
+      ["f-b2", "lot-b", 1, "9000"],
     ] as const) {
       await t.mutation(internal.sukoon.applyFillTransactionally, {
         fill_uid: uid,
@@ -451,7 +451,7 @@ describe("Convex Sukoon core & governance invariants", () => {
         expected_state_revision: seq,
         portfolio: {
           initial_cash: "10000",
-          cash: "9000",
+          cash: expectedCash,
           start_of_day_equity: "10000",
           peak_equity: "10000",
           realized_pnl: "0",
@@ -704,5 +704,249 @@ describe("Convex Sukoon core & governance invariants", () => {
     });
     expect(candPage.items).toHaveLength(2);
     expect(candPage.is_done).toBe(false);
+  });
+
+  it("applyFillTransactionally enforces authoritative cash/fee/realized accounting with zero partial writes", async () => {
+    const t = convexTest(schema, modules);
+
+    // Valid initial BUY fill: 10000 - (5 * 100) - 1.50 = 9498.50
+    await t.mutation(internal.sukoon.applyFillTransactionally, {
+      fill_uid: "acc-b1",
+      order_id: "ord-acc-b1",
+      symbol: "AAPL",
+      action: "BUY",
+      delta_qty: "5",
+      incremental_price: "100",
+      cumulative_qty: "5",
+      cumulative_avg_price: "100",
+      fee: "1.5",
+      processed_at_utc: "2026-01-01T00:00:00Z",
+      fill_payload_json: "{}",
+      expected_state_revision: 0,
+      portfolio: {
+        initial_cash: "10000",
+        cash: "9498.5",
+        start_of_day_equity: "10000",
+        peak_equity: "10000",
+        realized_pnl: "0",
+        total_fees: "1.5",
+        updated_at_utc: "2026-01-01T00:00:00Z",
+      },
+      fifo_inserts: [
+        {
+          lot_id: "acc-lot-1",
+          symbol: "AAPL",
+          remaining_qty: "5",
+          unit_cost: "100",
+          acquired_at_utc: "2026-01-01T00:00:00Z",
+          order_id: "ord-acc-b1",
+        },
+      ],
+      fifo_updates: [],
+    });
+
+    // Tampered SELL realized_pnl (should be 5*(110-100)-0.5 = 49.5, not 100) must throw ACCOUNTING_INVARIANT_MISMATCH
+    await expect(
+      t.mutation(internal.sukoon.applyFillTransactionally, {
+        fill_uid: "acc-s1-bad",
+        order_id: "ord-acc-s1",
+        symbol: "AAPL",
+        action: "SELL",
+        delta_qty: "5",
+        incremental_price: "110",
+        cumulative_qty: "5",
+        cumulative_avg_price: "110",
+        fee: "0.5",
+        processed_at_utc: "2026-01-02T00:00:00Z",
+        fill_payload_json: "{}",
+        expected_state_revision: 1,
+        portfolio: {
+          initial_cash: "10000",
+          cash: "10048",
+          start_of_day_equity: "10000",
+          peak_equity: "10048",
+          realized_pnl: "100",
+          total_fees: "2",
+          updated_at_utc: "2026-01-02T00:00:00Z",
+        },
+        fifo_inserts: [],
+        fifo_updates: [{ lot_id: "acc-lot-1", consumed_qty: "5", expected_remaining_qty: "5" }],
+      })
+    ).rejects.toThrow(/ACCOUNTING_INVARIANT_MISMATCH/);
+
+    // Verify zero partial writes occurred (lot still has remaining_qty=5 and cash unchanged)
+    const lotsAfter = await t.query(internal.sukoon.queryLotsPage, { limit: 10, cursor: null });
+    expect(lotsAfter.items[0].remaining_qty).toBe("5");
+  });
+
+  it("qualification latest-attempt gating, pagination >200, and holdout_active_locks tuple binding", async () => {
+    const t = convexTest(schema, modules);
+
+    // 1. Insert >55 ABORTED holdout attempts on same strategy to verify active lock table is not masked by aborted history
+    for (let i = 0; i < 56; i++) {
+      const hk = `hk-abort-${i}`;
+      await t.mutation(internal.governance.reserveHoldout, {
+        holdout_key: hk,
+        strategy_id: "S_GOV",
+        strategy_version: "1.0",
+        parameter_hash: "ph-gov",
+        dataset_manifest_id: "dm-gov",
+        start_epoch_ms: 1000 + i * 10,
+        end_epoch_ms: 1005 + i * 10,
+        embargo_ms: 1,
+        reservation_id: `res-abort-${i}`,
+        reserved_at_utc: "2026-01-01T00:00:00Z",
+      });
+      await t.mutation(internal.governance.finalizeHoldout, {
+        holdout_key: hk,
+        reservation_id: `res-abort-${i}`,
+        state: "ABORTED",
+        finalized_at_utc: "2026-01-01T00:01:00Z",
+      });
+    }
+
+    // 2. Reserve active holdout at [2000, 3000] and verify overlapping reservation fails closed
+    await t.mutation(internal.governance.reserveHoldout, {
+      holdout_key: "hk-live-1",
+      strategy_id: "S_GOV",
+      strategy_version: "1.0",
+      parameter_hash: "ph-gov",
+      dataset_manifest_id: "dm-gov",
+      start_epoch_ms: 2000,
+      end_epoch_ms: 3000,
+      embargo_ms: 100,
+      reservation_id: "res-live-1",
+      reserved_at_utc: "2026-01-02T00:00:00Z",
+    });
+
+    const overlapRes = await t.mutation(internal.governance.reserveHoldout, {
+      holdout_key: "hk-overlap",
+      strategy_id: "S_GOV",
+      strategy_version: "1.0",
+      parameter_hash: "ph-gov-2",
+      dataset_manifest_id: "dm-gov",
+      start_epoch_ms: 2500,
+      end_epoch_ms: 3500,
+      embargo_ms: 100,
+      reservation_id: "res-overlap",
+      reserved_at_utc: "2026-01-02T00:01:00Z",
+    });
+    expect(overlapRes.reserved).toBe(false);
+    expect(overlapRes.conflict).toBe(true);
+    expect(overlapRes.reason).toMatch(/HOLDOUT_WINDOW_OVERLAP/);
+
+    // 3. Mismatched parameter_hash in saveQualificationAndConsumeHoldout fails closed
+    const badQualRes = await t.mutation(internal.governance.saveQualificationAndConsumeHoldout, {
+      qualification_id: "qual-bad-1",
+      attempt_id: "att-bad-1",
+      experiment_id: "exp-gov-1",
+      strategy_id: "S_GOV",
+      strategy_version: "1.0",
+      parameter_hash: "ph-wrong",
+      code_version: "code-1",
+      backtest_config_hash: "cfg-1",
+      dataset_manifest_id: "dm-gov",
+      start_epoch_ms: 2000,
+      end_epoch_ms: 3000,
+      decision: "PASS",
+      evaluated_at_utc: "2026-01-02T00:02:00Z",
+      payload_json: JSON.stringify({
+        qualification_id: "qual-bad-1",
+        strategy_id: "S_GOV",
+        strategy_version: "1.0",
+        parameter_hash: "ph-wrong",
+        code_version: "code-1",
+        backtest_config_hash: "cfg-1",
+        decision: "PASS",
+      }),
+      holdout_key: "hk-live-1",
+      reservation_id: "res-live-1",
+    });
+    expect(badQualRes.ok).toBe(false);
+    expect(badQualRes.holdout_conflict).toBe(true);
+    expect(badQualRes.reason).toBe("HOLDOUT_IDENTITY_MISMATCH");
+
+    // 4. Matching tuple consumes holdout and records PASS qualification
+    const passQualRes = await t.mutation(internal.governance.saveQualificationAndConsumeHoldout, {
+      qualification_id: "qual-pass-1",
+      attempt_id: "att-pass-1",
+      experiment_id: "exp-gov-1",
+      strategy_id: "S_GOV",
+      strategy_version: "1.0",
+      parameter_hash: "ph-gov",
+      code_version: "code-1",
+      backtest_config_hash: "cfg-1",
+      dataset_manifest_id: "dm-gov",
+      start_epoch_ms: 2000,
+      end_epoch_ms: 3000,
+      decision: "PASS",
+      evaluated_at_utc: "2026-01-02T00:03:00Z",
+      payload_json: JSON.stringify({
+        qualification_id: "qual-pass-1",
+        strategy_id: "S_GOV",
+        strategy_version: "1.0",
+        parameter_hash: "ph-gov",
+        code_version: "code-1",
+        backtest_config_hash: "cfg-1",
+        decision: "PASS",
+      }),
+      holdout_key: "hk-live-1",
+      reservation_id: "res-live-1",
+    });
+    expect(passQualRes.ok).toBe(true);
+
+    // 5. Newer FAIL on the same identity invalidates the earlier PASS during deployStrategyToPaper
+    await t.mutation(internal.governance.reserveHoldout, {
+      holdout_key: "hk-live-2",
+      strategy_id: "S_GOV",
+      strategy_version: "1.0",
+      parameter_hash: "ph-gov",
+      dataset_manifest_id: "dm-gov",
+      start_epoch_ms: 5000,
+      end_epoch_ms: 6000,
+      embargo_ms: 100,
+      reservation_id: "res-live-2",
+      reserved_at_utc: "2026-01-03T00:00:00Z",
+    });
+    await t.mutation(internal.governance.saveQualificationAndConsumeHoldout, {
+      qualification_id: "qual-fail-2",
+      attempt_id: "att-fail-2",
+      experiment_id: "exp-gov-1",
+      strategy_id: "S_GOV",
+      strategy_version: "1.0",
+      parameter_hash: "ph-gov",
+      code_version: "code-1",
+      backtest_config_hash: "cfg-1",
+      dataset_manifest_id: "dm-gov",
+      start_epoch_ms: 5000,
+      end_epoch_ms: 6000,
+      decision: "FAIL",
+      evaluated_at_utc: "2026-01-03T00:01:00Z",
+      payload_json: JSON.stringify({
+        qualification_id: "qual-fail-2",
+        strategy_id: "S_GOV",
+        strategy_version: "1.0",
+        parameter_hash: "ph-gov",
+        code_version: "code-1",
+        backtest_config_hash: "cfg-1",
+        decision: "FAIL",
+      }),
+      holdout_key: "hk-live-2",
+      reservation_id: "res-live-2",
+    });
+
+    await expect(
+      t.mutation(internal.governance.deployStrategyToPaper, {
+        deployment_id: "dep-gov-1",
+        strategy_id: "S_GOV",
+        strategy_version: "1.0",
+        parameter_hash: "ph-gov",
+        experiment_id: "exp-gov-1",
+        code_version: "code-1",
+        backtest_config_hash: "cfg-1",
+        operator: "pytest",
+        now_utc: "2026-01-03T00:02:00Z",
+      })
+    ).rejects.toThrow(/deployment rejected/);
   });
 });
