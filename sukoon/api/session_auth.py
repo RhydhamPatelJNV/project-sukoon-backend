@@ -177,13 +177,17 @@ def is_session_jti_revoked(jti: str, ledger: Any = None) -> bool:
 
 
 def _client_throttle_key(request: Request) -> str:
+    import ipaddress
     trust_proxy = os.getenv("SUKOON_TRUST_PROXY_HEADERS", "").strip() == "1" or os.getenv("RENDER", "").lower() == "true"
-    ip = request.client.host if request.client else "unknown"
+    peer_ip = request.client.host if request.client else "degraded_unknown_peer"
+    ip = peer_ip
     if trust_proxy:
-        # Use Render's edge-appended rightmost IP in X-Forwarded-For (ignore caller-spoofed leftmost values)
-        xff = [p.strip() for p in request.headers.get("X-Forwarded-For", "").split(",") if p.strip()]
-        if xff:
-            ip = xff[-1]
+        cf_ip = (request.headers.get("CF-Connecting-IP") or "").strip()
+        if cf_ip:
+            try:
+                ip = str(ipaddress.ip_address(cf_ip))
+            except ValueError:
+                ip = peer_ip
     return hashlib.sha256(ip.encode("utf-8")).hexdigest()[:24]
 
 

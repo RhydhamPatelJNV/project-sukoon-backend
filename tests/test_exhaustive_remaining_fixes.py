@@ -100,33 +100,46 @@ class TestPhase3And4FillReplayCountPaginationIntegrity(unittest.TestCase):
         self.assertEqual(ledger.count(), 1250)
 
         # Integrity pagination across 2 pages where page 1 (seq 1) has tampered hash
-        mock_convex.query.side_effect = [
-            {
-                "items": [
-                    {
-                        "sequence_id": 1,
-                        "event_id": "ev-1",
-                        "payload_json": json.dumps({"a": 1}, sort_keys=True),
-                        "payload_hash": "bad-hash",
+        def _query_dispatch(op, args=None):
+            if op == "sukoon:getAccountRevision":
+                return {"state_revision": 1}
+            if op == "sukoon:queryEventsPage":
+                if (args or {}).get("cursor") is None:
+                    return {
+                        "items": [
+                            {
+                                "sequence_id": 1,
+                                "event_id": "ev-1",
+                                "payload_json": json.dumps({"a": 1}, sort_keys=True),
+                                "payload_hash": "bad-hash",
+                            }
+                        ],
+                        "continue_cursor": "c1",
+                        "is_done": False,
                     }
-                ],
-                "next_cursor": 1,
-                "has_more": True,
-            },
-            {
-                "items": [
-                    {
-                        "sequence_id": 2,
-                        "event_id": "ev-2",
-                        "payload_json": json.dumps({"a": 2}, sort_keys=True),
-                        "payload_hash": "bad-hash-2",
-                    }
-                ],
-                "next_cursor": 2,
-                "has_more": False,
-            },
-            {"activeDeps": [], "orders": [], "fills": [], "portfolio": None},
-        ]
+                return {
+                    "items": [
+                        {
+                            "sequence_id": 2,
+                            "event_id": "ev-2",
+                            "payload_json": json.dumps({"a": 2}, sort_keys=True),
+                            "payload_hash": "bad-hash-2",
+                        }
+                    ],
+                    "continue_cursor": None,
+                    "is_done": True,
+                }
+            if op == "sukoon:countEvents":
+                return {"count": 2}
+            if op in ("sukoon:queryOrdersPage", "sukoon:queryFillsPage", "sukoon:queryLotsPage"):
+                return {"items": [], "continue_cursor": None, "is_done": True}
+            if op == "governance:getActiveDeployments":
+                return []
+            if op == "sukoon:getPortfolioSnapshot":
+                return {"portfolio": None}
+            return {}
+
+        mock_convex.query.side_effect = _query_dispatch
         ic = ledger.verify_integrity(record_result=False)
         self.assertFalse(ic["intact"])
         self.assertFalse(ic["is_partial"])

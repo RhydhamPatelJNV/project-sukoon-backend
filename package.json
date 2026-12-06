@@ -4,11 +4,14 @@
   "private": true,
   "scripts": {
     "convex:deploy": "convex deploy --prod",
-    "convex:typecheck": "tsc -p convex/tsconfig.json --noEmit"
+    "convex:typecheck": "tsc -p convex/tsconfig.json --noEmit",
+    "test:convex": "vitest run"
   },
   "devDependencies": {
     "@types/node": "^20.11.0",
     "convex": "^1.51.0",
-    "typescript": "^5.3.3"
+    "convex-test": "^0.0.76",
+    "typescript": "^5.3.3",
+    "vitest": "^3.2.7"
   }
 }

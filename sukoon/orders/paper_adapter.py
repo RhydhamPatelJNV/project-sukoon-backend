@@ -88,6 +88,7 @@ class PaperPortfolio:
         self.fill_sim = FillSimulator()
         self.persistence_path = persistence_path
         self.ledger = ledger
+        self.state_revision: int = 0
         
         is_test = offline_mode or (persistence_path is None) or (os.getenv("SUKOON_TESTING") == "1")
         self.alpaca_broker = None if is_test else (alpaca_broker or AlpacaPaperBroker())
@@ -190,54 +191,93 @@ class PaperPortfolio:
             state_history=item.get("state_history", []),
         )
 
+    def _paginate_convex_collection(self, op: str, limit: int = 200) -> List[Dict[str, Any]]:
+        """Reads an entire Convex collection via cursor pagination without 1000-row truncation."""
+        items: List[Dict[str, Any]] = []
+        cursor: Optional[str] = None
+        while True:
+            page = self.ledger.convex.query(op, {"cursor": cursor, "limit": limit}) or {}
+            batch = page.get("items") or []
+            items.extend(batch)
+            if page.get("is_done", True):
+                break
+            next_cursor = page.get("continue_cursor")
+            if next_cursor is None or next_cursor == cursor:
+                raise PersistenceError(f"Convex pagination stalled on {op}")
+            cursor = next_cursor
+        return items
+
     def _load_from_db(self) -> None:
-        """Restores authoritative portfolio state, FIFO lots, idempotency keys, processed fills, and order intents from SQLite."""
+        """Restores authoritative portfolio state, FIFO lots, idempotency keys, processed fills, and order intents."""
         if not self.ledger:
             return
         if getattr(self.ledger, "backend_type", "sqlite") == "convex" and getattr(self.ledger, "convex", None) is not None:
-            snap = self.ledger.convex.query("sukoon:getPortfolioSnapshot", {}) or {}
-            row = snap.get("portfolio")
-            if row:
-                self.initial_cash = float(Decimal(str(row["initial_cash"])))
-                self.cash = float(Decimal(str(row["cash"])))
-                self.start_of_day_equity = float(Decimal(str(row["start_of_day_equity"])))
-                self.peak_equity = float(Decimal(str(row["peak_equity"])))
-                self.realized_pnl = Decimal(str(row["realized_pnl"]))
-                self.total_fees = Decimal(str(row["total_fees"]))
-            self.fifo_lots = {}
-            self.positions = {}
-            self.cost_basis = {}
-            for lr in snap.get("lots", []):
-                sym = lr["symbol"]
-                rem_q = Decimal(str(lr["remaining_qty"]))
-                unit_c = Decimal(str(lr["unit_cost"]))
-                if rem_q <= Decimal("0"):
+            max_attempts = 3
+            for attempt in range(max_attempts):
+                rev0_doc = self.ledger.convex.query("sukoon:getAccountRevision", {}) or {}
+                r0 = int(rev0_doc.get("state_revision", 0))
+                snap = self.ledger.convex.query("sukoon:getPortfolioSnapshot", {}) or {}
+                lots_rows = self._paginate_convex_collection("sukoon:queryLotsPage")
+                order_rows = self._paginate_convex_collection("sukoon:queryOrdersPage")
+                processed_rows = self._paginate_convex_collection("sukoon:queryProcessedFillsPage")
+                idem_rows = self._paginate_convex_collection("sukoon:queryIdempotencyPage")
+                rev1_doc = self.ledger.convex.query("sukoon:getAccountRevision", {}) or {}
+                r1 = int(rev1_doc.get("state_revision", 0))
+                if r0 != r1:
+                    if attempt == max_attempts - 1:
+                        raise PersistenceError(
+                            f"RECOVERY_REVISION_UNSTABLE: state_revision changed {r0} -> {r1} during paginated recovery"
+                        )
                     continue
-                self.fifo_lots.setdefault(sym, []).append({
-                    "lot_id": lr["lot_id"],
-                    "qty": float(rem_q),
-                    "unit_cost": float(unit_c),
-                    "qty_dec": rem_q,
-                    "unit_cost_dec": unit_c,
-                    "acquired_at_utc": lr["acquired_at_utc"],
-                    "order_id": lr["order_id"],
-                })
-            for sym, lots in self.fifo_lots.items():
-                tot_q = sum((l["qty_dec"] for l in lots), Decimal("0"))
-                tot_c = sum((l["qty_dec"] * l["unit_cost_dec"] for l in lots), Decimal("0"))
-                if tot_q > Decimal("0"):
-                    self.positions[sym] = int(tot_q) if tot_q == tot_q.to_integral_value() else float(tot_q)
-                    self.cost_basis[sym] = float((tot_c / tot_q).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
-            self.orders = {}
-            for orow in snap.get("orders", []):
-                try:
-                    ord_obj = self._deserialize_order(json.loads(orow["payload_json"]))
+
+                self.state_revision = r1
+                row = snap.get("portfolio")
+                if row and row.get("initial_cash") is not None and Decimal(str(row["initial_cash"])) > Decimal("0"):
+                    self.initial_cash = float(Decimal(str(row["initial_cash"])))
+                    self.cash = float(Decimal(str(row["cash"])))
+                    self.start_of_day_equity = float(Decimal(str(row["start_of_day_equity"])))
+                    self.peak_equity = float(Decimal(str(row["peak_equity"])))
+                    self.realized_pnl = Decimal(str(row["realized_pnl"]))
+                    self.total_fees = Decimal(str(row["total_fees"]))
+                self.fifo_lots = {}
+                self.positions = {}
+                self.cost_basis = {}
+                for lr in lots_rows:
+                    sym = lr["symbol"]
+                    rem_q = Decimal(str(lr["remaining_qty"]))
+                    unit_c = Decimal(str(lr["unit_cost"]))
+                    if rem_q <= Decimal("0"):
+                        continue
+                    self.fifo_lots.setdefault(sym, []).append({
+                        "lot_id": lr["lot_id"],
+                        "qty": float(rem_q),
+                        "price": float(unit_c),
+                        "unit_cost": float(unit_c),
+                        "qty_dec": rem_q,
+                        "price_dec": unit_c,
+                        "unit_cost_dec": unit_c,
+                        "acquired_at_utc": lr["acquired_at_utc"],
+                        "order_id": lr["order_id"],
+                    })
+                for sym, lots in self.fifo_lots.items():
+                    lots.sort(key=lambda l: (str(l.get("acquired_at_utc", "")), str(l.get("lot_id", ""))))
+                    tot_q = sum((l["qty_dec"] for l in lots), Decimal("0"))
+                    tot_c = sum((l["qty_dec"] * l["unit_cost_dec"] for l in lots), Decimal("0"))
+                    if tot_q > Decimal("0"):
+                        self.positions[sym] = int(tot_q) if tot_q == tot_q.to_integral_value() else float(tot_q)
+                        self.cost_basis[sym] = float((tot_c / tot_q).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP))
+                self.orders = {}
+                for orow in order_rows:
+                    try:
+                        ord_obj = self._deserialize_order(json.loads(orow["payload_json"]))
+                    except Exception as exc:
+                        raise PersistenceError(
+                            f"Corrupt persisted Convex order_intent {orow.get('intent_id') or orow.get('client_order_id')}: {exc}"
+                        ) from exc
                     self.orders[ord_obj.order_id] = ord_obj
-                except Exception:
-                    pass
-            self._processed_fill_ids = {p["fill_uid"] for p in snap.get("processed", [])}
-            self.idempotency_keys = {k["idempotency_key"]: k["order_id"] for k in snap.get("idempotency", [])}
-            return
+                self._processed_fill_ids = {p["fill_uid"] for p in processed_rows}
+                self.idempotency_keys = {k["idempotency_key"]: k["order_id"] for k in idem_rows}
+                return
         conn = self.ledger._get_connection()
         try:
             row = conn.execute(
@@ -289,17 +329,17 @@ class PaperPortfolio:
             fe_rows = conn.execute("SELECT fill_uid FROM fill_events").fetchall()
             self._processed_fill_ids = {r[0] for r in pf_rows} | {r[0] for r in fe_rows}
 
-            # Restore order intents
+            # Restore order intents (fail-closed on corrupt persisted records)
             oi_rows = conn.execute("SELECT intent_id, idempotency_key, payload_json FROM order_intents ORDER BY created_at_utc ASC").fetchall()
             for oir in oi_rows:
                 try:
                     odict = json.loads(oir[2])
                     ord_obj = self._deserialize_order(odict)
-                    self.orders[ord_obj.order_id] = ord_obj
-                    if oir[1] and oir[1] not in self.idempotency_keys:
-                        self.idempotency_keys[oir[1]] = ord_obj.order_id
-                except Exception:
-                    pass
+                except Exception as exc:
+                    raise PersistenceError(f"Corrupt persisted SQLite order_intent {oir[0]}: {exc}") from exc
+                self.orders[ord_obj.order_id] = ord_obj
+                if oir[1] and oir[1] not in self.idempotency_keys:
+                    self.idempotency_keys[oir[1]] = ord_obj.order_id
         finally:
             if self.ledger._shared_conn is None:
                 conn.close()
@@ -539,23 +579,11 @@ class PaperPortfolio:
         prev_lots = {k: [dict(l) for l in v] for k, v in self.fifo_lots.items()}
 
         try:
-            self._update_position(fill)
             if self.ledger is not None:
                 if getattr(self.ledger, "backend_type", "sqlite") == "convex" and getattr(self.ledger, "convex", None) is not None:
                     now_str = datetime.now(timezone.utc).isoformat()
                     action_val = fill.action.value if hasattr(fill.action, "value") else str(fill.action)
                     sym = fill.symbol.upper()
-                    lots_payload = [
-                        {
-                            "lot_id": l["lot_id"],
-                            "symbol": sym,
-                            "remaining_qty": str(l.get("qty_dec") if l.get("qty_dec") is not None else l.get("qty", "0")),
-                            "unit_cost": str(l.get("unit_cost_dec") if l.get("unit_cost_dec") is not None else l.get("unit_cost", "0")),
-                            "acquired_at_utc": l["acquired_at_utc"],
-                            "order_id": l["order_id"],
-                        }
-                        for l in self.fifo_lots.get(sym, [])
-                    ]
                     state_val = ord_obj.current_state.value if hasattr(ord_obj.current_state, "value") else str(ord_obj.current_state)
                     oi_payload = {
                         "client_order_id": ord_obj.client_order_id,
@@ -566,40 +594,87 @@ class PaperPortfolio:
                         "payload_json": json.dumps(self._serialize_order(ord_obj), sort_keys=True),
                         "updated_at_utc": now_str,
                     }
-                    res = self.ledger.convex.mutation(
-                        "sukoon:applyFillTransactionally",
-                        {
-                            "fill_uid": fill_uid,
-                            "order_id": fill.order_id,
-                            "symbol": sym,
-                            "action": action_val,
-                            "delta_qty": str(fill.filled_qty),
-                            "incremental_price": str(fill.fill_price),
-                            "cumulative_qty": str(ord_obj.filled_quantity),
-                            "cumulative_avg_price": str(ord_obj.filled_avg_price),
-                            "fee": str(fill.commission),
-                            "processed_at_utc": fill.timestamp_utc,
-                            "fill_payload_json": json.dumps({
+                    max_conflict_retries = 3
+                    for attempt in range(max_conflict_retries):
+                        before_lots = [dict(l) for l in self.fifo_lots.get(sym, [])]
+                        self._update_position(fill)
+                        after_lots = self.fifo_lots.get(sym, [])
+
+                        fifo_inserts: List[Dict[str, Any]] = []
+                        fifo_updates: List[Dict[str, Any]] = []
+                        if action_val.upper() == "BUY":
+                            new_lot = after_lots[-1]
+                            fifo_inserts.append({
+                                "lot_id": new_lot["lot_id"],
+                                "symbol": sym,
+                                "remaining_qty": str(new_lot.get("qty_dec") if new_lot.get("qty_dec") is not None else new_lot["qty"]),
+                                "unit_cost": str(new_lot.get("unit_cost_dec") if new_lot.get("unit_cost_dec") is not None else new_lot.get("price_dec", new_lot.get("price", "0"))),
+                                "acquired_at_utc": new_lot["acquired_at_utc"],
+                                "order_id": new_lot["order_id"],
+                            })
+                        elif action_val.upper() == "SELL":
+                            after_by_id = {l["lot_id"]: l for l in after_lots}
+                            for bl in before_lots:
+                                bq = Decimal(str(bl.get("qty_dec") if bl.get("qty_dec") is not None else bl["qty"]))
+                                al = after_by_id.get(bl["lot_id"])
+                                aq = Decimal(str(al.get("qty_dec") if al.get("qty_dec") is not None else al["qty"])) if al else Decimal("0")
+                                consumed = bq - aq
+                                if consumed > Decimal("0"):
+                                    fifo_updates.append({
+                                        "lot_id": bl["lot_id"],
+                                        "consumed_qty": str(consumed),
+                                        "expected_remaining_qty": str(bq),
+                                    })
+
+                        res = self.ledger.convex.mutation(
+                            "sukoon:applyFillTransactionally",
+                            {
+                                "fill_uid": fill_uid,
+                                "order_id": fill.order_id,
+                                "symbol": sym,
+                                "action": action_val,
+                                "delta_qty": str(fill.filled_qty),
+                                "incremental_price": str(fill.fill_price),
                                 "cumulative_qty": str(ord_obj.filled_quantity),
                                 "cumulative_avg_price": str(ord_obj.filled_avg_price),
-                            }),
-                            "order_intent": oi_payload,
-                            "portfolio": {
-                                "initial_cash": str(self.initial_cash),
-                                "cash": str(self.cash),
-                                "start_of_day_equity": str(self.start_of_day_equity),
-                                "peak_equity": str(self.peak_equity),
-                                "realized_pnl": str(self.realized_pnl),
-                                "total_fees": str(self.total_fees),
-                                "updated_at_utc": now_str,
+                                "fee": str(fill.commission),
+                                "processed_at_utc": fill.timestamp_utc,
+                                "fill_payload_json": json.dumps({
+                                    "cumulative_qty": str(ord_obj.filled_quantity),
+                                    "cumulative_avg_price": str(ord_obj.filled_avg_price),
+                                }),
+                                "expected_state_revision": self.state_revision,
+                                "order_intent": oi_payload,
+                                "portfolio": {
+                                    "initial_cash": str(self.initial_cash),
+                                    "cash": str(self.cash),
+                                    "start_of_day_equity": str(self.start_of_day_equity),
+                                    "peak_equity": str(self.peak_equity),
+                                    "realized_pnl": str(self.realized_pnl),
+                                    "total_fees": str(self.total_fees),
+                                    "updated_at_utc": now_str,
+                                },
+                                "fifo_inserts": fifo_inserts,
+                                "fifo_updates": fifo_updates,
                             },
-                            "lots_for_symbol": lots_payload,
-                        },
-                    )
-                    if res and res.get("duplicate"):
-                        raise _DuplicateFillNoOp()
-                    self._processed_fill_ids.add(fill_uid)
-                    return True
+                        )
+                        if res and res.get("duplicate"):
+                            raise _DuplicateFillNoOp()
+                        if res and res.get("conflict"):
+                            if attempt == max_conflict_retries - 1:
+                                raise PersistenceError(
+                                    f"CONVEX_STATE_REVISION_CONFLICT after {max_conflict_retries} attempts: "
+                                    f"expected={self.state_revision} current={res.get('current_revision')}"
+                                )
+                            self._load_from_db()
+                            continue
+                        if res and res.get("state_revision") is not None:
+                            self.state_revision = int(res["state_revision"])
+                        else:
+                            self.state_revision += 1
+                        self._processed_fill_ids.add(fill_uid)
+                        return True
+                self._update_position(fill)
                 with self.ledger.begin_immediate() as conn:
                     dup = conn.execute(
                         "SELECT 1 FROM processed_fills WHERE fill_uid = ?",
@@ -653,6 +728,8 @@ class PaperPortfolio:
                         ),
                     )
                     self._save_snapshot_tx(conn, symbol=fill.symbol)
+            else:
+                self._update_position(fill)
             self._processed_fill_ids.add(fill_uid)
             return True
         except _DuplicateFillNoOp:
@@ -926,11 +1003,12 @@ class PaperPortfolio:
                 )
             return None
 
-        delta_qty = min(
-            max(0.0, float(ord_obj.quantity) - float(ord_obj.filled_quantity)),
-            max(0.0, float(b_filled_qty) - float(ord_obj.filled_quantity)),
+        delta_dec = min(
+            max(Decimal("0"), Decimal(str(ord_obj.quantity)) - Decimal(str(ord_obj.filled_quantity))),
+            max(Decimal("0"), Decimal(str(b_filled_qty)) - Decimal(str(ord_obj.filled_quantity))),
         )
-        delta_qty_val: Any = int(delta_qty) if delta_qty.is_integer() else round(delta_qty, 8)
+        delta_qty = float(delta_dec)
+        delta_qty_val: Any = int(delta_dec) if delta_dec == delta_dec.to_integral_value() else float(delta_dec.quantize(Decimal("0.00000001"), rounding=ROUND_HALF_UP))
         new_fill: Optional[FillResult] = None
 
         if b_stat in ("ACCEPTED", "PENDING_NEW", "NEW", "HELD"):

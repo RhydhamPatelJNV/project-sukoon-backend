@@ -3,6 +3,70 @@ import { httpAction } from "./_generated/server";
 import { internal } from "./_generated/api";
 
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
+const MIN_SECRET_LENGTH = 32;
+
+async function readBoundedBodyText(
+  request: Request,
+  maxBytes: number
+): Promise<{ ok: true; text: string } | { ok: false; status: number; error: string }> {
+  const contentLenRaw = request.headers.get("content-length");
+  let declaredLen: number | null = null;
+  if (contentLenRaw !== null) {
+    const trimmed = contentLenRaw.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      return { ok: false, status: 400, error: "Malformed Content-Length header." };
+    }
+    declaredLen = Number(trimmed);
+    if (!Number.isSafeInteger(declaredLen) || declaredLen < 0) {
+      return { ok: false, status: 400, error: "Invalid Content-Length header." };
+    }
+    if (declaredLen > maxBytes) {
+      return { ok: false, status: 413, error: "Request payload too large." };
+    }
+  }
+
+  if (!request.body) {
+    return { ok: false, status: 400, error: "Missing request body." };
+  }
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel("Payload exceeds maximum byte limit");
+          return { ok: false, status: 413, error: "Request payload too large." };
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (declaredLen !== null && totalBytes !== declaredLen) {
+    return { ok: false, status: 400, error: "Content-Length mismatch." };
+  }
+
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  try {
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    return { ok: true, text: decoder.decode(combined) };
+  } catch {
+    return { ok: false, status: 400, error: "Invalid UTF-8 request body." };
+  }
+}
 
 function constantTimeEqual(a: string, b: string): boolean {
   if (a.length !== b.length || a.length === 0) {
@@ -39,7 +103,7 @@ const rpcHandler = httpAction(async (ctx, request) => {
   }
 
   const configuredSecret = (process.env.SUKOON_CONVEX_GATEWAY_SECRET || "").trim();
-  if (!configuredSecret) {
+  if (configuredSecret.length < MIN_SECRET_LENGTH) {
     return jsonResponse({ status: "error", errorMessage: "Gateway authentication not configured." }, 503, requestId);
   }
 
@@ -52,19 +116,11 @@ const rpcHandler = httpAction(async (ctx, request) => {
     return jsonResponse({ status: "error", errorMessage: "Unauthorized." }, 401, requestId);
   }
 
-  const contentLenRaw = request.headers.get("content-length");
-  if (contentLenRaw) {
-    const contentLen = Number(contentLenRaw);
-    if (Number.isFinite(contentLen) && contentLen > MAX_BODY_BYTES) {
-      return jsonResponse({ status: "error", errorMessage: "Request payload too large." }, 413, requestId);
-    }
+  const bodyResult = await readBoundedBodyText(request, MAX_BODY_BYTES);
+  if (!bodyResult.ok) {
+    return jsonResponse({ status: "error", errorMessage: bodyResult.error }, bodyResult.status, requestId);
   }
-
-  const rawText = await request.text();
-  const encodedBytes = new TextEncoder().encode(rawText).byteLength;
-  if (encodedBytes > MAX_BODY_BYTES) {
-    return jsonResponse({ status: "error", errorMessage: "Request payload too large." }, 413, requestId);
-  }
+  const rawText = bodyResult.text;
 
   let parsed: { op?: unknown; args?: unknown };
   try {
@@ -96,9 +152,6 @@ const rpcHandler = httpAction(async (ctx, request) => {
       case "sukoon:appendEvent":
         value = await ctx.runMutation(internal.sukoon.appendEvent, args as any);
         break;
-      case "sukoon:queryEvents":
-        value = await ctx.runQuery(internal.sukoon.queryEvents, args as any);
-        break;
       case "sukoon:queryEventsPage":
         value = await ctx.runQuery(internal.sukoon.queryEventsPage, args as any);
         break;
@@ -107,6 +160,24 @@ const rpcHandler = httpAction(async (ctx, request) => {
         break;
       case "sukoon:queryFillsPage":
         value = await ctx.runQuery(internal.sukoon.queryFillsPage, args as any);
+        break;
+      case "sukoon:queryOrdersPage":
+        value = await ctx.runQuery(internal.sukoon.queryOrdersPage, args as any);
+        break;
+      case "sukoon:queryLotsPage":
+        value = await ctx.runQuery(internal.sukoon.queryLotsPage, args as any);
+        break;
+      case "sukoon:queryProcessedFillsPage":
+        value = await ctx.runQuery(internal.sukoon.queryProcessedFillsPage, args as any);
+        break;
+      case "sukoon:queryIdempotencyPage":
+        value = await ctx.runQuery(internal.sukoon.queryIdempotencyPage, args as any);
+        break;
+      case "sukoon:getAccountRevision":
+        value = await ctx.runQuery(internal.sukoon.getAccountRevision, {});
+        break;
+      case "sukoon:setRecoveryState":
+        value = await ctx.runMutation(internal.sukoon.setRecoveryState, args as any);
         break;
       case "sukoon:getSystemControlState":
         value = await ctx.runQuery(internal.sukoon.getSystemControlState, {});
@@ -157,6 +228,12 @@ const rpcHandler = httpAction(async (ctx, request) => {
         break;
       case "governance:saveQualificationAndConsumeHoldout":
         value = await ctx.runMutation(internal.governance.saveQualificationAndConsumeHoldout, args as any);
+        break;
+      case "governance:reserveHoldout":
+        value = await ctx.runMutation(internal.governance.reserveHoldout, args as any);
+        break;
+      case "governance:finalizeHoldout":
+        value = await ctx.runMutation(internal.governance.finalizeHoldout, args as any);
         break;
       case "governance:getActiveDeployments":
         value = await ctx.runQuery(internal.governance.getActiveDeployments, {});

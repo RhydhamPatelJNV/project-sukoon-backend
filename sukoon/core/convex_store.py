@@ -16,6 +16,23 @@ class ConvexStorageError(RuntimeError):
     """Raised when Convex storage configuration, connectivity, or mutation execution fails."""
 
 
+def get_runtime_build_sha() -> str:
+    """
+    Returns the immutable deployed build identity (RENDER_GIT_COMMIT on Render,
+    SUKOON_BUILD_SHA in explicit local/CI overrides). Fails closed in deployed modes
+    if no build SHA is configured.
+    """
+    sha = os.getenv("RENDER_GIT_COMMIT", "").strip() or os.getenv("SUKOON_BUILD_SHA", "").strip()
+    if sha:
+        return sha
+    deploy_env = os.getenv("SUKOON_DEPLOY_ENV", "").strip().upper()
+    if not deploy_env and os.getenv("RENDER", "").lower() == "true":
+        deploy_env = "DEPLOYED_PAPER"
+    if deploy_env in ("DEPLOYED_PAPER", "LIVE") or os.getenv("RENDER", "").lower() == "true":
+        raise RuntimeError("MISSING_BUILD_SHA: RENDER_GIT_COMMIT or SUKOON_BUILD_SHA is required in deployed mode.")
+    return "local-dev"
+
+
 class ConvexStore:
     """Authoritative Convex durable datastore client for Project Sukoon."""
 
@@ -271,6 +288,55 @@ class ConvexStore:
             args["holdout_key"] = holdout_key
         result = self.mutation("governance:saveQualificationAndConsumeHoldout", args)
         return result if isinstance(result, dict) else {"ok": True, "holdout_conflict": False}
+
+    def reserve_holdout(
+        self,
+        holdout_key: str,
+        reservation_id: str,
+        strategy_id: str,
+        strategy_version: str,
+        parameter_hash: str,
+        dataset_manifest_id: str,
+        start_epoch_ms: int,
+        end_epoch_ms: int,
+        embargo_ms: int,
+        reserved_at_utc: str,
+    ) -> Dict[str, Any]:
+        result = self.mutation(
+            "governance:reserveHoldout",
+            {
+                "holdout_key": holdout_key,
+                "reservation_id": reservation_id,
+                "strategy_id": strategy_id,
+                "strategy_version": strategy_version,
+                "parameter_hash": parameter_hash,
+                "dataset_manifest_id": dataset_manifest_id,
+                "start_epoch_ms": int(start_epoch_ms),
+                "end_epoch_ms": int(end_epoch_ms),
+                "embargo_ms": int(embargo_ms),
+                "reserved_at_utc": reserved_at_utc,
+            },
+        )
+        return result if isinstance(result, dict) else {"reserved": False, "conflict": True}
+
+    def finalize_holdout(
+        self,
+        holdout_key: str,
+        reservation_id: str,
+        state: str,
+        finalized_at_utc: str,
+        qualification_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        args: Dict[str, Any] = {
+            "holdout_key": holdout_key,
+            "reservation_id": reservation_id,
+            "state": state,
+            "finalized_at_utc": finalized_at_utc,
+        }
+        if qualification_id is not None:
+            args["qualification_id"] = qualification_id
+        result = self.mutation("governance:finalizeHoldout", args)
+        return result if isinstance(result, dict) else {"ok": True}
 
     # ── Housekeeping ──────────────────────────────────────────────────────
 

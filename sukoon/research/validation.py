@@ -188,17 +188,24 @@ class ValidationEngine:
     def evaluate_cscv_pbo(
         strategy_block_matrix: Dict[str, List[List[float]]],
         n_splits: int = 8,
+        min_candidates: int = 2,
+        max_pbo: float = 0.50,
     ) -> Dict[str, Any]:
         """
         Combinatorially Symmetric Cross-Validation (CSCV) Probability of Backtest Overfitting (PBO)
-        over a matrix of >=2 candidate strategies evaluated on the same >=8 contiguous data blocks.
+        over a matrix of >=min_candidates candidate strategies evaluated on the same >=8 contiguous data blocks.
         """
         import hashlib
         import json
         from itertools import combinations
 
-        if not isinstance(strategy_block_matrix, dict) or len(strategy_block_matrix) < 2:
-            return {"status": "INSUFFICIENT_EVIDENCE", "reason": "Requires >= 2 candidate strategies", "pbo": None, "is_valid": False}
+        if not isinstance(strategy_block_matrix, dict) or len(strategy_block_matrix) < max(2, min_candidates):
+            return {
+                "status": "INSUFFICIENT_EVIDENCE",
+                "reason": f"Requires >= {max(2, min_candidates)} candidate strategies",
+                "pbo": None,
+                "is_valid": False,
+            }
 
         strat_ids = sorted(strategy_block_matrix.keys())
         block_counts = {len(strategy_block_matrix[sid]) for sid in strat_ids}
@@ -253,8 +260,9 @@ class ValidationEngine:
             "block_count": s_blocks,
             "split_count": total_combos,
             "pbo": pbo,
+            "max_pbo": max_pbo,
             "median_logit": round(float(np.median(logits)), 4) if logits else 0.0,
-            "is_valid": pbo < 0.50,
+            "is_valid": pbo <= max_pbo,
         }
 
     @staticmethod
@@ -276,8 +284,11 @@ class ValidationEngine:
             }
 
         regimes: Dict[str, List[float]] = {"calm": [], "normal": [], "volatile": []}
+        regime_account_dds: Dict[str, List[float]] = {"calm": [], "normal": [], "volatile": []}
         episodes: Dict[str, List[List[float]]] = {"calm": [], "normal": [], "volatile": []}
         prev_label: Optional[str] = None
+        account_eq = 1.0
+        account_hwm = 1.0
         for t in range(lookback, len(periodic_returns)):
             prior_vol = [float(v) for v in market_volatility[max(0, t - lookback) : t] if math.isfinite(float(v))]
             curr_vol = float(market_volatility[t])
@@ -285,6 +296,11 @@ class ValidationEngine:
             if not prior_vol or not math.isfinite(curr_vol) or not math.isfinite(curr_ret):
                 prev_label = None
                 continue
+            account_eq *= max(0.0, 1.0 + curr_ret)
+            if account_eq > account_hwm:
+                account_hwm = account_eq
+            dd_t = abs((account_eq / account_hwm) - 1.0) if account_hwm > 0 else 0.0
+
             q33 = float(np.quantile(prior_vol, 0.33))
             q67 = float(np.quantile(prior_vol, 0.67))
             if curr_vol <= q33:
@@ -294,6 +310,7 @@ class ValidationEngine:
             else:
                 label = "normal"
             regimes[label].append(curr_ret)
+            regime_account_dds[label].append(dd_t)
             if label != prev_label:
                 episodes[label].append([curr_ret])
             else:
@@ -317,7 +334,11 @@ class ValidationEngine:
             k: round(float(np.std(v, ddof=1) / math.sqrt(len(v))) if len(v) > 1 else 0.0, 6)
             for k, v in regimes.items()
         }
-        max_dds = {}
+        max_dds = {
+            k: round(max(vals) if vals else 0.0, 4)
+            for k, vals in regime_account_dds.items()
+        }
+        episode_local_dds = {}
         for k, ep_list in episodes.items():
             worst_dd = 0.0
             for ep in ep_list:
@@ -326,7 +347,7 @@ class ValidationEngine:
                 dd = float(abs(np.min((eq / rm) - 1.0))) if len(eq) > 0 else 0.0
                 if dd > worst_dd:
                     worst_dd = dd
-            max_dds[k] = round(worst_dd, 4)
+            episode_local_dds[k] = round(worst_dd, 4)
         valid = all(m > -0.005 for m in means.values()) and all(d <= 0.15 for d in max_dds.values())
         return {
             "status": "EVALUATED",
@@ -338,6 +359,7 @@ class ValidationEngine:
             "regime_means": means,
             "regime_std_errors": std_errors,
             "regime_max_drawdowns": max_dds,
+            "episode_local_drawdown": episode_local_dds,
             "is_valid": valid,
         }
 

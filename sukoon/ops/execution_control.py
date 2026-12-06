@@ -519,7 +519,10 @@ class ExecutionControl:
             try:
                 integ = self.ledger.verify_integrity()
                 if not integ.get("intact"):
-                    errors.append(f"LEDGER_RECOVERY failed: {integ.get('corrupted_event_ids')}")
+                    errors.append(
+                        f"LEDGER_RECOVERY failed: corrupted={integ.get('corrupted_event_ids')} "
+                        f"violations={integ.get('domain_violations')}"
+                    )
             except Exception as e:
                 errors.append(f"LEDGER_RECOVERY error: {e}")
 
@@ -536,6 +539,8 @@ class ExecutionControl:
             # 3. INTENT_FILL_REPLAY
             stages.append("INTENT_FILL_REPLAY")
             try:
+                if getattr(self.portfolio, "ledger", None) is not None and hasattr(self.portfolio, "_load_from_db"):
+                    self.portfolio._load_from_db()
                 if getattr(self.portfolio, "ledger", None) is not None and hasattr(self.portfolio, "rebuild_projections_from_fills"):
                     replay_res = self.portfolio.rebuild_projections_from_fills()
                     if not replay_res.get("verified"):
@@ -589,9 +594,17 @@ class ExecutionControl:
                                 and list(sp.get("universe", [])) == list(dep.get("universe", []))
                                 and str(sp.get("timeframe", "")) == dep.get("timeframe")
                             )
+                        from sukoon.core.convex_store import get_runtime_build_sha, get_deployment_classification
+                        try:
+                            runtime_sha = get_runtime_build_sha()
+                        except RuntimeError:
+                            runtime_sha = ""
+                        is_deployed_paper = get_deployment_classification() == "DEPLOYED_PAPER"
+                        build_mismatch = is_deployed_paper and (not runtime_sha or dep.get("code_version") != runtime_sha)
                         if (
                             not q_row
                             or not persisted_ok
+                            or build_mismatch
                             or q_row[4] != "PASS"
                             or q_row[0] != dep.get("strategy_version")
                             or q_row[1] != dep.get("parameter_hash")

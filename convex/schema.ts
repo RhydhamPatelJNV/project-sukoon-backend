@@ -38,6 +38,12 @@ export default defineSchema({
     .index("by_event_id", ["event_id"])
     .index("by_status", ["status"]),
 
+  event_counter: defineTable({
+    counter_key: v.string(),
+    next_sequence_id: v.number(),
+    total_event_count: v.number(),
+  }).index("by_counter_key", ["counter_key"]),
+
   order_intents: defineTable({
     intent_id: v.string(),
     client_order_id: v.string(),
@@ -73,6 +79,7 @@ export default defineSchema({
     cumulative_avg_price: v.optional(v.string()),
     fee: v.optional(v.string()),
     processed_at_utc: v.optional(v.string()),
+    account_sequence: v.optional(v.number()),
     // Legacy fields preserved for backwards-compatible reading of pre-migration rows
     fill_price: v.optional(v.string()),
     commission: v.optional(v.string()),
@@ -80,7 +87,8 @@ export default defineSchema({
     payload_json: v.string(),
   })
     .index("by_fill_uid", ["fill_uid"])
-    .index("by_order_id", ["order_id"]),
+    .index("by_order_id", ["order_id"])
+    .index("by_account_sequence", ["account_sequence"]),
 
   portfolio_state: defineTable({
     account_key: v.string(),
@@ -92,6 +100,12 @@ export default defineSchema({
     total_fees: v.string(),
     last_reconciled_utc: v.optional(v.string()),
     updated_at_utc: v.string(),
+    state_revision: v.optional(v.number()),
+    recovery_state: v.optional(v.string()),
+    recovery_started_at_utc: v.optional(v.string()),
+    last_verified_revision: v.optional(v.number()),
+    last_verified_at_utc: v.optional(v.string()),
+    recovery_blocked_reason: v.optional(v.string()),
   }).index("by_account_key", ["account_key"]),
 
   fifo_lots: defineTable({
@@ -210,7 +224,18 @@ export default defineSchema({
     strategy_version: v.string(),
     parameter_hash: v.string(),
     consumed_at_utc: v.string(),
-  }).index("by_holdout_key", ["holdout_key"]),
+    dataset_manifest_id: v.optional(v.string()),
+    start_epoch_ms: v.optional(v.number()),
+    end_epoch_ms: v.optional(v.number()),
+    embargo_ms: v.optional(v.number()),
+    reservation_id: v.optional(v.string()),
+    state: v.optional(v.string()),
+    reserved_at_utc: v.optional(v.string()),
+    finalized_at_utc: v.optional(v.string()),
+    qualification_id: v.optional(v.string()),
+  })
+    .index("by_holdout_key", ["holdout_key"])
+    .index("by_strategy_start", ["strategy_id", "start_epoch_ms"]),
 
   evaluation_attempts: defineTable({
     attempt_id: v.string(),

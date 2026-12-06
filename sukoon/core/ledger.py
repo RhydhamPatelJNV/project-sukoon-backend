@@ -1112,12 +1112,15 @@ class EventLedger:
         environment: Optional[str] = None,
         limit: int = 100,
         after_sequence_id: int = 0,
+        cursor: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Cursor-paginated event reader consistent across Convex and SQLite."""
         if after_sequence_id < 0 or limit <= 0 or limit > 200:
             raise ValueError("Invalid pagination bounds: after_sequence_id >= 0 and 1 <= limit <= 200 required.")
         if self.backend_type == "convex" and self.convex is not None:
-            args: Dict[str, Any] = {"limit": limit, "after_sequence_id": after_sequence_id}
+            args: Dict[str, Any] = {"limit": limit, "cursor": cursor}
+            if cursor is None and after_sequence_id > 0:
+                args["after_sequence_id"] = after_sequence_id
             if event_type:
                 args["event_type"] = event_type
             if environment:
@@ -1125,7 +1128,9 @@ class EventLedger:
             page = self.convex.query("sukoon:queryEventsPage", args) or {}
             rows = page.get("items") or []
             envelopes: List[EventEnvelope] = []
+            last_seq = after_sequence_id
             for r in rows:
+                last_seq = max(last_seq, int(r.get("sequence_id", last_seq)))
                 rec_utc = r.get("recorded_at_utc", r["occurred_at_utc"])
                 envelopes.append(
                     EventEnvelope(
@@ -1141,10 +1146,13 @@ class EventLedger:
                         payload=json.loads(r.get("payload_json", "{}")),
                     )
                 )
+            has_more = not bool(page.get("is_done", True)) if "is_done" in page else bool(page.get("has_more", False))
             return {
                 "items": envelopes,
-                "next_cursor": int(page.get("next_cursor", after_sequence_id)),
-                "has_more": bool(page.get("has_more", False)),
+                "continue_cursor": page.get("continue_cursor"),
+                "is_done": not has_more,
+                "next_cursor": int(page.get("next_cursor", last_seq)),
+                "has_more": has_more,
             }
         # SQLite cursor pagination
         query = "SELECT * FROM event_ledger WHERE sequence_id > ?"
@@ -1179,14 +1187,14 @@ class EventLedger:
                 raise ValueError("Invalid pagination bounds: offset >= 0 and 1 <= limit <= 200 required.")
             # Use cursor-based queryEventsPage so large offsets never exceed bounded page sizes
             collected: List[EventEnvelope] = []
-            cursor = 0
+            conv_cursor: Optional[str] = None
             remaining_skip = offset
             while len(collected) < limit:
                 page = self.get_events_page(
                     event_type=event_type,
                     environment=environment,
                     limit=min(200, max(limit, 50)),
-                    after_sequence_id=cursor,
+                    cursor=conv_cursor,
                 )
                 items = page["items"]
                 if remaining_skip > 0:
@@ -1197,9 +1205,9 @@ class EventLedger:
                         remaining_skip = 0
                 else:
                     collected.extend(items)
-                if not page["has_more"] or not items:
+                if not page["has_more"] or page.get("continue_cursor") is None:
                     break
-                cursor = page["next_cursor"]
+                conv_cursor = page["continue_cursor"]
             return collected[:limit]
         query = "SELECT * FROM event_ledger WHERE 1=1"
         params: List[Any] = []
@@ -1325,14 +1333,34 @@ class EventLedger:
         """
         if self.backend_type == "convex" and self.convex is not None:
             import uuid
+            from decimal import Decimal
             corrupted: List[str] = []
             domain_violations: List[str] = []
+
+            def _paginate_all(op: str) -> List[Dict[str, Any]]:
+                out: List[Dict[str, Any]] = []
+                cur: Optional[str] = None
+                while True:
+                    pg = self.convex.query(op, {"cursor": cur, "limit": 200}) or {}
+                    batch = pg.get("items") or []
+                    out.extend(batch)
+                    if pg.get("is_done", True):
+                        break
+                    nxt = pg.get("continue_cursor")
+                    if nxt is None or nxt == cur:
+                        domain_violations.append(f"PAGINATION_STALLED:{op}")
+                        break
+                    cur = nxt
+                return out
+
+            rev0 = int((self.convex.query("sukoon:getAccountRevision", {}) or {}).get("state_revision", 0))
+
             seen_event_ids: set[str] = set()
             expected_seq = 1
             total_events = 0
-            cursor = 0
+            ev_cursor: Optional[str] = None
             while True:
-                page = self.convex.query("sukoon:queryEventsPage", {"limit": 200, "after_sequence_id": cursor}) or {}
+                page = self.convex.query("sukoon:queryEventsPage", {"limit": 200, "cursor": ev_cursor}) or {}
                 page_rows = page.get("items") or []
                 for row in page_rows:
                     total_events += 1
@@ -1348,28 +1376,69 @@ class EventLedger:
                     recomputed = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
                     if recomputed != row["payload_hash"]:
                         corrupted.append(eid)
-                if not page.get("has_more") or not page_rows:
+                if page.get("is_done", True):
                     break
-                cursor = int(page.get("next_cursor", cursor))
+                nxt_ev = page.get("continue_cursor")
+                if nxt_ev is None or nxt_ev == ev_cursor:
+                    domain_violations.append("PAGINATION_STALLED:sukoon:queryEventsPage")
+                    break
+                ev_cursor = nxt_ev
 
-            snap = self.convex.query("governance:verifyIntegritySnapshot", {}) or {}
+            expected_count = self.count()
+            if total_events != expected_count:
+                domain_violations.append(f"EVENT_COUNT_MISMATCH:{total_events}!={expected_count}")
+
+            orders = _paginate_all("sukoon:queryOrdersPage")
+            fills = _paginate_all("sukoon:queryFillsPage")
+            lots = _paginate_all("sukoon:queryLotsPage")
+            active_deps = self.convex.query("governance:getActiveDeployments", {}) or []
+            snap_ps = (self.convex.query("sukoon:getPortfolioSnapshot", {}) or {}).get("portfolio")
+
+            rev1 = int((self.convex.query("sukoon:getAccountRevision", {}) or {}).get("state_revision", 0))
+            if rev0 != rev1:
+                domain_violations.append(f"INTEGRITY_REVISION_UNSTABLE:{rev0}!={rev1}")
+
             dep_counts: Dict[str, int] = {}
-            for d in snap.get("activeDeps", []):
+            for d in active_deps:
                 sid = d["strategy_id"]
                 dep_counts[sid] = dep_counts.get(sid, 0) + 1
             for sid, cnt in dep_counts.items():
                 if cnt > 1:
                     domain_violations.append(f"DUPLICATE_ACTIVE_DEPLOYMENT:{sid}")
-            order_ids = {o.get("intent_id") for o in snap.get("orders", [])} | {
-                o.get("broker_order_id") for o in snap.get("orders", []) if o.get("broker_order_id")
+
+            order_ids = {o.get("intent_id") for o in orders} | {
+                o.get("broker_order_id") for o in orders if o.get("broker_order_id")
             }
-            for f in snap.get("fills", []):
+            lot_qty_by_sym: Dict[str, Decimal] = {}
+            for l in lots:
+                sym = str(l.get("symbol", "")).upper()
+                q = Decimal(str(l.get("remaining_qty", "0")))
+                if q < Decimal("0"):
+                    domain_violations.append(f"NEGATIVE_LOT_QTY:{l.get('lot_id')}")
+                lot_qty_by_sym[sym] = lot_qty_by_sym.get(sym, Decimal("0")) + q
+
+            fill_qty_by_sym: Dict[str, Decimal] = {}
+            for f in fills:
                 oid = f.get("order_id", "")
                 if oid not in order_ids and not oid.startswith("MIGRATION_") and not oid.startswith("BROKER_SYNC_"):
                     domain_violations.append(f"ORPHAN_FILL_EVENT:{f.get('fill_uid')}->{oid}")
-            ps = snap.get("portfolio")
-            if ps and float(ps.get("cash", 0)) < 0:
+                sym = str(f.get("symbol", "")).upper()
+                dq = Decimal(str(f.get("delta_qty", "0")))
+                act = str(f.get("action", "")).upper()
+                if act == "BUY":
+                    fill_qty_by_sym[sym] = fill_qty_by_sym.get(sym, Decimal("0")) + dq
+                elif act == "SELL":
+                    fill_qty_by_sym[sym] = fill_qty_by_sym.get(sym, Decimal("0")) - dq
+
+            for sym in set(lot_qty_by_sym.keys()) | set(fill_qty_by_sym.keys()):
+                lq = lot_qty_by_sym.get(sym, Decimal("0"))
+                fq = fill_qty_by_sym.get(sym, Decimal("0"))
+                if fills and lq != fq:
+                    domain_violations.append(f"FIFO_FILL_MISMATCH:{sym}:lots={lq}!=fills={fq}")
+
+            if snap_ps and Decimal(str(snap_ps.get("cash", "0"))) < Decimal("0"):
                 domain_violations.append("NEGATIVE_CASH_STATE:primary")
+
             intact = len(corrupted) == 0 and len(domain_violations) == 0
             verified_at = datetime.now(timezone.utc).isoformat()
             result = {
@@ -1380,6 +1449,7 @@ class EventLedger:
                 "total_events": total_events,
                 "corrupted_event_ids": corrupted,
                 "domain_violations": domain_violations,
+                "verified_revision": rev1,
                 "verified_at_utc": verified_at,
             }
             if record_result:
@@ -1393,6 +1463,16 @@ class EventLedger:
                             "verified_at_utc": verified_at,
                         },
                     )
+                    rec_state_args: Dict[str, Any] = {
+                        "recovery_state": "VERIFIED" if intact else "BLOCKED",
+                        "updated_at_utc": verified_at,
+                    }
+                    if intact:
+                        rec_state_args["last_verified_revision"] = rev1
+                        rec_state_args["last_verified_at_utc"] = verified_at
+                    else:
+                        rec_state_args["recovery_blocked_reason"] = "; ".join(domain_violations[:5])
+                    self.convex.mutation("sukoon:setRecoveryState", rec_state_args)
                 except Exception:
                     pass
             return result

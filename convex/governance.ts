@@ -1,6 +1,138 @@
 import { internalMutation, internalQuery } from "./_generated/server";
 import { v } from "convex/values";
 
+const HOLDOUT_HISTORY_LIMIT = 500;
+
+async function bumpAccountRevision(ctx: any, updatedAtUtc?: string): Promise<number> {
+  const ps = await ctx.db
+    .query("portfolio_state")
+    .withIndex("by_account_key", (q: any) => q.eq("account_key", "primary"))
+    .first();
+  const nowUtc = updatedAtUtc || new Date().toISOString();
+  if (ps) {
+    const nextRev = (ps.state_revision ?? 0) + 1;
+    await ctx.db.patch(ps._id, { state_revision: nextRev, updated_at_utc: nowUtc });
+    return nextRev;
+  }
+  await ctx.db.insert("portfolio_state", {
+    account_key: "primary",
+    initial_cash: "0",
+    cash: "0",
+    start_of_day_equity: "0",
+    peak_equity: "0",
+    realized_pnl: "0",
+    total_fees: "0",
+    state_revision: 1,
+    updated_at_utc: nowUtc,
+  });
+  return 1;
+}
+
+export const reserveHoldout = internalMutation({
+  args: {
+    holdout_key: v.string(),
+    reservation_id: v.string(),
+    strategy_id: v.string(),
+    strategy_version: v.string(),
+    parameter_hash: v.string(),
+    dataset_manifest_id: v.string(),
+    start_epoch_ms: v.number(),
+    end_epoch_ms: v.number(),
+    embargo_ms: v.number(),
+    reserved_at_utc: v.string(),
+  },
+  handler: async (ctx, args) => {
+    if (args.end_epoch_ms <= args.start_epoch_ms) {
+      throw new Error("Invalid holdout window: end_epoch_ms must be > start_epoch_ms");
+    }
+    if (args.embargo_ms < 0) {
+      throw new Error("Invalid holdout embargo_ms: must be >= 0");
+    }
+
+    const exact = await ctx.db
+      .query("consumed_holdouts")
+      .withIndex("by_holdout_key", (q) => q.eq("holdout_key", args.holdout_key))
+      .first();
+    if (exact && exact.state !== "ABORTED") {
+      return { reserved: false, conflict: true, reason: "HOLD_OUT_KEY_ALREADY_CONSUMED" };
+    }
+
+    const prior = await ctx.db
+      .query("consumed_holdouts")
+      .withIndex("by_strategy_start", (q) => q.eq("strategy_id", args.strategy_id))
+      .take(HOLDOUT_HISTORY_LIMIT + 1);
+    if (prior.length > HOLDOUT_HISTORY_LIMIT) {
+      throw new Error(
+        `HOLDOUT_HISTORY_LIMIT exceeded for strategy ${args.strategy_id} (>${HOLDOUT_HISTORY_LIMIT})`
+      );
+    }
+
+    for (const row of prior) {
+      if (row.state === "ABORTED") continue;
+      if (row.start_epoch_ms === undefined || row.end_epoch_ms === undefined) {
+        // Legacy row without epoch bounds: only exact key conflict applies (already checked above)
+        continue;
+      }
+      const existingEmbargo = row.embargo_ms ?? 0;
+      const overlaps =
+        row.start_epoch_ms <= args.end_epoch_ms + args.embargo_ms &&
+        args.start_epoch_ms <= row.end_epoch_ms + existingEmbargo;
+      if (overlaps) {
+        return {
+          reserved: false,
+          conflict: true,
+          reason: `HOLDOUT_WINDOW_OVERLAP: overlaps existing holdout ${row.holdout_key}`,
+        };
+      }
+    }
+
+    await ctx.db.insert("consumed_holdouts", {
+      holdout_key: args.holdout_key,
+      reservation_id: args.reservation_id,
+      strategy_id: args.strategy_id,
+      strategy_version: args.strategy_version,
+      parameter_hash: args.parameter_hash,
+      dataset_manifest_id: args.dataset_manifest_id,
+      start_epoch_ms: args.start_epoch_ms,
+      end_epoch_ms: args.end_epoch_ms,
+      embargo_ms: args.embargo_ms,
+      state: "RESERVED",
+      reserved_at_utc: args.reserved_at_utc,
+      consumed_at_utc: args.reserved_at_utc,
+    });
+    return { reserved: true, conflict: false, reservation_id: args.reservation_id };
+  },
+});
+
+export const finalizeHoldout = internalMutation({
+  args: {
+    holdout_key: v.string(),
+    reservation_id: v.string(),
+    state: v.string(), // "CONSUMED" | "ABORTED"
+    qualification_id: v.optional(v.string()),
+    finalized_at_utc: v.string(),
+  },
+  handler: async (ctx, args) => {
+    const row = await ctx.db
+      .query("consumed_holdouts")
+      .withIndex("by_holdout_key", (q) => q.eq("holdout_key", args.holdout_key))
+      .first();
+    if (!row) {
+      throw new Error(`Holdout reservation not found for key ${args.holdout_key}`);
+    }
+    if (row.reservation_id && row.reservation_id !== args.reservation_id) {
+      throw new Error(`Holdout reservation_id mismatch for key ${args.holdout_key}`);
+    }
+    await ctx.db.patch(row._id, {
+      state: args.state,
+      qualification_id: args.qualification_id ?? row.qualification_id,
+      finalized_at_utc: args.finalized_at_utc,
+      consumed_at_utc: args.state === "CONSUMED" ? args.finalized_at_utc : row.consumed_at_utc,
+    });
+    return { ok: true, state: args.state };
+  },
+});
+
 export const upsertStrategyLifecycle = internalMutation({
   args: {
     strategy_id: v.string(),
@@ -171,6 +303,7 @@ export const deployStrategyToPaper = internalMutation({
       deployed_at_utc: args.now_utc,
       payload_json: payloadJson,
     });
+    await bumpAccountRevision(ctx, args.now_utc);
     return {
       deployment_id: args.deployment_id,
       qualification_id: latestQual.qualification_id,
@@ -201,6 +334,9 @@ export const deactivateDeployments = internalMutation({
         });
         count += 1;
       }
+    }
+    if (count > 0) {
+      await bumpAccountRevision(ctx, args.now_utc);
     }
     return { deactivated: count };
   },

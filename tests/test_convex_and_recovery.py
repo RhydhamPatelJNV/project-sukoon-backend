@@ -93,15 +93,50 @@ class _InMemoryConvexBackend:
         if path == "sukoon:queryFillsPage":
             fills = list(self.tables["fill_events"])
             return {"items": fills, "continue_cursor": None, "is_done": True}
+        if path == "sukoon:queryOrdersPage":
+            return {"items": list(self.tables["order_intents"]), "continue_cursor": None, "is_done": True}
+        if path == "sukoon:queryLotsPage":
+            return {"items": list(self.tables["fifo_lots"]), "continue_cursor": None, "is_done": True}
+        if path == "sukoon:queryProcessedFillsPage":
+            return {"items": list(self.tables["processed_fills"]), "continue_cursor": None, "is_done": True}
+        if path == "sukoon:queryIdempotencyPage":
+            return {"items": list(self.tables["idempotency_keys"]), "continue_cursor": None, "is_done": True}
+        if path == "sukoon:getAccountRevision":
+            ps = self.tables["portfolio_state"][0] if self.tables["portfolio_state"] else {}
+            return {"state_revision": int(ps.get("state_revision", 0))}
         if path == "sukoon:queryEventsPage":
-            after_seq = int(args.get("after_sequence_id", 0))
             limit = int(args.get("limit", 100))
+            if args.get("cursor") is not None:
+                offset = int(args["cursor"])
+                items = list(self.tables["event_ledger"])[offset : offset + limit]
+                next_off = offset + len(items)
+                is_done = next_off >= len(self.tables["event_ledger"])
+                return {
+                    "items": items,
+                    "continue_cursor": None if is_done else str(next_off),
+                    "is_done": is_done,
+                }
+            after_seq = int(args.get("after_sequence_id", 0))
             items = [e for e in self.tables["event_ledger"] if e["sequence_id"] > after_seq][:limit]
             next_c = items[-1]["sequence_id"] if items else after_seq
-            return {"items": items, "next_cursor": next_c, "has_more": len(items) == limit and any(e["sequence_id"] > next_c for e in self.tables["event_ledger"])}
+            has_more = len(items) == limit and any(e["sequence_id"] > next_c for e in self.tables["event_ledger"])
+            return {
+                "items": items,
+                "next_cursor": next_c,
+                "has_more": has_more,
+                "continue_cursor": str(next_c) if has_more else None,
+                "is_done": not has_more,
+            }
         if path == "sukoon:countEvents":
             return {"count": len(self.tables["event_ledger"])}
         raise ValueError(f"Unknown query {path}")
+
+    def _bump_rev(self) -> int:
+        if not self.tables["portfolio_state"]:
+            return 0
+        ps = self.tables["portfolio_state"][0]
+        ps["state_revision"] = int(ps.get("state_revision", 0)) + 1
+        return ps["state_revision"]
 
     def _handle_mutation(self, path: str, args: dict):
         if path == "sukoon:ensureSchemaVersion":
@@ -116,6 +151,7 @@ class _InMemoryConvexBackend:
             doc = dict(args)
             doc["sequence_id"] = seq
             self.tables["event_ledger"].append(doc)
+            self._bump_rev()
             return {"duplicate": False, "sequence_id": seq}
         if path == "sukoon:saveSystemControlState":
             self.tables["system_control_state"] = [dict(args)]
@@ -123,24 +159,47 @@ class _InMemoryConvexBackend:
         if path == "sukoon:recordKillSwitchIncident":
             self.tables["kill_switch_incidents"].append(dict(args))
             return {"ok": True}
+        if path == "sukoon:setRecoveryState":
+            if not self.tables["portfolio_state"]:
+                self.tables["portfolio_state"] = [{"account_key": "primary", "state_revision": 0}]
+            self.tables["portfolio_state"][0].update(dict(args))
+            return {"ok": True}
         if path == "sukoon:upsertOrderIntent":
             for i, r in enumerate(self.tables["order_intents"]):
                 if r["idempotency_key"] == args["idempotency_key"]:
                     self.tables["order_intents"][i] = dict(args)
-                    return {"ok": True}
+                    return {"ok": True, "state_revision": self._bump_rev()}
             self.tables["order_intents"].append(dict(args))
             self.tables["idempotency_keys"].append({
                 "idempotency_key": args["idempotency_key"],
                 "order_id": args.get("broker_order_id") or args["intent_id"],
                 "created_at_utc": args["created_at_utc"],
             })
-            return {"ok": True}
+            return {"ok": True, "state_revision": self._bump_rev()}
         if path == "sukoon:applyFillTransactionally":
+            from decimal import Decimal
+            ps = self.tables["portfolio_state"][0] if self.tables["portfolio_state"] else {}
+            cur_rev = int(ps.get("state_revision", 0))
             if any(p["fill_uid"] == args["fill_uid"] for p in self.tables["processed_fills"]):
-                return {"duplicate": True}
+                return {"duplicate": True, "conflict": False, "current_revision": cur_rev}
+            exp_rev = args.get("expected_state_revision")
+            if exp_rev is not None and int(exp_rev) != cur_rev:
+                return {"duplicate": False, "conflict": True, "current_revision": cur_rev}
             ts_val = args.get("processed_at_utc") or args["timestamp_utc"]
             price_val = args.get("incremental_price") or args["fill_price"]
             fee_val = args.get("fee") or args["commission"]
+            for ins in args.get("fifo_inserts") or []:
+                self.tables["fifo_lots"].append(dict(ins))
+            for upd in args.get("fifo_updates") or []:
+                for idx, lot in enumerate(list(self.tables["fifo_lots"])):
+                    if lot["lot_id"] == upd["lot_id"]:
+                        rem = Decimal(str(lot["remaining_qty"])) - Decimal(str(upd["consumed_qty"]))
+                        if rem <= Decimal("0"):
+                            self.tables["fifo_lots"].pop(idx)
+                        else:
+                            lot["remaining_qty"] = str(rem)
+                        break
+            next_rev = cur_rev + 1
             self.tables["processed_fills"].append({"fill_uid": args["fill_uid"], "processed_at_utc": ts_val})
             self.tables["fill_events"].append({
                 "fill_uid": args["fill_uid"],
@@ -151,6 +210,7 @@ class _InMemoryConvexBackend:
                 "incremental_price": price_val,
                 "fee": fee_val,
                 "processed_at_utc": ts_val,
+                "account_sequence": next_rev,
                 "fill_price": price_val,
                 "commission": fee_val,
                 "timestamp_utc": ts_val,
@@ -161,9 +221,10 @@ class _InMemoryConvexBackend:
                 for oi in self.tables["order_intents"]:
                     if oi["client_order_id"] == oi_upd["client_order_id"]:
                         oi.update(oi_upd)
-            self.tables["fifo_lots"] = [l for l in self.tables["fifo_lots"] if l["symbol"] != args["symbol"]] + list(args["lots_for_symbol"])
-            self.tables["portfolio_state"] = [dict(args["portfolio"])]
-            return {"duplicate": False}
+            new_ps = dict(args["portfolio"])
+            new_ps["state_revision"] = next_rev
+            self.tables["portfolio_state"] = [new_ps]
+            return {"duplicate": False, "conflict": False, "state_revision": next_rev, "account_sequence": next_rev}
         if path == "governance:recordIntegrityCheck":
             self.tables["integrity_checks"].append(dict(args))
             return {"ok": True}

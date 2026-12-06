@@ -497,7 +497,13 @@ def get_system_readiness(_auth: str = Depends(require_operator_auth)) -> Dict[st
     cortex_info = cortex_runtime.check_connectivity(force=False)
     is_render = os.getenv("RENDER", "").lower() == "true"
     continuous_ok = (not is_render) or (os.getenv("SUKOON_CONTINUOUS_RUNTIME_VERIFIED", "0") == "1")
+    from sukoon.core.convex_store import get_runtime_build_sha
+    try:
+        build_sha = get_runtime_build_sha()
+    except RuntimeError:
+        build_sha = "MISSING_BUILD_SHA"
     res.update({
+        "build_sha": build_sha,
         "database": "CONNECTED" if res["checks"].get("storage_verification") == "PASS" and res["checks"].get("ledger_recovery") == "PASS" else "ERROR",
         "database_backend": getattr(ledger, "backend_type", "sqlite"),
         "groq_cloud_runtime": cortex_info["status"],
@@ -728,6 +734,12 @@ def submit_paper_order(req: PaperOrderRequest, _auth: str = Depends(require_oper
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="System is currently PAUSED or in SAFE_MODE. New entries blocked."
+        )
+    ok, reason = execution_control.can_submit_order()
+    if not ok:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Execution blocked until startup recovery and readiness gates pass: {reason}"
         )
 
     # 1. Fetch & validate live market quote (never synthesize bid/ask from req.limit_price)

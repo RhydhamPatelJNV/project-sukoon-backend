@@ -243,15 +243,58 @@ class TimeframeBarPipeline:
         if require_full_coverage and days >= 30:
             if len(result) < 2:
                 raise RuntimeError(f"Insufficient history for {sym}: only {len(result)} bars returned for {days}d window")
-            first_dt = parse_bar_timestamp(result[0]["timestamp_utc"])
-            last_dt = parse_bar_timestamp(result[-1]["timestamp_utc"])
-            if first_dt and last_dt:
-                span_days = (last_dt - first_dt).total_seconds() / 86400.0
-                min_required_span = days * 0.50
-                if span_days < min_required_span:
+            from zoneinfo import ZoneInfo
+            try:
+                ny_tz: Any = ZoneInfo("America/New_York")
+            except Exception:
+                ny_tz = timezone(timedelta(hours=-5))
+            win_start_ny = (ref_now - timedelta(days=days)).astimezone(ny_tz).date()
+            win_end_ny = ref_now.astimezone(ny_tz).date()
+
+            # Observed NYSE session dates in result
+            bar_dts = [parse_bar_timestamp(b["timestamp_utc"]) for b in result]
+            bar_dts = [d for d in bar_dts if d is not None]
+            if len(bar_dts) < 2:
+                raise RuntimeError(f"Insufficient parseable timestamps for {sym}")
+            observed_sessions = {d.astimezone(ny_tz).date() for d in bar_dts}
+
+            # Expected US weekday sessions (Mon-Fri, accounting for ~9 annual US market holidays via 95% threshold)
+            expected_sessions = []
+            cur_d = win_start_ny
+            while cur_d <= win_end_ny:
+                if cur_d.weekday() < 5:
+                    expected_sessions.append(cur_d)
+                cur_d += timedelta(days=1)
+
+            if expected_sessions:
+                coverage_ratio = len(observed_sessions) / len(expected_sessions)
+                if coverage_ratio < 0.90:
                     raise RuntimeError(
-                        f"Incomplete history coverage for {sym} ({timeframe}): span {span_days:.1f}d < required {min_required_span:.1f}d for {days}d request"
+                        f"Incomplete history coverage (INSUFFICIENT_MARKET_DATA_COVERAGE) for {sym} ({timeframe}): "
+                        f"observed {len(observed_sessions)}/{len(expected_sessions)} sessions ({coverage_ratio:.1%})"
                     )
+
+            first_dt = bar_dts[0]
+            last_dt = bar_dts[-1]
+            start_lag_days = (first_dt.astimezone(ny_tz).date() - win_start_ny).days
+            end_lag_days = (win_end_ny - last_dt.astimezone(ny_tz).date()).days
+            if start_lag_days > 5 or end_lag_days > 5:
+                raise RuntimeError(
+                    f"Incomplete boundary coverage for {sym} ({timeframe}): "
+                    f"start_lag={start_lag_days}d end_lag={end_lag_days}d"
+                )
+
+            if tf_secs < 86400:
+                for idx in range(1, len(bar_dts)):
+                    prev_ny = bar_dts[idx - 1].astimezone(ny_tz)
+                    curr_ny = bar_dts[idx].astimezone(ny_tz)
+                    if prev_ny.date() == curr_ny.date():
+                        gap_s = (curr_ny - prev_ny).total_seconds()
+                        if gap_s > (tf_secs * 2.5):
+                            raise RuntimeError(
+                                f"INTRADAY_GAP_DETECTED for {sym} ({timeframe}) on {curr_ny.date()}: "
+                                f"gap={gap_s:.0f}s > {tf_secs * 2.5:.0f}s"
+                            )
 
         if len(self._cache) >= self._max_cache_entries:
             oldest_key = min(self._cache.keys(), key=lambda k: self._cache[k][0])

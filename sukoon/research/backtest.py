@@ -713,6 +713,10 @@ class BacktestEngine:
                         fam, closes_map[sym], highs_map[sym], lows_map[sym], i, params,
                         femas_map[sym][i], semas_map[sym][i], rsis_map[sym][i],
                     )
+                    if sig.action == "SELL":
+                        raise ValueError(
+                            f"SHORT_SELLING_FORBIDDEN_IN_CASH_LONG_POLICY: {sym} emitted SELL entry with 0 position"
+                        )
                     if sig.action == "BUY":
                         qty = StrategyContract.compute_portfolio_aware_quantity(
                             confidence_score=confidence_score,

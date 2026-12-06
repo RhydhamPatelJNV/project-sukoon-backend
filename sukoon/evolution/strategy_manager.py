@@ -296,26 +296,26 @@ class StrategyEvolutionManager:
             return
         # Convex backend: load strategy lifecycle state from durable Convex store.
         if getattr(self.ledger, "backend_type", "sqlite") == "convex" and self.ledger.convex is not None:
-            try:
-                rows = self.ledger.convex.list_strategy_lifecycles()
-                for row in rows:
-                    try:
-                        payload = json.loads(row["payload_json"])
-                        self.strategies[payload["strategy_id"]] = self._deserialize_strategy(payload)
-                    except Exception:
-                        pass
-            except Exception as e:
-                print(f"[StrategyEvolution] Warning: Convex _load_from_db failed: {e}")
+            rows = self.ledger.convex.list_strategy_lifecycles()
+            for row in rows:
+                try:
+                    payload = json.loads(row["payload_json"])
+                    self.strategies[payload["strategy_id"]] = self._deserialize_strategy(payload)
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Corrupt persisted Convex strategy lifecycle {row.get('strategy_id')}: {exc}"
+                    ) from exc
             return
         # SQLite backend.
         conn = self.ledger._get_connection()
         try:
-            rows = conn.execute("SELECT payload_json FROM strategy_lifecycle_state").fetchall()
+            rows = conn.execute("SELECT strategy_id, payload_json FROM strategy_lifecycle_state").fetchall()
             for r in rows:
                 try:
-                    self.strategies[json.loads(r[0])["strategy_id"]] = self._deserialize_strategy(json.loads(r[0]))
-                except Exception:
-                    pass
+                    payload = json.loads(r[1])
+                    self.strategies[payload["strategy_id"]] = self._deserialize_strategy(payload)
+                except Exception as exc:
+                    raise RuntimeError(f"Corrupt persisted SQLite strategy lifecycle {r[0]}: {exc}") from exc
         finally:
             if self.ledger._shared_conn is None:
                 conn.close()
@@ -1107,25 +1107,109 @@ class StrategyEvolutionManager:
                 pass
         return comp
 
+    @staticmethod
+    def _iso_to_epoch_ms(ts_str: str) -> int:
+        s = str(ts_str).strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp() * 1000)
+
+    @staticmethod
+    def _timeframe_ms(timeframe: str) -> int:
+        tf = str(timeframe or "").strip().lower()
+        mapping = {
+            "1min": 60_000,
+            "5min": 300_000,
+            "15min": 900_000,
+            "30min": 1_800_000,
+            "1hour": 3_600_000,
+            "1h": 3_600_000,
+            "1day": 86_400_000,
+            "1d": 86_400_000,
+        }
+        return mapping.get(tf, 86_400_000)
+
+    def _build_server_cscv_matrix(
+        self,
+        strat: "DynamicStrategy",
+        dev_bars: List[Dict[str, Any]],
+        ann_factor: float,
+        n_blocks: int = 8,
+        min_candidates: int = 20,
+    ) -> Dict[str, List[List[float]]]:
+        """
+        Builds a deterministic >=20-candidate x 8-block CSCV return matrix strictly from
+        train/validation (`dev_bars`) data only, never from holdout bars or client payloads.
+        """
+        if len(dev_bars) < max(40, n_blocks * 4):
+            return {}
+        base = normalize_parameters(strat.parameters)
+        candidates: List[Dict[str, Any]] = []
+        fast_base = int(base.get("fast_period", 5))
+        slow_base = int(base.get("slow_period", 20))
+        lookback_base = int(base.get("lookback_period", base.get("rsi_period", 14)))
+        for f_off in (-2, -1, 0, 1, 2):
+            for s_off in (-4, -2, 0, 2):
+                cand = dict(base)
+                if "fast_period" in cand or strat.factor_type == FactorType.MOMENTUM:
+                    f_val = max(2, fast_base + f_off)
+                    s_val = max(f_val + 2, slow_base + s_off)
+                    cand["fast_period"] = f_val
+                    cand["slow_period"] = s_val
+                else:
+                    cand["lookback_period"] = max(3, lookback_base + f_off + s_off)
+                candidates.append(normalize_parameters(cand))
+                if len(candidates) >= min_candidates:
+                    break
+            if len(candidates) >= min_candidates:
+                break
+
+        matrix: Dict[str, List[List[float]]] = {}
+        for idx, cand_params in enumerate(candidates):
+            bt = BacktestEngine.run_historical_backtest(
+                bars=dev_bars,
+                factor_type=strat.factor_type.value,
+                parameters=cand_params,
+                annualization_factor=ann_factor,
+            )
+            rets = list(bt.get("periodic_returns") or [])
+            if len(rets) < n_blocks * 2:
+                return {}
+            blk_sz = len(rets) // n_blocks
+            blocks: List[List[float]] = []
+            for b in range(n_blocks):
+                start_i = b * blk_sz
+                end_i = len(rets) if b == n_blocks - 1 else (b + 1) * blk_sz
+                blocks.append(rets[start_i:end_i])
+            matrix[f"cand_{idx:02d}"] = blocks
+        return matrix
+
     def evaluate_paper_qualification(
         self,
         strategy_id: str,
         historical_bars: Optional[List[Dict[str, Any]]] = None,
         market_volatility: Optional[List[float]] = None,
-        code_version: str = "1.0.0",
+        code_version: Optional[str] = None,
         dataset_manifest_id: str = "",
         bars_by_symbol: Optional[Dict[str, List[Dict[str, Any]]]] = None,
         candidate_block_matrix: Optional[Dict[str, List[List[float]]]] = None,
         benchmark_bars: Optional[List[Dict[str, Any]]] = None,
+        embargo_bars: int = 5,
     ) -> Dict[str, Any]:
         """
         Evaluates all mandatory qualification gates on frozen holdout data and persists a
-        reproducible QualificationRecord in SQLite. Rejects MOCK_ONLY reviews, missing regimes,
-        multi-asset omissions, holdout reuse, and holdout leakage into SAIG/AI reviews.
+        reproducible QualificationRecord. Rejects MOCK_ONLY reviews, missing regimes,
+        multi-asset omissions, overlapping holdout reuse, and holdout leakage into SAIG/AI reviews.
         """
         import hashlib
+        from sukoon.core.convex_store import get_runtime_build_sha
         from sukoon.orders.fill_simulator import FILL_MODEL_VERSION
         from sukoon.research.strategy_interface import annualization_for_timeframe
+
+        resolved_code_version = (code_version or "").strip() or get_runtime_build_sha()
 
         strat = self.strategies.get(strategy_id)
         if not strat:
@@ -1154,24 +1238,29 @@ class StrategyEvolutionManager:
         if not spec_ok:
             failed_gates.append("INCOMPLETE_SPECIFICATION")
 
-        # 2. Chronological 3-way split & frozen holdout evaluation (NEVER substitute full historical_bars)
+        # 2. Chronological 3-way split & pre-evaluation holdout reservation (NEVER substitute full historical_bars)
         bt_cfg_hash = strat.backtest_config_hash or "no_backtest"
         windows_meta: Dict[str, Any] = {}
         holdout_bars: List[Dict[str, Any]] = []
         dev_bars: List[Dict[str, Any]] = []
+        holdout_by_sym: Dict[str, List[Dict[str, Any]]] = {}
         holdout_ret: List[float] = []
         holdout_eq_ts: List[str] = []
         eq_len = 0
         holdout_trades = 0
         ev_status = "INSUFFICIENT_EVIDENCE"
         insufficient_reason = "No historical bars provided"
+        holdout_pre_blocked = False
+        holdout_reservation_id = f"res-{uuid.uuid4().hex[:12]}"
+        holdout_key = ""
+        embargo_ms = max(0, int(embargo_bars)) * self._timeframe_ms(strat.timeframe)
+        now_reserve_utc = datetime.now(timezone.utc).isoformat()
 
         if bars_by_symbol is not None:
             missing_syms = [s for s in strat.universe if not bars_by_symbol.get(s)]
             if missing_syms:
                 insufficient_reason = f"Missing bars for universe symbols: {missing_syms}"
             else:
-                holdout_by_sym: Dict[str, List[Dict[str, Any]]] = {}
                 dev_by_sym: Dict[str, List[Dict[str, Any]]] = {}
                 for sym in strat.universe:
                     sp = split_chronological_bars(bars_by_symbol[sym])
@@ -1184,25 +1273,6 @@ class StrategyEvolutionManager:
                 dev_bars = dev_by_sym[primary_sym]
                 if min(len(v) for v in holdout_by_sym.values()) < 25:
                     insufficient_reason = "Holdout slice has < 25 bars for one or more universe symbols"
-                else:
-                    bt_holdout = BacktestEngine.run_multi_asset_backtest(
-                        bars_by_symbol=holdout_by_sym,
-                        universe=list(strat.universe),
-                        timeframe=strat.timeframe,
-                        factor_type=strat.factor_type.value,
-                        parameters=norm_params,
-                    )
-                    bt_cfg_hash = bt_holdout.get("backtest_config_hash", bt_cfg_hash)
-                    strat.backtest_config_hash = bt_cfg_hash
-                    holdout_ret = bt_holdout["periodic_returns"]
-                    holdout_eq_ts = [str(pt.get("timestamp_utc", "")) for pt in bt_holdout["equity_curve"]]
-                    eq_len = len(bt_holdout["equity_curve"])
-                    holdout_trades = bt_holdout["metrics"].total_trades
-                    ev_status = bt_holdout["metrics"].evidence_status
-                    if eq_len < 15 or ev_status != "SUFFICIENT_EVIDENCE":
-                        insufficient_reason = f"Holdout equity points ({eq_len}) or status ({ev_status}) insufficient"
-                    else:
-                        insufficient_reason = ""
         elif len(strat.universe) > 1:
             insufficient_reason = f"Multi-asset strategy ({strat.universe}) requires bars_by_symbol for all symbols"
         elif historical_bars:
@@ -1212,7 +1282,98 @@ class StrategyEvolutionManager:
             dev_bars = splits["train"] + splits["validation"]
             if len(holdout_bars) < 25:
                 insufficient_reason = f"Holdout slice has {len(holdout_bars)} bars (minimum 25 required); refusing training/validation fallback"
+
+        holdout_win_pre = windows_meta.get("holdout", {})
+        if (
+            self.ledger is not None
+            and holdout_win_pre.get("start_utc")
+            and holdout_win_pre.get("end_utc")
+            and len(holdout_bars) >= 25
+        ):
+            new_start_str = str(holdout_win_pre["start_utc"])
+            new_end_str = str(holdout_win_pre["end_utc"])
+            new_start_ms = self._iso_to_epoch_ms(new_start_str)
+            new_end_ms = self._iso_to_epoch_ms(new_end_str)
+            holdout_key = f"{strategy_id}:{new_start_str}:{new_end_str}"
+            if getattr(self.ledger, "backend_type", "sqlite") == "convex" and self.ledger.convex is not None:
+                resv = self.ledger.convex.reserve_holdout(
+                    holdout_key=holdout_key,
+                    reservation_id=holdout_reservation_id,
+                    strategy_id=strategy_id,
+                    strategy_version=strat.version,
+                    parameter_hash=param_hash,
+                    dataset_manifest_id=dataset_manifest_id,
+                    start_epoch_ms=new_start_ms,
+                    end_epoch_ms=new_end_ms,
+                    embargo_ms=embargo_ms,
+                    reserved_at_utc=now_reserve_utc,
+                )
+                if resv.get("conflict"):
+                    holdout_pre_blocked = True
+                    insufficient_reason = str(resv.get("reason", "HOLDOUT_ALREADY_CONSUMED"))
             else:
+                conn = self.ledger._get_connection()
+                try:
+                    ch_rows = conn.execute(
+                        "SELECT holdout_key FROM consumed_holdouts WHERE strategy_id = ?",
+                        (strategy_id,),
+                    ).fetchall()
+                    for r in ch_rows:
+                        rk = str(r[0])
+                        if rk == holdout_key:
+                            holdout_pre_blocked = True
+                            break
+                        prefix = f"{strategy_id}:"
+                        if rk.startswith(prefix):
+                            rest = rk[len(prefix):]
+                            sep_idx = rest.find("Z:")
+                            if sep_idx != -1:
+                                ex_start, ex_end = rest[: sep_idx + 1], rest[sep_idx + 2 :]
+                            else:
+                                plus_idx = rest.find("+00:00:")
+                                if plus_idx != -1:
+                                    ex_start, ex_end = rest[: plus_idx + 6], rest[plus_idx + 7 :]
+                                else:
+                                    parts = rest.split(":", 1)
+                                    ex_start, ex_end = (parts[0], parts[1]) if len(parts) == 2 else ("", "")
+                            if ex_start and ex_end:
+                                try:
+                                    ex_s_ms = self._iso_to_epoch_ms(ex_start)
+                                    ex_e_ms = self._iso_to_epoch_ms(ex_end)
+                                    if ex_s_ms <= new_end_ms + embargo_ms and new_start_ms <= ex_e_ms + embargo_ms:
+                                        holdout_pre_blocked = True
+                                        break
+                                except Exception:
+                                    if ex_start <= new_end_str and new_start_str <= ex_end:
+                                        holdout_pre_blocked = True
+                                        break
+                finally:
+                    if getattr(self.ledger, "_shared_conn", None) is None:
+                        conn.close()
+            if holdout_pre_blocked:
+                failed_gates.append("HOLDOUT_ALREADY_CONSUMED")
+
+        if not holdout_pre_blocked and len(holdout_bars) >= 25:
+            if bars_by_symbol is not None and holdout_by_sym:
+                bt_holdout = BacktestEngine.run_multi_asset_backtest(
+                    bars_by_symbol=holdout_by_sym,
+                    universe=list(strat.universe),
+                    timeframe=strat.timeframe,
+                    factor_type=strat.factor_type.value,
+                    parameters=norm_params,
+                )
+                bt_cfg_hash = bt_holdout.get("backtest_config_hash", bt_cfg_hash)
+                strat.backtest_config_hash = bt_cfg_hash
+                holdout_ret = bt_holdout["periodic_returns"]
+                holdout_eq_ts = [str(pt.get("timestamp_utc", "")) for pt in bt_holdout["equity_curve"]]
+                eq_len = len(bt_holdout["equity_curve"])
+                holdout_trades = bt_holdout["metrics"].total_trades
+                ev_status = bt_holdout["metrics"].evidence_status
+                if eq_len < 15 or ev_status != "SUFFICIENT_EVIDENCE":
+                    insufficient_reason = f"Holdout equity points ({eq_len}) or status ({ev_status}) insufficient"
+                else:
+                    insufficient_reason = ""
+            elif historical_bars:
                 bt_holdout = BacktestEngine.run_historical_backtest(
                     bars=holdout_bars,
                     factor_type=strat.factor_type.value,
@@ -1278,12 +1439,12 @@ class StrategyEvolutionManager:
         if not rob.get("is_valid"):
             failed_gates.append(f"REGIME_ROBUSTNESS:{rob.get('status')}")
 
-        # 3b. Optional CSCV/PBO multiple-testing gate when candidate matrix is supplied
-        if candidate_block_matrix is not None:
-            pbo_res = ValidationEngine.evaluate_cscv_pbo(candidate_block_matrix)
-            gates["cscv_pbo"] = pbo_res
-            if not pbo_res.get("is_valid"):
-                failed_gates.append(f"CSCV_PBO_FAILED:{pbo_res.get('status')}")
+        # 3b. Mandatory server-side CSCV/PBO multiple-testing gate (train/val only, ignores client matrices)
+        server_matrix = self._build_server_cscv_matrix(strat, dev_bars, ann_factor, n_blocks=8, min_candidates=20)
+        pbo_res = ValidationEngine.evaluate_cscv_pbo(server_matrix, n_splits=8, min_candidates=20, max_pbo=0.20)
+        gates["cscv_pbo"] = pbo_res
+        if not pbo_res.get("is_valid"):
+            failed_gates.append(f"CSCV_PBO_FAILED:{pbo_res.get('status')}")
 
         # 4. SAIG deterministic mathematical & cost validation (dev-only: NEVER leak raw holdout bars!)
         saig_v = self.audit_strategy(strategy_id, historical_bars=dev_bars if len(dev_bars) >= 25 else None)
@@ -1331,12 +1492,12 @@ class StrategyEvolutionManager:
             timeframe=strat.timeframe,
             data_hash=dataset_manifest_id,
             fill_model_version=FILL_MODEL_VERSION,
-            code_revision=code_version,
+            code_revision=resolved_code_version,
         )
         qualified = len(failed_gates) == 0
         decision = "PASS" if qualified else "FAIL"
         now_str = datetime.now(timezone.utc).isoformat()
-        qual_id = f"qual-{hashlib.sha256(f'{strategy_id}|{strat.version}|{param_hash}|{exp_id}|{bt_cfg_hash}|{code_version}|{decision}'.encode()).hexdigest()[:12]}"
+        qual_id = f"qual-{hashlib.sha256(f'{strategy_id}|{strat.version}|{param_hash}|{exp_id}|{bt_cfg_hash}|{resolved_code_version}|{decision}'.encode()).hexdigest()[:12]}"
 
         record = {
             "qualification_id": qual_id,
@@ -1349,7 +1510,7 @@ class StrategyEvolutionManager:
             "experiment_id": exp_id,
             "dataset_manifest_id": dataset_manifest_id,
             "backtest_config_hash": bt_cfg_hash,
-            "code_version": code_version,
+            "code_version": resolved_code_version,
             "review_ids": [r.get("review_id") for r in reviews_list],
             "gates": gates,
             "gate_definitions": {
@@ -1377,13 +1538,21 @@ class StrategyEvolutionManager:
                         parameter_hash=param_hash,
                         experiment_id=exp_id,
                         backtest_config_hash=bt_cfg_hash,
-                        code_version=code_version,
+                        code_version=resolved_code_version,
                         decision=decision,
                         payload_json=json.dumps(record, sort_keys=True),
                         evaluated_at_utc=now_str,
                         attempt_id=f"att-{uuid.uuid4().hex[:12]}",
-                        holdout_key=holdout_key if (holdout_win.get("start_utc") and holdout_win.get("end_utc")) else None,
+                        holdout_key=holdout_key if (holdout_key and not holdout_pre_blocked) else None,
                     )
+                    if holdout_key and not holdout_pre_blocked:
+                        self.ledger.convex.finalize_holdout(
+                            holdout_key=holdout_key,
+                            reservation_id=holdout_reservation_id,
+                            state="CONSUMED",
+                            finalized_at_utc=now_str,
+                            qualification_id=qual_id,
+                        )
                     if result.get("holdout_conflict"):
                         failed_gates.append("HOLDOUT_ALREADY_CONSUMED")
                         qualified = False
@@ -1459,7 +1628,7 @@ class StrategyEvolutionManager:
                             experiment_id, backtest_config_hash, code_version, decision, payload_json, evaluated_at_utc
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (qual_id, strategy_id, strat.version, param_hash, exp_id, bt_cfg_hash, code_version, decision, json.dumps(record, sort_keys=True), now_str),
+                        (qual_id, strategy_id, strat.version, param_hash, exp_id, bt_cfg_hash, resolved_code_version, decision, json.dumps(record, sort_keys=True), now_str),
                     )
                     conn.execute(
                         """
@@ -1489,11 +1658,13 @@ class StrategyEvolutionManager:
         deploy_env: str,
         readiness_ok: bool,
         durable_storage_ok: bool,
-        code_version: str = "1.0.0",
+        code_version: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Atomically deploys a qualified strategy version to paper execution via EventLedger (no permissive defaults)."""
         import hashlib
+        from sukoon.core.convex_store import get_runtime_build_sha
         from sukoon.orders.fill_simulator import FILL_MODEL_VERSION
+        resolved_code_version = (code_version or "").strip() or get_runtime_build_sha()
         strat = self.strategies.get(strategy_id)
         if not strat:
             raise KeyError(f"Strategy {strategy_id} not found.")
@@ -1502,6 +1673,7 @@ class StrategyEvolutionManager:
         norm_params = normalize_parameters(strat.parameters)
         param_hash = hashlib.sha256(json.dumps(norm_params, sort_keys=True).encode("utf-8")).hexdigest()[:16]
         manifest_id = ""
+        qualified_code_version = ""
         if self.ledger is not None:
             # Convex backend: fetch qualification record via governance query.
             if getattr(self.ledger, "backend_type", "sqlite") == "convex" and self.ledger.convex is not None:
@@ -1513,6 +1685,7 @@ class StrategyEvolutionManager:
                     )
                     if q_row:
                         manifest_id = json.loads(q_row.get("payload_json", "{}")).get("dataset_manifest_id", "")
+                        qualified_code_version = str(q_row.get("code_version", ""))
                 except Exception as e:
                     print(f"[StrategyEvolution] Warning: Convex get_qualification_for_deploy failed: {e}")
             else:
@@ -1520,16 +1693,21 @@ class StrategyEvolutionManager:
                 conn = self.ledger._get_connection()
                 try:
                     q_row = conn.execute(
-                        "SELECT payload_json FROM qualification_records "
+                        "SELECT payload_json, code_version FROM qualification_records "
                         "WHERE strategy_id = ? AND strategy_version = ? AND parameter_hash = ? AND decision = 'PASS' "
                         "ORDER BY evaluated_at_utc DESC LIMIT 1",
                         (strategy_id, strat.version, param_hash),
                     ).fetchone()
                     if q_row:
                         manifest_id = json.loads(q_row[0]).get("dataset_manifest_id", "")
+                        qualified_code_version = str(q_row[1] or "")
                 finally:
                     if getattr(self.ledger, "_shared_conn", None) is None:
                         conn.close()
+        if qualified_code_version and qualified_code_version != resolved_code_version:
+            raise ValueError(
+                f"QUALIFIED_BUILD_MISMATCH: qualified code_version={qualified_code_version} != runtime build={resolved_code_version}"
+            )
         exp_id = self.experiment_registry.compute_experiment_id(
             strategy_id=strategy_id,
             strategy_version=strat.version,
@@ -1540,7 +1718,7 @@ class StrategyEvolutionManager:
             timeframe=strat.timeframe,
             data_hash=manifest_id,
             fill_model_version=FILL_MODEL_VERSION,
-            code_revision=code_version,
+            code_revision=resolved_code_version,
         )
         if self.ledger is not None:
             record = self.ledger.deploy_strategy_to_paper(
@@ -1548,7 +1726,7 @@ class StrategyEvolutionManager:
                 strategy_version=strat.version,
                 parameter_hash=param_hash,
                 experiment_id=exp_id,
-                code_version=code_version,
+                code_version=resolved_code_version,
                 operator=operator,
                 deploy_env=deploy_env,
                 readiness_ok=readiness_ok,
