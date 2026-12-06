@@ -556,6 +556,16 @@ class PaperPortfolio:
                         }
                         for l in self.fifo_lots.get(sym, [])
                     ]
+                    state_val = ord_obj.current_state.value if hasattr(ord_obj.current_state, "value") else str(ord_obj.current_state)
+                    oi_payload = {
+                        "client_order_id": ord_obj.client_order_id,
+                        "broker_order_id": ord_obj.order_id,
+                        "filled_quantity": str(ord_obj.filled_quantity),
+                        "filled_avg_price": str(ord_obj.filled_avg_price),
+                        "lifecycle_state": state_val,
+                        "payload_json": json.dumps(self._serialize_order(ord_obj), sort_keys=True),
+                        "updated_at_utc": now_str,
+                    }
                     res = self.ledger.convex.mutation(
                         "sukoon:applyFillTransactionally",
                         {
@@ -564,13 +574,16 @@ class PaperPortfolio:
                             "symbol": sym,
                             "action": action_val,
                             "delta_qty": str(fill.filled_qty),
-                            "fill_price": str(fill.fill_price),
-                            "commission": str(fill.commission),
-                            "timestamp_utc": fill.timestamp_utc,
+                            "incremental_price": str(fill.fill_price),
+                            "cumulative_qty": str(ord_obj.filled_quantity),
+                            "cumulative_avg_price": str(ord_obj.filled_avg_price),
+                            "fee": str(fill.commission),
+                            "processed_at_utc": fill.timestamp_utc,
                             "fill_payload_json": json.dumps({
                                 "cumulative_qty": str(ord_obj.filled_quantity),
                                 "cumulative_avg_price": str(ord_obj.filled_avg_price),
                             }),
+                            "order_intent": oi_payload,
                             "portfolio": {
                                 "initial_cash": str(self.initial_cash),
                                 "cash": str(self.cash),
@@ -585,7 +598,6 @@ class PaperPortfolio:
                     )
                     if res and res.get("duplicate"):
                         raise _DuplicateFillNoOp()
-                    self._persist_order_intent_db(ord_obj, ord_obj.client_order_id)
                     self._processed_fill_ids.add(fill_uid)
                     return True
                 with self.ledger.begin_immediate() as conn:
@@ -666,17 +678,42 @@ class PaperPortfolio:
         if not self.ledger:
             return {"verified": True, "replayed_fills": 0, "cash_delta": 0.0, "position_mismatches": []}
         if getattr(self.ledger, "backend_type", "sqlite") == "convex" and self.ledger.convex is not None:
-            snap = self.ledger.convex.query("sukoon:getPortfolioSnapshot", {}) or {}
-            fills_raw = sorted(
-                snap.get("fills") or [],
-                key=lambda f: (str(f.get("processed_at_utc", "")), float(f.get("_creationTime", 0)), str(f.get("fill_uid", ""))),
-            )
-            rows = []
+            fills_raw: List[Dict[str, Any]] = []
+            cursor: Optional[str] = None
+            while True:
+                page = self.ledger.convex.query("sukoon:queryFillsPage", {"cursor": cursor, "limit": 200}) or {}
+                items = page.get("items") or []
+                fills_raw.extend(items)
+                if page.get("is_done", True) or not items:
+                    break
+                cursor = page.get("continue_cursor")
+            # Normalize canonical and legacy field names without fabricating missing values
+            normalized_fills = []
             for f in fills_raw:
+                inc_price = f.get("incremental_price") if f.get("incremental_price") is not None else f.get("fill_price")
+                fee_val = f.get("fee") if f.get("fee") is not None else f.get("commission")
+                ts_val = f.get("processed_at_utc") if f.get("processed_at_utc") is not None else f.get("timestamp_utc")
+                norm = {
+                    "fill_uid": f.get("fill_uid"),
+                    "order_id": f.get("order_id"),
+                    "symbol": f.get("symbol"),
+                    "action": f.get("action"),
+                    "delta_qty": f.get("delta_qty"),
+                    "incremental_price": inc_price,
+                    "fee": fee_val,
+                    "processed_at_utc": ts_val,
+                    "_creationTime": f.get("_creationTime", 0),
+                }
                 for req_field in ("fill_uid", "order_id", "symbol", "action", "delta_qty", "incremental_price", "fee", "processed_at_utc"):
-                    if f.get(req_field) is None or str(f.get(req_field)).strip() == "":
+                    if norm.get(req_field) is None or str(norm.get(req_field)).strip() == "":
                         raise PersistenceError(f"Corrupt Convex fill_event missing required field '{req_field}'")
-                rows.append((
+                normalized_fills.append(norm)
+
+            normalized_fills.sort(
+                key=lambda f: (str(f["processed_at_utc"]), float(f.get("_creationTime", 0)), str(f["fill_uid"]))
+            )
+            rows = [
+                (
                     f["fill_uid"],
                     f["order_id"],
                     f["symbol"],
@@ -685,7 +722,9 @@ class PaperPortfolio:
                     f["incremental_price"],
                     f["fee"],
                     f["processed_at_utc"],
-                ))
+                )
+                for f in normalized_fills
+            ]
         else:
             conn = self.ledger._get_connection()
             try:

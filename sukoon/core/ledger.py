@@ -1106,20 +1106,24 @@ class EventLedger:
             conn.close()
         return result
 
-    def get_events(
+    def get_events_page(
         self,
         event_type: Optional[str] = None,
         environment: Optional[str] = None,
         limit: int = 100,
-        offset: int = 0
-    ) -> List[EventEnvelope]:
+        after_sequence_id: int = 0,
+    ) -> Dict[str, Any]:
+        """Cursor-paginated event reader consistent across Convex and SQLite."""
+        if after_sequence_id < 0 or limit <= 0 or limit > 200:
+            raise ValueError("Invalid pagination bounds: after_sequence_id >= 0 and 1 <= limit <= 200 required.")
         if self.backend_type == "convex" and self.convex is not None:
-            args: Dict[str, Any] = {"limit": limit, "offset": offset}
+            args: Dict[str, Any] = {"limit": limit, "after_sequence_id": after_sequence_id}
             if event_type:
                 args["event_type"] = event_type
             if environment:
                 args["environment"] = environment.upper()
-            rows = self.convex.query("sukoon:queryEvents", args) or []
+            page = self.convex.query("sukoon:queryEventsPage", args) or {}
+            rows = page.get("items") or []
             envelopes: List[EventEnvelope] = []
             for r in rows:
                 rec_utc = r.get("recorded_at_utc", r["occurred_at_utc"])
@@ -1137,7 +1141,66 @@ class EventLedger:
                         payload=json.loads(r.get("payload_json", "{}")),
                     )
                 )
-            return envelopes
+            return {
+                "items": envelopes,
+                "next_cursor": int(page.get("next_cursor", after_sequence_id)),
+                "has_more": bool(page.get("has_more", False)),
+            }
+        # SQLite cursor pagination
+        query = "SELECT * FROM event_ledger WHERE sequence_id > ?"
+        params: List[Any] = [after_sequence_id]
+        if event_type:
+            query += " AND event_type = ?"
+            params.append(event_type)
+        if environment:
+            query += " AND environment = ?"
+            params.append(environment.upper())
+        query += " ORDER BY sequence_id ASC LIMIT ?"
+        params.append(limit + 1)
+        conn = self._get_connection()
+        rows = conn.execute(query, params).fetchall()
+        if self._shared_conn is None:
+            conn.close()
+        has_more = len(rows) > limit
+        page_rows = rows[:limit]
+        envelopes = [self._row_to_envelope(r) for r in page_rows]
+        next_cursor = int(page_rows[-1]["sequence_id"]) if page_rows else after_sequence_id
+        return {"items": envelopes, "next_cursor": next_cursor, "has_more": has_more}
+
+    def get_events(
+        self,
+        event_type: Optional[str] = None,
+        environment: Optional[str] = None,
+        limit: int = 100,
+        offset: int = 0
+    ) -> List[EventEnvelope]:
+        if self.backend_type == "convex" and self.convex is not None:
+            if offset < 0 or limit <= 0 or limit > 200:
+                raise ValueError("Invalid pagination bounds: offset >= 0 and 1 <= limit <= 200 required.")
+            # Use cursor-based queryEventsPage so large offsets never exceed bounded page sizes
+            collected: List[EventEnvelope] = []
+            cursor = 0
+            remaining_skip = offset
+            while len(collected) < limit:
+                page = self.get_events_page(
+                    event_type=event_type,
+                    environment=environment,
+                    limit=min(200, max(limit, 50)),
+                    after_sequence_id=cursor,
+                )
+                items = page["items"]
+                if remaining_skip > 0:
+                    if remaining_skip >= len(items):
+                        remaining_skip -= len(items)
+                    else:
+                        collected.extend(items[remaining_skip:])
+                        remaining_skip = 0
+                else:
+                    collected.extend(items)
+                if not page["has_more"] or not items:
+                    break
+                cursor = page["next_cursor"]
+            return collected[:limit]
         query = "SELECT * FROM event_ledger WHERE 1=1"
         params: List[Any] = []
         if event_type:
@@ -1158,8 +1221,8 @@ class EventLedger:
 
     def count(self) -> int:
         if self.backend_type == "convex" and self.convex is not None:
-            rows = self.convex.query("sukoon:queryEvents", {"limit": 10000, "offset": 0}) or []
-            return len(rows)
+            res = self.convex.query("sukoon:countEvents", {}) or {}
+            return int(res.get("count", 0))
         conn = self._get_connection()
         count = conn.execute("SELECT COUNT(*) FROM event_ledger").fetchone()[0]
         if self._shared_conn is None:
@@ -1262,15 +1325,34 @@ class EventLedger:
         """
         if self.backend_type == "convex" and self.convex is not None:
             import uuid
-            snap = self.convex.query("governance:verifyIntegritySnapshot", {}) or {}
-            events = snap.get("events", [])
             corrupted: List[str] = []
-            for row in events:
-                canonical = json.dumps(json.loads(row["payload_json"]), sort_keys=True)
-                recomputed = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-                if recomputed != row["payload_hash"]:
-                    corrupted.append(row["event_id"])
             domain_violations: List[str] = []
+            seen_event_ids: set[str] = set()
+            expected_seq = 1
+            total_events = 0
+            cursor = 0
+            while True:
+                page = self.convex.query("sukoon:queryEventsPage", {"limit": 200, "after_sequence_id": cursor}) or {}
+                page_rows = page.get("items") or []
+                for row in page_rows:
+                    total_events += 1
+                    seq = int(row.get("sequence_id", -1))
+                    if seq != expected_seq:
+                        domain_violations.append(f"SEQUENCE_GAP:{expected_seq}!={seq}")
+                    expected_seq = seq + 1
+                    eid = str(row.get("event_id", ""))
+                    if eid in seen_event_ids:
+                        domain_violations.append(f"DUPLICATE_EVENT_ID:{eid}")
+                    seen_event_ids.add(eid)
+                    canonical = json.dumps(json.loads(row["payload_json"]), sort_keys=True)
+                    recomputed = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+                    if recomputed != row["payload_hash"]:
+                        corrupted.append(eid)
+                if not page.get("has_more") or not page_rows:
+                    break
+                cursor = int(page.get("next_cursor", cursor))
+
+            snap = self.convex.query("governance:verifyIntegritySnapshot", {}) or {}
             dep_counts: Dict[str, int] = {}
             for d in snap.get("activeDeps", []):
                 sid = d["strategy_id"]
@@ -1292,9 +1374,10 @@ class EventLedger:
             verified_at = datetime.now(timezone.utc).isoformat()
             result = {
                 "intact": intact,
+                "is_partial": False,
                 "sqlite_integrity": "convex_ok",
                 "foreign_key_violations": 0,
-                "total_events": len(events),
+                "total_events": total_events,
                 "corrupted_event_ids": corrupted,
                 "domain_violations": domain_violations,
                 "verified_at_utc": verified_at,

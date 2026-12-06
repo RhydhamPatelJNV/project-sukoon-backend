@@ -1402,11 +1402,41 @@ class StrategyEvolutionManager:
                 # SQLite backend.
                 with self.ledger.begin_immediate() as conn:
                     if holdout_win.get("start_utc") and holdout_win.get("end_utc"):
-                        ch_row = conn.execute(
-                            "SELECT parameter_hash, strategy_version FROM consumed_holdouts WHERE holdout_key = ?",
-                            (holdout_key,),
-                        ).fetchone()
-                        if ch_row is not None:
+                        new_start = str(holdout_win["start_utc"])
+                        new_end = str(holdout_win["end_utc"])
+                        ch_rows = conn.execute(
+                            "SELECT holdout_key, parameter_hash, strategy_version FROM consumed_holdouts WHERE strategy_id = ?",
+                            (strategy_id,),
+                        ).fetchall()
+                        overlap_found = False
+                        for r in ch_rows:
+                            rk = str(r[0])
+                            if rk == holdout_key:
+                                overlap_found = True
+                                break
+                            # Parse "<strategy_id>:<start_utc>:<end_utc>" and detect any overlapping date interval
+                            prefix = f"{strategy_id}:"
+                            if rk.startswith(prefix):
+                                rest = rk[len(prefix):]
+                                parts = rest.split(":", 1)
+                                # Handle ISO timestamps containing ":" by splitting on the known boundary "Z:" or "+00:00:"
+                                sep_idx = rest.find("Z:")
+                                if sep_idx != -1:
+                                    ex_start = rest[: sep_idx + 1]
+                                    ex_end = rest[sep_idx + 2 :]
+                                else:
+                                    plus_idx = rest.find("+00:00:")
+                                    if plus_idx != -1:
+                                        ex_start = rest[: plus_idx + 6]
+                                        ex_end = rest[plus_idx + 7 :]
+                                    elif len(parts) == 2:
+                                        ex_start, ex_end = parts
+                                    else:
+                                        ex_start, ex_end = "", ""
+                                if ex_start and ex_end and ex_start <= new_end and new_start <= ex_end:
+                                    overlap_found = True
+                                    break
+                        if overlap_found:
                             failed_gates.append("HOLDOUT_ALREADY_CONSUMED")
                             qualified = False
                             decision = "FAIL"

@@ -52,8 +52,17 @@ const rpcHandler = httpAction(async (ctx, request) => {
     return jsonResponse({ status: "error", errorMessage: "Unauthorized." }, 401, requestId);
   }
 
+  const contentLenRaw = request.headers.get("content-length");
+  if (contentLenRaw) {
+    const contentLen = Number(contentLenRaw);
+    if (Number.isFinite(contentLen) && contentLen > MAX_BODY_BYTES) {
+      return jsonResponse({ status: "error", errorMessage: "Request payload too large." }, 413, requestId);
+    }
+  }
+
   const rawText = await request.text();
-  if (rawText.length > MAX_BODY_BYTES) {
+  const encodedBytes = new TextEncoder().encode(rawText).byteLength;
+  if (encodedBytes > MAX_BODY_BYTES) {
     return jsonResponse({ status: "error", errorMessage: "Request payload too large." }, 413, requestId);
   }
 
@@ -89,6 +98,15 @@ const rpcHandler = httpAction(async (ctx, request) => {
         break;
       case "sukoon:queryEvents":
         value = await ctx.runQuery(internal.sukoon.queryEvents, args as any);
+        break;
+      case "sukoon:queryEventsPage":
+        value = await ctx.runQuery(internal.sukoon.queryEventsPage, args as any);
+        break;
+      case "sukoon:countEvents":
+        value = await ctx.runQuery(internal.sukoon.countEvents, {});
+        break;
+      case "sukoon:queryFillsPage":
+        value = await ctx.runQuery(internal.sukoon.queryFillsPage, args as any);
         break;
       case "sukoon:getSystemControlState":
         value = await ctx.runQuery(internal.sukoon.getSystemControlState, {});
@@ -183,11 +201,8 @@ const rpcHandler = httpAction(async (ctx, request) => {
 
     return jsonResponse({ status: "success", value }, 200, requestId);
   } catch (err: any) {
-    return jsonResponse(
-      { status: "error", errorMessage: err?.message ? String(err.message) : "Internal RPC failure." },
-      400,
-      requestId
-    );
+    console.error(JSON.stringify({ requestId, op, errorType: err?.name ? String(err.name) : "RpcError" }));
+    return jsonResponse({ status: "error", errorMessage: "RPC operation failed." }, 400, requestId);
   }
 });
 

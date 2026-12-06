@@ -47,7 +47,20 @@ class ConvexStore:
         if not self.site_url and self.convex_url.endswith(".convex.cloud"):
             self.site_url = self.convex_url[: -len(".convex.cloud")] + ".convex.site"
 
+        deploy_env = os.getenv("SUKOON_DEPLOY_ENV", "").strip().upper()
+        if not deploy_env and os.getenv("RENDER", "").lower() == "true":
+            deploy_env = "DEPLOYED_PAPER"
+        is_deployed = deploy_env in ("DEPLOYED_PAPER", "LIVE")
+
         self.use_gateway = bool(self.gateway_secret and self.site_url)
+        if is_deployed and not self.gateway_secret:
+            raise ConvexStorageError(
+                f"SUKOON_CONVEX_GATEWAY_SECRET must be configured in {deploy_env} mode (deploy-key runtime fallback is disabled)."
+            )
+        if is_deployed and not self.site_url:
+            raise ConvexStorageError(
+                f"CONVEX_SITE_URL (or valid *.convex.cloud CONVEX_URL) must be configured in {deploy_env} mode."
+            )
         target_url = self.site_url if self.use_gateway else self.convex_url
 
         if not target_url or not target_url.startswith("https://"):
@@ -57,7 +70,7 @@ class ConvexStore:
                 )
         if not self.use_gateway and not self.deploy_key:
             raise ConvexStorageError(
-                "SUKOON_CONVEX_GATEWAY_SECRET (preferred) or CONVEX_DEPLOY_KEY must be configured for durable Convex access."
+                "SUKOON_CONVEX_GATEWAY_SECRET (preferred) or CONVEX_DEPLOY_KEY (local dev only) must be configured for durable Convex access."
             )
         self._client = client or httpx.Client(timeout=self.timeout_seconds)
         self._owns_client = client is None

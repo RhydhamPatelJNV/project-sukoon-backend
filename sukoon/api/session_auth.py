@@ -168,6 +168,7 @@ def is_session_jti_revoked(jti: str, ledger: Any = None) -> bool:
     if not jti:
         return True
     if ledger is not None and getattr(ledger, "backend_type", "sqlite") == "convex" and getattr(ledger, "convex", None) is not None:
+        # Fail closed on Convex outage: never trust a session if revocation state cannot be verified
         return ledger.convex.is_session_revoked(jti)
     exp = _LOCAL_REVOKED_JTIS.get(jti)
     if exp is None:
@@ -176,8 +177,13 @@ def is_session_jti_revoked(jti: str, ledger: Any = None) -> bool:
 
 
 def _client_throttle_key(request: Request) -> str:
-    fwd = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-    ip = fwd or (request.client.host if request.client else "unknown")
+    trust_proxy = os.getenv("SUKOON_TRUST_PROXY_HEADERS", "").strip() == "1" or os.getenv("RENDER", "").lower() == "true"
+    ip = request.client.host if request.client else "unknown"
+    if trust_proxy:
+        # Use Render's edge-appended rightmost IP in X-Forwarded-For (ignore caller-spoofed leftmost values)
+        xff = [p.strip() for p in request.headers.get("X-Forwarded-For", "").split(",") if p.strip()]
+        if xff:
+            ip = xff[-1]
     return hashlib.sha256(ip.encode("utf-8")).hexdigest()[:24]
 
 

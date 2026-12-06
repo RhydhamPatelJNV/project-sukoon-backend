@@ -90,6 +90,17 @@ class _InMemoryConvexBackend:
                 "orders": list(self.tables["order_intents"]),
                 "portfolio": self.tables["portfolio_state"][0] if self.tables["portfolio_state"] else None,
             }
+        if path == "sukoon:queryFillsPage":
+            fills = list(self.tables["fill_events"])
+            return {"items": fills, "continue_cursor": None, "is_done": True}
+        if path == "sukoon:queryEventsPage":
+            after_seq = int(args.get("after_sequence_id", 0))
+            limit = int(args.get("limit", 100))
+            items = [e for e in self.tables["event_ledger"] if e["sequence_id"] > after_seq][:limit]
+            next_c = items[-1]["sequence_id"] if items else after_seq
+            return {"items": items, "next_cursor": next_c, "has_more": len(items) == limit and any(e["sequence_id"] > next_c for e in self.tables["event_ledger"])}
+        if path == "sukoon:countEvents":
+            return {"count": len(self.tables["event_ledger"])}
         raise ValueError(f"Unknown query {path}")
 
     def _handle_mutation(self, path: str, args: dict):
@@ -127,18 +138,29 @@ class _InMemoryConvexBackend:
         if path == "sukoon:applyFillTransactionally":
             if any(p["fill_uid"] == args["fill_uid"] for p in self.tables["processed_fills"]):
                 return {"duplicate": True}
-            self.tables["processed_fills"].append({"fill_uid": args["fill_uid"], "processed_at_utc": args["timestamp_utc"]})
+            ts_val = args.get("processed_at_utc") or args["timestamp_utc"]
+            price_val = args.get("incremental_price") or args["fill_price"]
+            fee_val = args.get("fee") or args["commission"]
+            self.tables["processed_fills"].append({"fill_uid": args["fill_uid"], "processed_at_utc": ts_val})
             self.tables["fill_events"].append({
                 "fill_uid": args["fill_uid"],
                 "order_id": args["order_id"],
                 "symbol": args["symbol"],
                 "action": args["action"],
                 "delta_qty": args["delta_qty"],
-                "fill_price": args["fill_price"],
-                "commission": args["commission"],
-                "timestamp_utc": args["timestamp_utc"],
+                "incremental_price": price_val,
+                "fee": fee_val,
+                "processed_at_utc": ts_val,
+                "fill_price": price_val,
+                "commission": fee_val,
+                "timestamp_utc": ts_val,
                 "payload_json": args["fill_payload_json"],
             })
+            if args.get("order_intent"):
+                oi_upd = args["order_intent"]
+                for oi in self.tables["order_intents"]:
+                    if oi["client_order_id"] == oi_upd["client_order_id"]:
+                        oi.update(oi_upd)
             self.tables["fifo_lots"] = [l for l in self.tables["fifo_lots"] if l["symbol"] != args["symbol"]] + list(args["lots_for_symbol"])
             self.tables["portfolio_state"] = [dict(args["portfolio"])]
             return {"duplicate": False}

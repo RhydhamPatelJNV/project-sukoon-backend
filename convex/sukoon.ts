@@ -82,6 +82,52 @@ export const appendEvent = internalMutation({
   },
 });
 
+export const countEvents = internalQuery({
+  args: {},
+  handler: async (ctx) => {
+    const latest = await ctx.db
+      .query("event_ledger")
+      .withIndex("by_sequence_id")
+      .order("desc")
+      .first();
+    return { count: latest ? latest.sequence_id : 0 };
+  },
+});
+
+export const queryEventsPage = internalQuery({
+  args: {
+    event_type: v.optional(v.string()),
+    environment: v.optional(v.string()),
+    limit: v.number(),
+    after_sequence_id: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
+    if (args.limit <= 0 || args.limit > 200) {
+      throw new Error("Invalid pagination bounds: 1 <= limit <= 200 required.");
+    }
+    const cursorSeq = args.after_sequence_id ?? 0;
+    if (cursorSeq < 0) {
+      throw new Error("Invalid cursor: after_sequence_id must be >= 0.");
+    }
+    const fetchBatch = Math.min(args.limit + 1, 201);
+    const rows = await ctx.db
+      .query("event_ledger")
+      .withIndex("by_sequence_id", (q) => q.gt("sequence_id", cursorSeq))
+      .order("asc")
+      .take(fetchBatch);
+
+    const hasMore = rows.length > args.limit;
+    const pageRows = hasMore ? rows.slice(0, args.limit) : rows;
+    const filtered = pageRows.filter((r) => {
+      if (args.event_type && r.event_type !== args.event_type) return false;
+      if (args.environment && r.environment !== args.environment.toUpperCase()) return false;
+      return true;
+    });
+    const nextCursor = pageRows.length > 0 ? pageRows[pageRows.length - 1].sequence_id : cursorSeq;
+    return { items: filtered, next_cursor: nextCursor, has_more: hasMore };
+  },
+});
+
 export const queryEvents = internalQuery({
   args: {
     event_type: v.optional(v.string()),
@@ -251,10 +297,23 @@ export const applyFillTransactionally = internalMutation({
     symbol: v.string(),
     action: v.string(),
     delta_qty: v.string(),
-    fill_price: v.string(),
-    commission: v.string(),
-    timestamp_utc: v.string(),
+    incremental_price: v.string(),
+    cumulative_qty: v.string(),
+    cumulative_avg_price: v.string(),
+    fee: v.string(),
+    processed_at_utc: v.string(),
     fill_payload_json: v.string(),
+    order_intent: v.optional(
+      v.object({
+        client_order_id: v.string(),
+        broker_order_id: v.optional(v.string()),
+        filled_quantity: v.string(),
+        filled_avg_price: v.string(),
+        lifecycle_state: v.string(),
+        payload_json: v.string(),
+        updated_at_utc: v.string(),
+      })
+    ),
     portfolio: v.object({
       initial_cash: v.string(),
       cash: v.string(),
@@ -286,7 +345,7 @@ export const applyFillTransactionally = internalMutation({
     }
     await ctx.db.insert("processed_fills", {
       fill_uid: args.fill_uid,
-      processed_at_utc: args.timestamp_utc,
+      processed_at_utc: args.processed_at_utc,
     });
     await ctx.db.insert("fill_events", {
       fill_uid: args.fill_uid,
@@ -294,17 +353,46 @@ export const applyFillTransactionally = internalMutation({
       symbol: args.symbol,
       action: args.action,
       delta_qty: args.delta_qty,
-      fill_price: args.fill_price,
-      commission: args.commission,
-      timestamp_utc: args.timestamp_utc,
+      incremental_price: args.incremental_price,
+      cumulative_qty: args.cumulative_qty,
+      cumulative_avg_price: args.cumulative_avg_price,
+      fee: args.fee,
+      processed_at_utc: args.processed_at_utc,
+      // Keep legacy fields populated symmetrically for any older reader
+      fill_price: args.incremental_price,
+      commission: args.fee,
+      timestamp_utc: args.processed_at_utc,
       payload_json: args.fill_payload_json,
     });
-    const existingLots = await ctx.db
-      .query("fifo_lots")
-      .withIndex("by_symbol", (q) => q.eq("symbol", args.symbol))
-      .take(500);
-    for (const l of existingLots) {
-      await ctx.db.delete(l._id);
+
+    // Atomically update order_intents within the same Convex mutation
+    if (args.order_intent) {
+      const oi = await ctx.db
+        .query("order_intents")
+        .withIndex("by_client_order_id", (q) => q.eq("client_order_id", args.order_intent!.client_order_id))
+        .first();
+      if (oi) {
+        await ctx.db.patch(oi._id, {
+          broker_order_id: args.order_intent.broker_order_id,
+          filled_quantity: args.order_intent.filled_quantity,
+          filled_avg_price: args.order_intent.filled_avg_price,
+          lifecycle_state: args.order_intent.lifecycle_state,
+          payload_json: args.order_intent.payload_json,
+          updated_at_utc: args.order_intent.updated_at_utc,
+        });
+      }
+    }
+
+    // Delete ALL existing lots for symbol without 500-row truncation
+    while (true) {
+      const batch = await ctx.db
+        .query("fifo_lots")
+        .withIndex("by_symbol", (q) => q.eq("symbol", args.symbol))
+        .take(200);
+      if (batch.length === 0) break;
+      for (const l of batch) {
+        await ctx.db.delete(l._id);
+      }
     }
     for (const l of args.lots_for_symbol) {
       await ctx.db.insert("fifo_lots", l);
@@ -319,6 +407,25 @@ export const applyFillTransactionally = internalMutation({
       await ctx.db.insert("portfolio_state", { account_key: "primary", ...args.portfolio });
     }
     return { duplicate: false };
+  },
+});
+
+export const queryFillsPage = internalQuery({
+  args: {
+    cursor: v.optional(v.union(v.string(), v.null())),
+    limit: v.number(),
+  },
+  handler: async (ctx, args) => {
+    const safeLimit = Math.min(Math.max(1, args.limit), 200);
+    const page = await ctx.db
+      .query("fill_events")
+      .order("asc")
+      .paginate({ numItems: safeLimit, cursor: args.cursor ?? null });
+    return {
+      items: page.page,
+      continue_cursor: page.continueCursor,
+      is_done: page.isDone,
+    };
   },
 });
 

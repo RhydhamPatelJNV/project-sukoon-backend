@@ -172,6 +172,7 @@ class TimeframeBarPipeline:
         expected_feed: Optional[str] = None,
         adjustment: str = "split",
         session: str = "regular",
+        require_full_coverage: bool = False,
     ) -> List[Dict[str, Any]]:
         """
         Returns validated, chronologically ordered, completed OHLCV candles for the requested timeframe.
@@ -238,6 +239,19 @@ class TimeframeBarPipeline:
             clean_native.append(b)
 
         result = aggregate_bars(clean_native, factor, timeframe) if factor > 1 else clean_native
+
+        if require_full_coverage and days >= 30:
+            if len(result) < 2:
+                raise RuntimeError(f"Insufficient history for {sym}: only {len(result)} bars returned for {days}d window")
+            first_dt = parse_bar_timestamp(result[0]["timestamp_utc"])
+            last_dt = parse_bar_timestamp(result[-1]["timestamp_utc"])
+            if first_dt and last_dt:
+                span_days = (last_dt - first_dt).total_seconds() / 86400.0
+                min_required_span = days * 0.50
+                if span_days < min_required_span:
+                    raise RuntimeError(
+                        f"Incomplete history coverage for {sym} ({timeframe}): span {span_days:.1f}d < required {min_required_span:.1f}d for {days}d request"
+                    )
 
         if len(self._cache) >= self._max_cache_entries:
             oldest_key = min(self._cache.keys(), key=lambda k: self._cache[k][0])

@@ -427,11 +427,17 @@ def operator_logout(request: Request, response: Response) -> Dict[str, Any]:
                         status_code=status.HTTP_403_FORBIDDEN,
                         detail="CSRF token missing or invalid.",
                     )
-                revoke_session_jti(
-                    jti=str(payload.get("jti", "")),
-                    exp_epoch=int(payload.get("exp", 0)),
-                    ledger=ledger,
-                )
+                try:
+                    revoke_session_jti(
+                        jti=str(payload.get("jti", "")),
+                        exp_epoch=int(payload.get("exp", 0)),
+                        ledger=ledger,
+                    )
+                except Exception:
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail="Unable to persist session revocation; logout failed closed.",
+                    )
     clear_session_cookie(response, request, deploy_env)
     return {"authenticated": False}
 
@@ -1106,7 +1112,20 @@ def qualify_strategy_for_paper(strategy_id: str, _auth: str = Depends(require_op
     snapshots_by_sym: Dict[str, MarketDataSnapshot] = {}
     retrieved_now = datetime.now(timezone.utc)
     for sym in strat.universe:
-        bars = autonomous_trader.bar_pipeline.get_completed_bars(broker=broker, symbol=sym, timeframe=strat.timeframe, days=365)
+        try:
+            bars = autonomous_trader.bar_pipeline.get_completed_bars(
+                broker=broker,
+                symbol=sym,
+                timeframe=strat.timeframe,
+                days=365,
+                force_refresh=True,
+                require_full_coverage=True,
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Qualification blocked: {exc}",
+            )
         if not bars:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -1137,7 +1156,20 @@ def qualify_strategy_for_paper(strategy_id: str, _auth: str = Depends(require_op
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Qualification blocked: no independent benchmark symbol outside strategy universe.",
         )
-    bench_bars = autonomous_trader.bar_pipeline.get_completed_bars(broker=broker, symbol=bench_sym, timeframe=strat.timeframe, days=365)
+    try:
+        bench_bars = autonomous_trader.bar_pipeline.get_completed_bars(
+            broker=broker,
+            symbol=bench_sym,
+            timeframe=strat.timeframe,
+            days=365,
+            force_refresh=True,
+            require_full_coverage=True,
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Qualification blocked: benchmark fetch failed: {exc}",
+        )
     if not bench_bars:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,

@@ -68,9 +68,15 @@ export default defineSchema({
     symbol: v.string(),
     action: v.string(),
     delta_qty: v.string(),
-    fill_price: v.string(),
-    commission: v.string(),
-    timestamp_utc: v.string(),
+    incremental_price: v.optional(v.string()),
+    cumulative_qty: v.optional(v.string()),
+    cumulative_avg_price: v.optional(v.string()),
+    fee: v.optional(v.string()),
+    processed_at_utc: v.optional(v.string()),
+    // Legacy fields preserved for backwards-compatible reading of pre-migration rows
+    fill_price: v.optional(v.string()),
+    commission: v.optional(v.string()),
+    timestamp_utc: v.optional(v.string()),
     payload_json: v.string(),
   })
     .index("by_fill_uid", ["fill_uid"])

@@ -692,6 +692,7 @@ class BacktestEngine:
         cash = float(initial_capital)
         positions: Dict[str, float] = {sym: 0.0 for sym in universe}
         avg_cost: Dict[str, float] = {sym: 0.0 for sym in universe}
+        entry_fee: Dict[str, float] = {sym: 0.0 for sym in universe}
         prev_equity = float(initial_capital)
         trade_returns: List[float] = []
         periodic_returns: List[float] = []
@@ -701,7 +702,12 @@ class BacktestEngine:
             t_next = common_ts[i + 1]
             curr_eq = cash + sum(positions[s] * closes_map[s][i] for s in universe)
             for sym in universe:
-                next_open = float(by_sym_ts[sym][t_next]["open"])
+                next_bar = by_sym_ts[sym][t_next]
+                next_open = float(next_bar["open"])
+                next_vol = float(next_bar.get("volume", 0.0))
+                half_sp = next_open * 0.0005  # 10 bps total spread (5 bps half-spread)
+                bid_p = max(0.01, next_open - half_sp)
+                ask_p = next_open + half_sp
                 if positions[sym] == 0.0:
                     sig = StrategyContract.evaluate_entry(
                         fam, closes_map[sym], highs_map[sym], lows_map[sym], i, params,
@@ -717,36 +723,45 @@ class BacktestEngine:
                             max_position_pct=max_position_pct,
                             max_order_notional=max_order_notional,
                         )
-                        if qty > 0:
+                        if qty > 0 and next_vol > 0:
                             ord_obj = Order.create("bt", "1.0", sym, OrderAction.BUY, qty, OrderType.LIMIT, limit_price=round(next_open * 1.01, 4))
                             ord_obj.transition_to(OrderState.VALIDATED)
                             ord_obj.transition_to(OrderState.GUARDIAN_APPROVED)
                             ord_obj.transition_to(OrderState.SUBMITTED)
-                            fr = fill_sim.simulate_fill(ord_obj, next_open, next_open)
+                            fr = fill_sim.simulate_fill(ord_obj, bid_p, ask_p, bar_volume=next_vol)
                             if fr:
                                 cost = (fr.filled_qty * fr.fill_price) + fr.commission
                                 if cost <= cash:
                                     cash -= cost
                                     positions[sym] = float(fr.filled_qty)
                                     avg_cost[sym] = fr.fill_price
+                                    entry_fee[sym] = float(fr.commission)
                 else:
                     sig = StrategyContract.evaluate_exit(
                         fam, closes_map[sym][i], avg_cost[sym], params,
                         femas_map[sym][i], semas_map[sym][i], rsis_map[sym][i],
                     )
-                    if sig.action == "SELL":
+                    if sig.action == "SELL" and next_vol > 0:
                         ord_obj = Order.create("bt", "1.0", sym, OrderAction.SELL, positions[sym], OrderType.LIMIT, limit_price=round(next_open * 0.99, 4))
                         ord_obj.transition_to(OrderState.VALIDATED)
                         ord_obj.transition_to(OrderState.GUARDIAN_APPROVED)
                         ord_obj.transition_to(OrderState.SUBMITTED)
-                        fr = fill_sim.simulate_fill(ord_obj, next_open, next_open)
+                        fr = fill_sim.simulate_fill(ord_obj, bid_p, ask_p, bar_volume=next_vol)
                         if fr:
-                            proceeds = (fr.filled_qty * fr.fill_price) - fr.commission
+                            exited_qty = float(fr.filled_qty)
+                            proceeds = (exited_qty * fr.fill_price) - fr.commission
                             cash += proceeds
-                            ret = (fr.fill_price - avg_cost[sym]) / avg_cost[sym] if avg_cost[sym] > 0 else 0.0
+                            alloc_entry_fee = entry_fee[sym] * (exited_qty / positions[sym]) if positions[sym] > 0 else 0.0
+                            entry_notional = exited_qty * avg_cost[sym]
+                            net_pnl = exited_qty * (fr.fill_price - avg_cost[sym]) - alloc_entry_fee - float(fr.commission)
+                            ret = (net_pnl / entry_notional) if entry_notional > 0 else 0.0
                             trade_returns.append(round(ret, 6))
-                            positions[sym] = 0.0
-                            avg_cost[sym] = 0.0
+                            positions[sym] = max(0.0, positions[sym] - exited_qty)
+                            entry_fee[sym] = max(0.0, entry_fee[sym] - alloc_entry_fee)
+                            if positions[sym] <= 1e-9:
+                                positions[sym] = 0.0
+                                avg_cost[sym] = 0.0
+                                entry_fee[sym] = 0.0
 
             end_eq = cash + sum(positions[s] * closes_map[s][i + 1] for s in universe)
             per_ret = ((end_eq - prev_equity) / prev_equity) if prev_equity > 0 else 0.0
