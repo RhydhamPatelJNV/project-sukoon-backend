@@ -1122,17 +1122,18 @@ class EventLedger:
             rows = self.convex.query("sukoon:queryEvents", args) or []
             envelopes: List[EventEnvelope] = []
             for r in rows:
+                rec_utc = r.get("recorded_at_utc", r["occurred_at_utc"])
                 envelopes.append(
                     EventEnvelope(
                         event_id=r["event_id"],
                         event_type=EventType(r["event_type"]),
                         schema_version=int(r.get("schema_version", 1)),
                         occurred_at_utc=r["occurred_at_utc"],
-                        received_at_utc=r.get("recorded_at_utc", r["occurred_at_utc"]),
+                        received_at_utc=rec_utc,
+                        processed_at_utc=rec_utc,
                         source=r["source"],
                         environment=str(r.get("environment", "")),
                         correlation_id=r["correlation_id"],
-                        payload_hash=r["payload_hash"],
                         payload=json.loads(r.get("payload_json", "{}")),
                     )
                 )
