@@ -259,21 +259,70 @@ class ValidationEngine:
             )
 
         effective_trials = trials_count
-        if trial_correlation_matrix is not None and len(trial_correlation_matrix) > 1:
-            mat = np.array(trial_correlation_matrix, dtype=np.float64)
-            if mat.ndim == 2 and mat.shape[0] == mat.shape[1] and np.all(np.isfinite(mat)):
-                eigs = np.maximum(0.0, np.linalg.eigvalsh(mat))
-                denom_eigs = float(np.sum(eigs ** 2))
-                if denom_eigs > 1e-12:
-                    n_eff = (float(np.sum(eigs)) ** 2) / denom_eigs
-                    effective_trials = max(1, min(trials_count, int(round(n_eff))))
+        if trial_correlation_matrix is not None:
+            def _invalid_corr(msg: str) -> DeflatedSharpeResult:
+                return DeflatedSharpeResult(
+                    observed_sharpe=round(observed_sharpe, 4),
+                    deflated_sharpe_p_value=0.0,
+                    haircut_sharpe=0.0,
+                    trials_tested=trials_count,
+                    is_statistically_significant=False,
+                    effective_sample_length=effective_n,
+                    dependence_estimator=dependence_estimator,
+                    dependence_approximation_note=dependence_note,
+                    status="INSUFFICIENT_EVIDENCE",
+                    reason=msg,
+                )
+
+            try:
+                mat = np.asarray(trial_correlation_matrix, dtype=np.float64)
+            except (TypeError, ValueError):
+                return _invalid_corr("Invalid trial_correlation_matrix: non-numeric entries")
+            if mat.ndim != 2 or mat.shape[0] < 1 or mat.shape[0] != mat.shape[1]:
+                return _invalid_corr("Invalid trial_correlation_matrix: must be a non-empty square matrix")
+            if mat.shape[0] > trials_count:
+                return _invalid_corr(
+                    f"Invalid trial_correlation_matrix: dimension {mat.shape[0]} exceeds trials_count={trials_count}"
+                )
+            if not np.all(np.isfinite(mat)):
+                return _invalid_corr("Invalid trial_correlation_matrix: contains non-finite values")
+            if not np.all((mat >= -1.0 - 1e-12) & (mat <= 1.0 + 1e-12)):
+                return _invalid_corr("Invalid trial_correlation_matrix: entries outside [-1, 1]")
+            if not np.allclose(mat, mat.T, atol=1e-8):
+                return _invalid_corr("Invalid trial_correlation_matrix: matrix is not symmetric within 1e-8")
+            if not np.allclose(np.diag(mat), 1.0, atol=1e-8):
+                return _invalid_corr("Invalid trial_correlation_matrix: diagonal entries must equal 1 within 1e-8")
+            eigs_raw = np.linalg.eigvalsh(0.5 * (mat + mat.T))
+            if float(np.min(eigs_raw)) < -1e-8:
+                return _invalid_corr(
+                    f"Invalid trial_correlation_matrix: not positive semidefinite (min_eig={float(np.min(eigs_raw)):.3e})"
+                )
+            eigs = np.maximum(0.0, eigs_raw)
+            denom_eigs = float(np.sum(eigs ** 2))
+            if denom_eigs <= 1e-12:
+                return _invalid_corr("Invalid trial_correlation_matrix: degenerate eigenvalue spectrum")
+            n_eff = (float(np.sum(eigs)) ** 2) / denom_eigs
+            effective_trials = max(1, min(trials_count, int(round(n_eff))))
 
         # Convert annualized Sharpe to per-period Sharpe
         periodic_sr = observed_sharpe / math.sqrt(annualization_factor) if annualized else observed_sharpe
 
         # Standard error of per-period Sharpe estimator (non-excess kurtosis convention: normal=3.0)
         denom = 1.0 - skewness * periodic_sr + ((kurtosis - 1.0) / 4.0) * (periodic_sr ** 2)
-        sr_std = math.sqrt(max(denom, 1e-8) / max(effective_n - 1, 1))
+        if not math.isfinite(denom) or denom <= 0.0:
+            return DeflatedSharpeResult(
+                observed_sharpe=round(observed_sharpe, 4),
+                deflated_sharpe_p_value=0.0,
+                haircut_sharpe=0.0,
+                trials_tested=trials_count,
+                is_statistically_significant=False,
+                effective_sample_length=effective_n,
+                dependence_estimator=dependence_estimator,
+                dependence_approximation_note=dependence_note,
+                status="INSUFFICIENT_EVIDENCE",
+                reason=f"Invalid DSR variance denominator (d={denom})",
+            )
+        sr_std = math.sqrt(denom / max(effective_n - 1, 1))
 
         # Expected maximum per-period Sharpe under null hypothesis (Bailey & López de Prado 2014)
         euler_mascheroni = 0.5772156649

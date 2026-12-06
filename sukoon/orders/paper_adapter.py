@@ -1380,12 +1380,22 @@ class PaperPortfolio:
             "cash": round(self.cash, 2),
             "start_of_day_equity": round(self.start_of_day_equity, 2),
             "peak_equity": round(self.peak_equity, 2),
+            "realized_pnl": str(self.realized_pnl),
+            "total_fees": str(self.total_fees),
+            "net_realized_pnl": str(self.net_realized_pnl),
             "intraday_loss_pct": intraday_loss_pct,
             "trailing_drawdown_pct": trailing_drawdown_pct,
             "is_reconciled": is_reconciled,
             "reconciliation_age_seconds": round(reconcile_age, 2),
             "execution_mode": self.execution_mode,
         }
+
+    @property
+    def net_realized_pnl(self) -> Decimal:
+        """Gross realized FIFO P&L minus all entry and exit fees exactly once."""
+        return (Decimal(str(self.realized_pnl)) - Decimal(str(self.total_fees))).quantize(
+            Decimal("0.0001"), rounding=ROUND_HALF_UP
+        )
 
     def submit_order(
         self,
@@ -1604,7 +1614,7 @@ class PaperPortfolio:
             self.cash = float((Decimal(str(self.cash)) + proceeds).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
 
             remaining_sell = qty_d
-            realized_delta = -fee_d
+            realized_delta = Decimal("0")  # Gross FIFO spread; total_fees tracked separately and deducted once in net_realized_pnl
             new_lots = []
             for lot in (lots or []):
                 lot_qty = Decimal(str(lot.get("qty_dec", lot["qty"])))

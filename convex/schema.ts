@@ -106,6 +106,7 @@ export default defineSchema({
     last_verified_revision: v.optional(v.number()),
     last_verified_at_utc: v.optional(v.string()),
     recovery_blocked_reason: v.optional(v.string()),
+    last_daily_reset_date_et: v.optional(v.string()),
   }).index("by_account_key", ["account_key"]),
 
   fifo_lots: defineTable({

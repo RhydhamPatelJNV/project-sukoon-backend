@@ -987,6 +987,79 @@ class TestAuditedFixesComplete(unittest.TestCase):
             self.assertEqual(bad_dsr.status, "INSUFFICIENT_EVIDENCE")
             self.assertFalse(bad_dsr.is_statistically_significant)
 
+    def test_dsr_invalid_variance_and_correlation_matrix_fail_closed(self):
+        # 1. Invalid DSR variance denominator (d <= 0): e.g. large positive skewness * periodic_sr > 1 with kurtosis = 1
+        bad_var = ValidationEngine.calculate_deflated_sharpe(
+            observed_sharpe=3.0,
+            trials_count=5,
+            sample_length=60,
+            skewness=10.0,
+            kurtosis=1.0,
+            annualized=False,
+        )
+        self.assertEqual(bad_var.status, "INSUFFICIENT_EVIDENCE")
+        self.assertFalse(bad_var.is_statistically_significant)
+        self.assertIn("variance denominator", bad_var.reason)
+
+        # 2. Invalid trial_correlation_matrix cases must all return INSUFFICIENT_EVIDENCE (never revert to raw trials_count)
+        bad_matrices = [
+            [[1.0, 0.5], [0.2, 1.0]],                   # asymmetric
+            [[1.0, 1.5], [1.5, 1.0]],                   # out-of-range > 1
+            [[0.9, 0.2], [0.2, 1.0]],                   # non-unit diagonal
+            [[1.0, float("nan")], [float("nan"), 1.0]], # non-finite
+            [[1.0, 0.9, 0.9], [0.9, 1.0, -0.9], [0.9, -0.9, 1.0]],  # indefinite (min eig < 0)
+            [[1.0, 0.0]],                               # non-square / wrong shape
+        ]
+        for mat in bad_matrices:
+            res = ValidationEngine.calculate_deflated_sharpe(
+                observed_sharpe=2.0,
+                trials_count=len(mat),
+                sample_length=100,
+                trial_correlation_matrix=mat,
+            )
+            self.assertEqual(res.status, "INSUFFICIENT_EVIDENCE")
+            self.assertFalse(res.is_statistically_significant)
+
+        # Valid PSD correlation matrix succeeds
+        valid_mat = [[1.0, 0.5], [0.5, 1.0]]
+        ok_res = ValidationEngine.calculate_deflated_sharpe(
+            observed_sharpe=2.0,
+            trials_count=2,
+            sample_length=100,
+            trial_correlation_matrix=valid_mat,
+        )
+        self.assertEqual(ok_res.status, "EVALUATED")
+
+    def test_python_gross_realized_pnl_and_fee_reconciliation(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ledger = EventLedger(db_path=os.path.join(tmpdir, "fees.db"))
+            port = PaperPortfolio(initial_cash=10_000.0, persistence_path=None, offline_mode=True, ledger=ledger)
+
+            # Buy 2 @ 100 (entry fee 1.25) + Buy 3 @ 105 (entry fee 0.75) => cash = 9483, fees = 2.00
+            port._update_position(
+                MagicMock(symbol="AAPL", action=OrderAction.BUY, filled_qty=2, fill_price=100.0, commission=1.25, timestamp_utc="2026-01-01T00:00:00Z", order_id="o1")
+            )
+            port._update_position(
+                MagicMock(symbol="AAPL", action=OrderAction.BUY, filled_qty=3, fill_price=105.0, commission=0.75, timestamp_utc="2026-01-01T00:01:00Z", order_id="o2")
+            )
+            # Partial sell 3 @ 110 (exit fee 1.00) => gross = +25, fees = 3.00, net = 22.00
+            port._update_position(
+                MagicMock(symbol="AAPL", action=OrderAction.SELL, filled_qty=3, fill_price=110.0, commission=1.00, timestamp_utc="2026-01-02T00:00:00Z", order_id="o3")
+            )
+            self.assertEqual(port.realized_pnl, Decimal("25.0000"))
+            self.assertEqual(port.total_fees, Decimal("3.0000"))
+            self.assertEqual(port.net_realized_pnl, Decimal("22.0000"))
+
+            # Final sell 2 @ 112 (exit fee 0.50) => gross = 39.00, fees = 3.50, net = 35.50, cash = 10035.50
+            port._update_position(
+                MagicMock(symbol="AAPL", action=OrderAction.SELL, filled_qty=2, fill_price=112.0, commission=0.50, timestamp_utc="2026-01-02T00:01:00Z", order_id="o4")
+            )
+            self.assertEqual(port.realized_pnl, Decimal("39.0000"))
+            self.assertEqual(port.total_fees, Decimal("3.5000"))
+            self.assertEqual(port.net_realized_pnl, Decimal("35.5000"))
+            self.assertAlmostEqual(port.cash, 10035.50, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

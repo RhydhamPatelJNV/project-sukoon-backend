@@ -592,6 +592,25 @@ export const applyFillTransactionally = internalMutation({
     const cashBefore = psUninitialized ? initCashFixed : parseFixed12(ps!.cash);
     const feesBefore = psUninitialized ? 0n : parseFixed12(ps!.total_fees);
     const realizedBefore = psUninitialized ? 0n : parseFixed12(ps!.realized_pnl);
+    const sodBefore = psUninitialized ? parseFixed12(args.portfolio.start_of_day_equity) : parseFixed12(ps!.start_of_day_equity);
+    const peakBefore = psUninitialized ? parseFixed12(args.portfolio.peak_equity) : parseFixed12(ps!.peak_equity);
+    const callerSod = parseFixed12(args.portfolio.start_of_day_equity);
+    const callerPeak = parseFixed12(args.portfolio.peak_equity);
+    if (callerSod <= 0n || callerPeak <= 0n) {
+      throw new Error("INVALID_FILL_OR_PORTFOLIO_AMOUNTS");
+    }
+    if (!psUninitialized) {
+      if (callerSod !== sodBefore) {
+        throw new Error(
+          `RISK_REFERENCE_EQUITY_TAMPERED: start_of_day_equity=${args.portfolio.start_of_day_equity} != authoritative=${formatFixed12(sodBefore)}`
+        );
+      }
+      if (callerPeak < peakBefore) {
+        throw new Error(
+          `RISK_REFERENCE_EQUITY_TAMPERED: peak_equity=${args.portfolio.peak_equity} < authoritative=${formatFixed12(peakBefore)}`
+        );
+      }
+    }
     if (initCashFixed !== initCashBefore) {
       throw new Error(
         `ACCOUNTING_INVARIANT_MISMATCH: initial_cash=${args.portfolio.initial_cash} != authoritative=${formatFixed12(initCashBefore)}`
@@ -635,9 +654,38 @@ export const applyFillTransactionally = internalMutation({
       );
     }
     const orderedQtyFixed = parseFixed12(existingOrderIntent.quantity);
+    const prevFilledFixed = parseFixed12(existingOrderIntent.filled_quantity);
+    if (cumQtyFixed <= prevFilledFixed) {
+      throw new Error(
+        `ORDER_INTENT_CUMULATIVE_REGRESSION: cumulative_qty=${args.cumulative_qty} <= persisted_filled_quantity=${existingOrderIntent.filled_quantity}`
+      );
+    }
     if (cumQtyFixed > orderedQtyFixed) {
       throw new Error(
         `ORDER_INTENT_OVERFILL: cumulative_qty=${args.cumulative_qty} > ordered_qty=${existingOrderIntent.quantity}`
+      );
+    }
+    const expectedDelta = cumQtyFixed - prevFilledFixed;
+    if (deltaFixed !== expectedDelta) {
+      throw new Error(
+        `ORDER_INTENT_DELTA_MISMATCH: delta_qty=${args.delta_qty} != expected_delta=${formatFixed12(expectedDelta)}`
+      );
+    }
+    // Validate cumulative-average-price notional against authoritative prior state:
+    // Q_after * avg_after ≈ Q_before * avg_before + delta_qty * incremental_price
+    // Tolerance: 0.0001 * Q_after (4-decimal-place broker price rounding precision).
+    const avgBeforeFixed = parseFixed12(existingOrderIntent.filled_avg_price);
+    const avgAfterFixed = parseFixed12(args.cumulative_avg_price);
+    if (avgAfterFixed <= 0n) {
+      throw new Error("INVALID_FILL_OR_PORTFOLIO_AMOUNTS");
+    }
+    const notionalLhs = cumQtyFixed * avgAfterFixed;
+    const notionalRhs = prevFilledFixed * avgBeforeFixed + deltaFixed * incPriceFixed;
+    const notionalDiff = notionalLhs >= notionalRhs ? notionalLhs - notionalRhs : notionalRhs - notionalLhs;
+    const notionalTol = cumQtyFixed * CURRENCY_ROUND4_UNIT + FIXED_SCALE;
+    if (notionalDiff > notionalTol) {
+      throw new Error(
+        `ORDER_INTENT_AVG_PRICE_NOTIONAL_MISMATCH: diff=${notionalDiff.toString()} > tol=${notionalTol.toString()}`
       );
     }
     validateOrderLifecycleTransition(
@@ -702,7 +750,7 @@ export const applyFillTransactionally = internalMutation({
       }
       const seenLotIds = new Set<string>();
       let totalConsumed = 0n;
-      let realizedDelta = -feeFixed;
+      let realizedDelta = 0n; // Gross realized FIFO spread; total_fees tracked separately and subtracted once in net P&L reporting
       for (let i = 0; i < fifoUpdates.length; i++) {
         const upd = fifoUpdates[i];
         const expectedCanonicalLot = canonicalLots[i];
@@ -990,6 +1038,53 @@ export const getPortfolioSnapshot = internalQuery({
       .withIndex("by_account_key", (q) => q.eq("account_key", "primary"))
       .first();
     return { portfolio };
+  },
+});
+
+export const resetDailyEquityBaseline = internalMutation({
+  args: {
+    trading_date_et: v.string(),
+    current_equity: v.string(),
+    reset_at_utc: v.string(),
+    operator: v.string(),
+  },
+  handler: async (ctx, args) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(args.trading_date_et)) {
+      throw new Error(`INVALID_TRADING_DATE_ET: ${args.trading_date_et}`);
+    }
+    const eqFixed = parseFixed12(args.current_equity);
+    if (eqFixed <= 0n) {
+      throw new Error(`INVALID_EQUITY_FOR_DAILY_RESET: ${args.current_equity}`);
+    }
+    const ps = await ctx.db
+      .query("portfolio_state")
+      .withIndex("by_account_key", (q) => q.eq("account_key", "primary"))
+      .first();
+    if (!ps) {
+      throw new Error("PORTFOLIO_STATE_MISSING_FOR_DAILY_RESET");
+    }
+    if (ps.last_daily_reset_date_et && args.trading_date_et <= ps.last_daily_reset_date_et) {
+      throw new Error(
+        `DAILY_RESET_ALREADY_APPLIED_OR_BACKWARD: requested=${args.trading_date_et} last=${ps.last_daily_reset_date_et}`
+      );
+    }
+    const prevPeak = parseFixed12(ps.peak_equity);
+    const nextPeak = eqFixed > prevPeak ? eqFixed : prevPeak;
+    const nextRev = (ps.state_revision ?? 0) + 1;
+    await ctx.db.patch(ps._id, {
+      start_of_day_equity: formatFixed12(eqFixed),
+      peak_equity: formatFixed12(nextPeak),
+      last_daily_reset_date_et: args.trading_date_et,
+      updated_at_utc: args.reset_at_utc,
+      state_revision: nextRev,
+    });
+    return {
+      ok: true,
+      trading_date_et: args.trading_date_et,
+      start_of_day_equity: formatFixed12(eqFixed),
+      peak_equity: formatFixed12(nextPeak),
+      state_revision: nextRev,
+    };
   },
 });
 

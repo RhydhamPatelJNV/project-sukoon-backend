@@ -303,6 +303,7 @@ describe("Convex Sukoon core & governance invariants", () => {
 
     const atomPayload = JSON.stringify({
       qualification_id: "q-ok-1",
+      attempt_id: "att-ok",
       strategy_id: "S_ATOM",
       strategy_version: "1.0",
       parameter_hash: "ph1",
@@ -1081,6 +1082,7 @@ describe("Convex Sukoon core & governance invariants", () => {
       evaluated_at_utc: "2026-01-02T00:03:00Z",
       payload_json: JSON.stringify({
         qualification_id: "qual-pass-1",
+        attempt_id: "att-pass-1",
         strategy_id: "S_GOV",
         strategy_version: "1.0",
         parameter_hash: "ph-gov",
@@ -1123,6 +1125,7 @@ describe("Convex Sukoon core & governance invariants", () => {
       evaluated_at_utc: "2026-01-03T00:01:00Z",
       payload_json: JSON.stringify({
         qualification_id: "qual-fail-2",
+        attempt_id: "att-fail-2",
         strategy_id: "S_GOV",
         strategy_version: "1.0",
         parameter_hash: "ph-gov",
@@ -1165,9 +1168,10 @@ describe("Convex Sukoon core & governance invariants", () => {
       reserved_at_utc: "2026-01-01T00:00:00Z",
     });
 
-    const validPayload = (qid: string) =>
+    const validPayload = (qid: string, attId: string) =>
       JSON.stringify({
         qualification_id: qid,
+        attempt_id: attId,
         strategy_id: "S_STR",
         strategy_version: "1.0",
         parameter_hash: "ph-str",
@@ -1199,7 +1203,7 @@ describe("Convex Sukoon core & governance invariants", () => {
         backtest_config_hash: "cfg-str",
         code_version: "code-str",
         decision: "PASS",
-        payload_json: validPayload(qid),
+        payload_json: validPayload(qid, `att-str-${i}`),
         evaluated_at_utc: `2026-01-01T00:0${i + 1}:00Z`,
         holdout_key: "hk-strict-1",
         ...overrides,
@@ -1231,6 +1235,57 @@ describe("Convex Sukoon core & governance invariants", () => {
     expect(missPayloadRes.holdout_conflict).toBe(true);
     expect(missPayloadRes.reason).toBe("HOLDOUT_PAYLOAD_IDENTITY_MISMATCH");
 
+    // Payload missing attempt_id or mismatched attempt_id must fail atomically & leave lock RESERVED
+    const missAttemptPayloadRes = await t.mutation(internal.governance.saveQualificationAndConsumeHoldout, {
+      qualification_id: "q-miss-payload-att",
+      attempt_id: "att-str-miss-att",
+      strategy_id: "S_STR",
+      strategy_version: "1.0",
+      parameter_hash: "ph-str",
+      experiment_id: "exp-str",
+      backtest_config_hash: "cfg-str",
+      code_version: "code-str",
+      dataset_manifest_id: "dm-str",
+      start_epoch_ms: 10_000,
+      end_epoch_ms: 20_000,
+      decision: "PASS",
+      payload_json: JSON.stringify({
+        qualification_id: "q-miss-payload-att",
+        strategy_id: "S_STR",
+        strategy_version: "1.0",
+        parameter_hash: "ph-str",
+        backtest_config_hash: "cfg-str",
+        code_version: "code-str",
+        dataset_manifest_id: "dm-str",
+      }),
+      evaluated_at_utc: "2026-01-01T00:09:30Z",
+      holdout_key: "hk-strict-1",
+      reservation_id: "res-str-1",
+    });
+    expect(missAttemptPayloadRes.holdout_conflict).toBe(true);
+    expect(missAttemptPayloadRes.reason).toBe("HOLDOUT_PAYLOAD_IDENTITY_MISMATCH");
+
+    const mismatchAttemptPayloadRes = await t.mutation(internal.governance.saveQualificationAndConsumeHoldout, {
+      qualification_id: "q-bad-payload-att",
+      attempt_id: "att-str-bad-att",
+      strategy_id: "S_STR",
+      strategy_version: "1.0",
+      parameter_hash: "ph-str",
+      experiment_id: "exp-str",
+      backtest_config_hash: "cfg-str",
+      code_version: "code-str",
+      dataset_manifest_id: "dm-str",
+      start_epoch_ms: 10_000,
+      end_epoch_ms: 20_000,
+      decision: "PASS",
+      payload_json: validPayload("q-bad-payload-att", "att-other"),
+      evaluated_at_utc: "2026-01-01T00:09:45Z",
+      holdout_key: "hk-strict-1",
+      reservation_id: "res-str-1",
+    });
+    expect(mismatchAttemptPayloadRes.holdout_conflict).toBe(true);
+    expect(mismatchAttemptPayloadRes.reason).toBe("HOLDOUT_PAYLOAD_IDENTITY_MISMATCH");
+
     // Lock is STILL RESERVED, so valid matching qualification succeeds
     const okRes = await t.mutation(internal.governance.saveQualificationAndConsumeHoldout, {
       qualification_id: "q-str-ok",
@@ -1245,7 +1300,7 @@ describe("Convex Sukoon core & governance invariants", () => {
       start_epoch_ms: 10_000,
       end_epoch_ms: 20_000,
       decision: "PASS",
-      payload_json: validPayload("q-str-ok"),
+      payload_json: validPayload("q-str-ok", "att-str-ok"),
       evaluated_at_utc: "2026-01-01T00:10:00Z",
       holdout_key: "hk-strict-1",
       reservation_id: "res-str-1",
@@ -1339,6 +1394,7 @@ describe("Convex Sukoon core & governance invariants", () => {
 
     const p1 = JSON.stringify({
       qualification_id: "q-seq-pass",
+      attempt_id: "att-seq-1",
       strategy_id: "S_SEQ",
       strategy_version: "1.0",
       parameter_hash: "ph-seq",
@@ -1369,6 +1425,7 @@ describe("Convex Sukoon core & governance invariants", () => {
     // Second attempt hits holdout conflict (already consumed): must persist FAIL attempt!
     const p2 = JSON.stringify({
       qualification_id: "q-seq-conflict",
+      attempt_id: "att-seq-2",
       strategy_id: "S_SEQ",
       strategy_version: "1.0",
       parameter_hash: "ph-seq",
@@ -1717,5 +1774,311 @@ describe("Convex Sukoon core & governance invariants", () => {
     expect(lotsRemaining.items).toHaveLength(1);
     expect(lotsRemaining.items[0].lot_id).toBe("lot-2");
     expect(lotsRemaining.items[0].remaining_qty).toBe("3");
+  });
+
+  it("binds fill deltas, weighted-average notional, risk-reference equity, and gross realized P&L + fee convention", async () => {
+    const t = convexTest(schema, modules);
+    await t.mutation(internal.sukoon.upsertOrderIntent, {
+      intent_id: "o-part",
+      client_order_id: "coid-o-part",
+      idempotency_key: "idem-o-part",
+      broker_order_id: "o-part",
+      strategy_id: "S1",
+      symbol: "AAPL",
+      action: "BUY",
+      quantity: "5",
+      filled_quantity: "0",
+      filled_avg_price: "0",
+      order_type: "LIMIT",
+      limit_price: "105",
+      environment: "PAPER",
+      lifecycle_state: "SUBMITTED",
+      payload_json: "{}",
+      created_at_utc: "2026-01-01T00:00:00Z",
+      updated_at_utc: "2026-01-01T00:00:00Z",
+    });
+    await t.mutation(internal.sukoon.upsertOrderIntent, {
+      intent_id: "o-sell-part",
+      client_order_id: "coid-o-sell-part",
+      idempotency_key: "idem-o-sell-part",
+      broker_order_id: "o-sell-part",
+      strategy_id: "S1",
+      symbol: "AAPL",
+      action: "SELL",
+      quantity: "5",
+      filled_quantity: "0",
+      filled_avg_price: "0",
+      order_type: "LIMIT",
+      limit_price: "110",
+      environment: "PAPER",
+      lifecycle_state: "SUBMITTED",
+      payload_json: "{}",
+      created_at_utc: "2026-01-02T00:00:00Z",
+      updated_at_utc: "2026-01-02T00:00:00Z",
+    });
+
+    // 1. Initial partial BUY: 2 shares @ 100 with entry fee 1.25 => cash = 10000 - 200 - 1.25 = 9798.75
+    await t.mutation(internal.sukoon.applyFillTransactionally, {
+      fill_uid: "fp-1",
+      order_id: "o-part",
+      symbol: "AAPL",
+      action: "BUY",
+      delta_qty: "2",
+      incremental_price: "100",
+      cumulative_qty: "2",
+      cumulative_avg_price: "100",
+      fee: "1.25",
+      processed_at_utc: "2026-01-01T00:00:00Z",
+      fill_payload_json: "{}",
+      expected_state_revision: 2,
+      order_intent: {
+        client_order_id: "coid-o-part",
+        broker_order_id: "o-part",
+        filled_quantity: "2",
+        filled_avg_price: "100",
+        lifecycle_state: "PARTIALLY_FILLED",
+        payload_json: "{}",
+        updated_at_utc: "2026-01-01T00:01:00Z",
+      },
+      portfolio: {
+        initial_cash: "10000",
+        cash: "9798.75",
+        start_of_day_equity: "10000",
+        peak_equity: "10000",
+        realized_pnl: "0",
+        total_fees: "1.25",
+        updated_at_utc: "2026-01-01T00:01:00Z",
+      },
+      fifo_inserts: [
+        { lot_id: "lot-p1", symbol: "AAPL", remaining_qty: "2", unit_cost: "100", acquired_at_utc: "2026-01-01T00:01:00Z", order_id: "o-part" },
+      ],
+      fifo_updates: [],
+    });
+
+    // 2. Under-counted delta (cum=5, expected_delta=3, supplied delta=2), over-counted delta (supplied=4),
+    // cumulative regression (cum=1), and weighted-average mismatch (avg=120 instead of (2*100+3*105)/5=103) all fail atomically
+    for (const [fuid, dQty, cQty, cAvg, errRe] of [
+      ["fp-under", "2", "5", "103", /ORDER_INTENT_DELTA_MISMATCH/],
+      ["fp-over", "4", "5", "103", /ORDER_INTENT_DELTA_MISMATCH/],
+      ["fp-regr", "1", "1", "100", /ORDER_INTENT_CUMULATIVE_REGRESSION/],
+      ["fp-wavg", "3", "5", "120", /ORDER_INTENT_AVG_PRICE_NOTIONAL_MISMATCH/],
+    ] as const) {
+      await expect(
+        t.mutation(internal.sukoon.applyFillTransactionally, {
+          fill_uid: fuid,
+          order_id: "o-part",
+          symbol: "AAPL",
+          action: "BUY",
+          delta_qty: dQty,
+          incremental_price: "105",
+          cumulative_qty: cQty,
+          cumulative_avg_price: cAvg,
+          fee: "0",
+          processed_at_utc: "2026-01-01T00:02:00Z",
+          fill_payload_json: "{}",
+          expected_state_revision: 3,
+          order_intent: {
+            client_order_id: "coid-o-part",
+            broker_order_id: "o-part",
+            filled_quantity: cQty,
+            filled_avg_price: cAvg,
+            lifecycle_state: cQty === "5" ? "FILLED" : "PARTIALLY_FILLED",
+            payload_json: "{}",
+            updated_at_utc: "2026-01-01T00:02:00Z",
+          },
+          portfolio: {
+            initial_cash: "10000",
+            cash: String(9798.75 - Number(dQty) * 105),
+            start_of_day_equity: "10000",
+            peak_equity: "10000",
+            realized_pnl: "0",
+            total_fees: "1.25",
+            updated_at_utc: "2026-01-01T00:02:00Z",
+          },
+          fifo_inserts: [
+            { lot_id: `lot-${fuid}`, symbol: "AAPL", remaining_qty: dQty, unit_cost: "105", acquired_at_utc: "2026-01-01T00:02:00Z", order_id: "o-part" },
+          ],
+          fifo_updates: [],
+        })
+      ).rejects.toThrow(errRe);
+    }
+
+    // 3. Tampering start_of_day_equity or lowering peak_equity on fill fails closed
+    for (const [fuid, sod, peak] of [
+      ["fp-tamper-sod", "9000", "10000"],
+      ["fp-tamper-peak", "10000", "9500"],
+    ] as const) {
+      await expect(
+        t.mutation(internal.sukoon.applyFillTransactionally, {
+          fill_uid: fuid,
+          order_id: "o-part",
+          symbol: "AAPL",
+          action: "BUY",
+          delta_qty: "3",
+          incremental_price: "105",
+          cumulative_qty: "5",
+          cumulative_avg_price: "103",
+          fee: "0",
+          processed_at_utc: "2026-01-01T00:02:00Z",
+          fill_payload_json: "{}",
+          expected_state_revision: 3,
+          order_intent: {
+            client_order_id: "coid-o-part",
+            broker_order_id: "o-part",
+            filled_quantity: "5",
+            filled_avg_price: "103",
+            lifecycle_state: "FILLED",
+            payload_json: "{}",
+            updated_at_utc: "2026-01-01T00:02:00Z",
+          },
+          portfolio: {
+            initial_cash: "10000",
+            cash: "9483.75",
+            start_of_day_equity: sod,
+            peak_equity: peak,
+            realized_pnl: "0",
+            total_fees: "1.25",
+            updated_at_utc: "2026-01-01T00:02:00Z",
+          },
+          fifo_inserts: [
+            { lot_id: `lot-${fuid}`, symbol: "AAPL", remaining_qty: "3", unit_cost: "105", acquired_at_utc: "2026-01-01T00:02:00Z", order_id: "o-part" },
+          ],
+          fifo_updates: [],
+        })
+      ).rejects.toThrow(/RISK_REFERENCE_EQUITY_TAMPERED/);
+    }
+
+    // 4. Valid completion BUY: 3 shares @ 105 (avg=103), entry fee 0.75 => cash = 9483, total_fees = 2.00
+    await t.mutation(internal.sukoon.applyFillTransactionally, {
+      fill_uid: "fp-2",
+      order_id: "o-part",
+      symbol: "AAPL",
+      action: "BUY",
+      delta_qty: "3",
+      incremental_price: "105",
+      cumulative_qty: "5",
+      cumulative_avg_price: "103",
+      fee: "0.75",
+      processed_at_utc: "2026-01-01T00:02:00Z",
+      fill_payload_json: "{}",
+      expected_state_revision: 3,
+      order_intent: {
+        client_order_id: "coid-o-part",
+        broker_order_id: "o-part",
+        filled_quantity: "5",
+        filled_avg_price: "103",
+        lifecycle_state: "FILLED",
+        payload_json: "{}",
+        updated_at_utc: "2026-01-01T00:02:00Z",
+      },
+      portfolio: {
+        initial_cash: "10000",
+        cash: "9483",
+        start_of_day_equity: "10000",
+        peak_equity: "10000",
+        realized_pnl: "0",
+        total_fees: "2",
+        updated_at_utc: "2026-01-01T00:02:00Z",
+      },
+      fifo_inserts: [
+        { lot_id: "lot-p2", symbol: "AAPL", remaining_qty: "3", unit_cost: "105", acquired_at_utc: "2026-01-01T00:02:00Z", order_id: "o-part" },
+      ],
+      fifo_updates: [],
+    });
+
+    // 5. Partial SELL: 3 shares @ 110 with exit fee 1.00 (2 from lot-p1@100 => +20, 1 from lot-p2@105 => +5, gross=+25)
+    // cash = 9483 + 330 - 1 = 9812; total_fees = 3; gross realized_pnl = 25
+    await t.mutation(internal.sukoon.applyFillTransactionally, {
+      fill_uid: "fp-s1",
+      order_id: "o-sell-part",
+      symbol: "AAPL",
+      action: "SELL",
+      delta_qty: "3",
+      incremental_price: "110",
+      cumulative_qty: "3",
+      cumulative_avg_price: "110",
+      fee: "1",
+      processed_at_utc: "2026-01-02T00:00:00Z",
+      fill_payload_json: "{}",
+      expected_state_revision: 4,
+      order_intent: {
+        client_order_id: "coid-o-sell-part",
+        broker_order_id: "o-sell-part",
+        filled_quantity: "3",
+        filled_avg_price: "110",
+        lifecycle_state: "PARTIALLY_FILLED",
+        payload_json: "{}",
+        updated_at_utc: "2026-01-02T00:00:00Z",
+      },
+      portfolio: {
+        initial_cash: "10000",
+        cash: "9812",
+        start_of_day_equity: "10000",
+        peak_equity: "10000",
+        realized_pnl: "25",
+        total_fees: "3",
+        updated_at_utc: "2026-01-02T00:00:00Z",
+      },
+      fifo_inserts: [],
+      fifo_updates: [
+        { lot_id: "lot-p1", consumed_qty: "2", expected_remaining_qty: "2" },
+        { lot_id: "lot-p2", consumed_qty: "1", expected_remaining_qty: "3" },
+      ],
+    });
+
+    // 6. Final SELL: 2 shares @ 112 with exit fee 0.50 (2 from lot-p2@105 => +14, gross=25+14=39)
+    // cash = 9812 + 224 - 0.50 = 10035.50; total_fees = 3.50; gross realized_pnl = 39; net = 39 - 3.50 = 35.50
+    await t.mutation(internal.sukoon.applyFillTransactionally, {
+      fill_uid: "fp-s2",
+      order_id: "o-sell-part",
+      symbol: "AAPL",
+      action: "SELL",
+      delta_qty: "2",
+      incremental_price: "112",
+      cumulative_qty: "5",
+      cumulative_avg_price: "110.8",
+      fee: "0.5",
+      processed_at_utc: "2026-01-02T00:01:00Z",
+      fill_payload_json: "{}",
+      expected_state_revision: 5,
+      order_intent: {
+        client_order_id: "coid-o-sell-part",
+        broker_order_id: "o-sell-part",
+        filled_quantity: "5",
+        filled_avg_price: "110.8",
+        lifecycle_state: "FILLED",
+        payload_json: "{}",
+        updated_at_utc: "2026-01-02T00:01:00Z",
+      },
+      portfolio: {
+        initial_cash: "10000",
+        cash: "10035.5",
+        start_of_day_equity: "10000",
+        peak_equity: "10035.5",
+        realized_pnl: "39",
+        total_fees: "3.5",
+        updated_at_utc: "2026-01-02T00:01:00Z",
+      },
+      fifo_inserts: [],
+      fifo_updates: [{ lot_id: "lot-p2", consumed_qty: "2", expected_remaining_qty: "2" }],
+    });
+
+    // 7. Explicit daily reset updates start_of_day_equity without lowering peak_equity, and blocks duplicate same-day reset
+    const rst = await t.mutation(internal.sukoon.resetDailyEquityBaseline, {
+      trading_date_et: "2026-01-03",
+      current_equity: "9950",
+      reset_at_utc: "2026-01-03T14:30:00Z",
+      operator: "cron",
+    });
+    expect(rst.start_of_day_equity).toBe("9950");
+    expect(rst.peak_equity).toBe("10035.5");
+    await expect(
+      t.mutation(internal.sukoon.resetDailyEquityBaseline, {
+        trading_date_et: "2026-01-03",
+        current_equity: "9950",
+        reset_at_utc: "2026-01-03T15:00:00Z",
+        operator: "cron",
+      })
+    ).rejects.toThrow(/DAILY_RESET_ALREADY_APPLIED_OR_BACKWARD/);
   });
 });

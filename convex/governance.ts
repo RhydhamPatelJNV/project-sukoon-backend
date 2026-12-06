@@ -404,7 +404,7 @@ export const saveQualificationAndConsumeHoldout = internalMutation({
             parsedPayload.backtest_config_hash === args.backtest_config_hash &&
             parsedPayload.code_version === args.code_version &&
             parsedPayload.dataset_manifest_id === args.dataset_manifest_id &&
-            (parsedPayload.attempt_id === undefined || parsedPayload.attempt_id === args.attempt_id);
+            parsedPayload.attempt_id === args.attempt_id;
           if (!payloadValid) {
             holdoutConflictReason = "HOLDOUT_PAYLOAD_IDENTITY_MISMATCH";
           } else if (lock.state !== "RESERVED") {
