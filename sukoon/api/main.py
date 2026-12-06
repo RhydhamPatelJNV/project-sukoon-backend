@@ -692,6 +692,27 @@ def recover_kill_switch(request: Request, _auth: str = Depends(require_operator_
         )
     return {"status": "KILL_SWITCH_RECOVERED", "message": msg, "readiness": readiness_payload}
 
+@app.post("/api/v1/system/reconcile-orphan")
+def reconcile_orphan_order(
+    payload: Dict[str, Any],
+    _auth: str = Depends(require_operator_auth),
+) -> Dict[str, Any]:
+    broker_order_id = str(payload.get("broker_order_id") or "").strip()
+    if not broker_order_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="broker_order_id is required")
+    expected_account_id = payload.get("expected_account_id")
+    try:
+        res = paper_portfolio.reconcile_broker_orphan(
+            broker_order_id=broker_order_id,
+            operator=_auth,
+            expected_account_id=str(expected_account_id) if expected_account_id else None,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    if not res.get("resolved"):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=res)
+    return res
+
 @app.post("/api/v1/system/pause")
 def pause_system(req: SystemPauseRequest, _auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
     gen = execution_control.request_pause(actor=req.authorized_by, reason=req.reason)

@@ -251,6 +251,26 @@ class EventLedger:
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_fifo_lots_symbol ON fifo_lots(symbol, acquired_at_utc);")
 
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS broker_orphan_reconciliations (
+                reconciliation_id TEXT PRIMARY KEY,
+                broker_order_id TEXT NOT NULL,
+                client_order_id TEXT,
+                symbol TEXT NOT NULL,
+                side TEXT NOT NULL,
+                requested_qty TEXT NOT NULL,
+                filled_qty TEXT NOT NULL,
+                filled_avg_price TEXT,
+                broker_status TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                source_response_hash TEXT NOT NULL,
+                resolution_status TEXT NOT NULL,
+                operator TEXT NOT NULL,
+                reconciled_at_utc TEXT NOT NULL
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_orphan_rec_broker_id ON broker_orphan_reconciliations(broker_order_id);")
+
         # Durable Processed Fills & Idempotency Keys (Version 2)
         conn.execute("""
             CREATE TABLE IF NOT EXISTS processed_fills (

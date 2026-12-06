@@ -203,6 +203,18 @@ const rpcHandler = httpAction(async (ctx, request) => {
       case "sukoon:savePortfolioState":
         value = await ctx.runMutation(internal.sukoon.savePortfolioState, args as any);
         break;
+      case "sukoon:resetDailyEquityBaseline":
+        value = await ctx.runMutation(internal.sukoon.resetDailyEquityBaseline, args as any);
+        break;
+      case "sukoon:updatePeakEquityFromMarkToMarket":
+        value = await ctx.runMutation(internal.sukoon.updatePeakEquityFromMarkToMarket, args as any);
+        break;
+      case "sukoon:recordBrokerOrphanReconciliation":
+        value = await ctx.runMutation(internal.sukoon.recordBrokerOrphanReconciliation, args as any);
+        break;
+      case "sukoon:listBrokerOrphanReconciliations":
+        value = await ctx.runQuery(internal.sukoon.listBrokerOrphanReconciliations, args as any);
+        break;
       case "sukoon:revokeSession":
         value = await ctx.runMutation(internal.sukoon.revokeSession, args as any);
         break;

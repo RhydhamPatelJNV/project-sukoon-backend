@@ -198,6 +198,11 @@ class AlpacaPaperBroker:
             return BrokerQueryResult(success=False, data=None, error_code="INVALID_ARG", error_message="Missing client_order_id")
         return self._checked_get(f"/v2/orders:by_client_order_id?client_order_id={client_order_id}", expect_type=dict)
 
+    def fetch_order_by_id_checked(self, broker_order_id: str) -> BrokerQueryResult:
+        if not broker_order_id:
+            return BrokerQueryResult(success=False, data=None, error_code="INVALID_ARG", error_message="Missing broker_order_id")
+        return self._checked_get(f"/v2/orders/{broker_order_id}", expect_type=dict)
+
     def get_account(self) -> Optional[Dict[str, Any]]:
         """Fetches live paper trading account balance directly from Alpaca."""
         res = self.fetch_account_checked()

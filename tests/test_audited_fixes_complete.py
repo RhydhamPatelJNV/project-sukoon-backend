@@ -1060,6 +1060,199 @@ class TestAuditedFixesComplete(unittest.TestCase):
             self.assertEqual(port.net_realized_pnl, Decimal("35.5000"))
             self.assertAlmostEqual(port.cash, 10035.50, places=4)
 
+    def test_dsr_complete_matrix_floating_n_eff_and_cscv_bounds(self):
+        # Attack case: trials_count=1000 with 1x1 identity matrix must fail closed
+        attack = ValidationEngine.calculate_deflated_sharpe(
+            observed_sharpe=2.0,
+            trials_count=1000,
+            sample_length=252,
+            trial_correlation_matrix=[[1.0]],
+        )
+        self.assertEqual(attack.status, "INSUFFICIENT_EVIDENCE")
+        self.assertFalse(attack.is_statistically_significant)
+
+        # Complete 4x4 identity matrix => effective_trials_count == 4.0
+        eye4 = [[1.0 if i == j else 0.0 for j in range(4)] for i in range(4)]
+        dsr_eye = ValidationEngine.calculate_deflated_sharpe(
+            observed_sharpe=2.2, trials_count=4, sample_length=252, trial_correlation_matrix=eye4
+        )
+        self.assertEqual(dsr_eye.status, "EVALUATED")
+        self.assertEqual(dsr_eye.effective_trials_count, 4.0)
+
+        # Complete 4x4 all-correlated matrix => effective_trials_count == 1.0
+        ones4 = [[1.0] * 4 for _ in range(4)]
+        dsr_ones = ValidationEngine.calculate_deflated_sharpe(
+            observed_sharpe=2.2, trials_count=4, sample_length=252, trial_correlation_matrix=ones4
+        )
+        self.assertEqual(dsr_ones.status, "EVALUATED")
+        self.assertEqual(dsr_ones.effective_trials_count, 1.0)
+
+        # Correlated 3x3 PSD matrix with fractional participation ratio (not rounded to integer)
+        corr3 = [[1.0, 0.5, 0.0], [0.5, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        dsr_frac = ValidationEngine.calculate_deflated_sharpe(
+            observed_sharpe=2.2, trials_count=3, sample_length=252, trial_correlation_matrix=corr3
+        )
+        self.assertEqual(dsr_frac.status, "EVALUATED")
+        self.assertGreater(dsr_frac.effective_trials_count, 2.0)
+        self.assertLess(dsr_frac.effective_trials_count, 3.0)
+
+        # CSCV/PBO bounds: invalid max_pbo, invalid n_splits/min_candidates, and > MAX_CSCV_COMBINATIONS (18 blocks)
+        valid_8 = {"A": [[0.01, 0.02]] * 8, "B": [[0.02, 0.01]] * 8}
+        for bad_pbo in [-0.1, 1.1, float("nan"), True]:
+            r = ValidationEngine.evaluate_cscv_pbo(valid_8, max_pbo=bad_pbo)  # type: ignore
+            self.assertEqual(r["status"], "INSUFFICIENT_EVIDENCE")
+            self.assertFalse(r["is_valid"])
+
+        for bad_splits in [6, 9, True]:
+            r = ValidationEngine.evaluate_cscv_pbo(valid_8, n_splits=bad_splits)  # type: ignore
+            self.assertEqual(r["status"], "INSUFFICIENT_EVIDENCE")
+            self.assertFalse(r["is_valid"])
+
+        mat_18 = {"A": [[0.01, 0.02]] * 18, "B": [[0.02, 0.01]] * 18}
+        r_18 = ValidationEngine.evaluate_cscv_pbo(mat_18)
+        self.assertEqual(r_18["status"], "INSUFFICIENT_EVIDENCE")
+        self.assertIn("exceeds maximum bound", r_18["reason"])
+        self.assertFalse(r_18["is_valid"])
+
+    def test_paper_order_history_distinct_fields_no_limit_fallback(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ledger = EventLedger(db_path=os.path.join(tmpdir, "hist.db"))
+            broker = MagicMock()
+            broker.is_configured = True
+            broker.get_orders.return_value = [
+                {"id": "o-acc", "client_order_id": "c-acc", "symbol": "AAPL", "side": "buy", "qty": "10", "filled_qty": "0", "limit_price": "150.00", "filled_avg_price": None, "status": "accepted", "submitted_at": "2026-01-01T10:00:00Z", "filled_at": None},
+                {"id": "o-part", "client_order_id": "c-part", "symbol": "AAPL", "side": "buy", "qty": "10", "filled_qty": "4", "limit_price": "150.00", "filled_avg_price": "149.50", "status": "partially_filled", "submitted_at": "2026-01-01T10:01:00Z", "filled_at": None},
+                {"id": "o-fill", "client_order_id": "c-fill", "symbol": "AAPL", "side": "sell", "qty": "4", "filled_qty": "4", "limit_price": "155.00", "filled_avg_price": "155.25", "status": "filled", "submitted_at": "2026-01-01T10:02:00Z", "filled_at": "2026-01-01T10:02:05Z"},
+                {"id": "o-canc", "client_order_id": "c-canc", "symbol": "AAPL", "side": "buy", "qty": "5", "filled_qty": "0", "limit_price": "148.00", "filled_avg_price": None, "status": "canceled", "submitted_at": "2026-01-01T10:03:00Z", "filled_at": None},
+                {"id": "o-exp", "client_order_id": "c-exp", "symbol": "AAPL", "side": "buy", "qty": "5", "filled_qty": "0", "limit_price": "147.00", "filled_avg_price": None, "status": "expired", "submitted_at": "2026-01-01T10:04:00Z", "filled_at": None},
+            ]
+            port = PaperPortfolio(initial_cash=100_000.0, persistence_path=None, offline_mode=True, ledger=ledger)
+            port.alpaca_broker = broker
+            hist = {item["order_id"]: item for item in port.get_order_history(limit=20)}
+
+            for zero_id in ("o-acc", "o-canc", "o-exp"):
+                self.assertEqual(hist[zero_id]["filled_quantity"], 0)
+                self.assertIsNone(hist[zero_id]["filled_avg_price"])
+                self.assertEqual(hist[zero_id]["filled_notional"], 0.0)
+                self.assertEqual(hist[zero_id]["total_notional"], 0.0)
+                self.assertGreater(hist[zero_id]["limit_price"], 0.0)
+
+            self.assertEqual(hist["o-part"]["requested_quantity"], 10)
+            self.assertEqual(hist["o-part"]["filled_quantity"], 4)
+            self.assertEqual(hist["o-part"]["filled_avg_price"], 149.50)
+            self.assertEqual(hist["o-part"]["filled_notional"], 598.00)
+
+            self.assertEqual(hist["o-fill"]["filled_avg_price"], 155.25)
+            self.assertEqual(hist["o-fill"]["filled_notional"], 621.00)
+
+    def test_incident_broker_orphan_reconciliation_and_audit_trail(self):
+        import tempfile
+        incident_id = "c275680c-b70a-4077-bf06-92cad3164d65"
+        incident_cid = "suk-5c7127f50e65869b75fee5d0"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ledger = EventLedger(db_path=os.path.join(tmpdir, "orphan.db"))
+            broker = MagicMock()
+            broker.is_configured = True
+            broker.is_paper_endpoint = True
+            broker.fetch_account_checked.return_value = MagicMock(
+                success=True, data={"id": "paper-acct-1", "is_paper": True, "cash": "100000"}
+            )
+            broker.fetch_positions_checked.return_value = MagicMock(success=True, data=[])
+            broker.fetch_order_by_client_id_checked.return_value = MagicMock(success=False, error_code="NOT_FOUND", data=None)
+
+            port = PaperPortfolio(initial_cash=100_000.0, persistence_path=None, offline_mode=False, ledger=ledger)
+            port.alpaca_broker = broker
+
+            # 1. Active open orphan blocks reconcile_with_broker and reconcile_broker_orphan
+            open_order = {"id": incident_id, "client_order_id": incident_cid, "symbol": "AAPL", "side": "buy", "qty": "1", "filled_qty": "0", "status": "new"}
+            broker.fetch_orders_checked.return_value = MagicMock(success=True, data=[open_order])
+            broker.fetch_order_by_id_checked.return_value = MagicMock(success=True, data=open_order)
+            rec_open = port.reconcile_with_broker()
+            self.assertFalse(rec_open.is_synchronized)
+            res_open = port.reconcile_broker_orphan(incident_id, operator="op-1")
+            self.assertFalse(res_open["resolved"])
+            self.assertEqual(res_open["resolution_status"], "ACTIVE_OPEN_BLOCKED")
+
+            # 2. Partially filled orphan requires fill import
+            part_order = {**open_order, "status": "canceled", "filled_qty": "1", "filled_avg_price": "190.0"}
+            broker.fetch_orders_checked.return_value = MagicMock(success=True, data=[part_order])
+            broker.fetch_order_by_id_checked.return_value = MagicMock(success=True, data=part_order)
+            self.assertFalse(port.reconcile_with_broker().is_synchronized)
+            res_part = port.reconcile_broker_orphan(incident_id, operator="op-1")
+            self.assertFalse(res_part["resolved"])
+            self.assertEqual(res_part["resolution_status"], "REQUIRES_FILL_IMPORT")
+
+            # 3. Wrong account identity and API timeout fail closed
+            with self.assertRaises(RuntimeError):
+                port.reconcile_broker_orphan(incident_id, operator="op-1", expected_account_id="different-acct")
+            broker.fetch_order_by_id_checked.return_value = MagicMock(success=False, error_code="TIMEOUT", error_message="timed out", data=None)
+            with self.assertRaises(RuntimeError):
+                port.reconcile_broker_orphan(incident_id, operator="op-1")
+
+            # 4. Canceled with 0 fills confirmed by fresh Alpaca read resolves auditable orphan without fake order_intents
+            canc_order = {**open_order, "status": "canceled", "filled_qty": "0"}
+            broker.fetch_orders_checked.return_value = MagicMock(success=True, data=[canc_order])
+            broker.fetch_order_by_id_checked.return_value = MagicMock(success=True, data=canc_order)
+            res_canc = port.reconcile_broker_orphan(incident_id, operator="op-1", expected_account_id="paper-acct-1")
+            self.assertTrue(res_canc["resolved"])
+            self.assertEqual(res_canc["resolution_status"], "TERMINAL_ZERO_FILL_RESOLVED")
+            # Duplicate call is idempotent
+            res_dup = port.reconcile_broker_orphan(incident_id, operator="op-1", expected_account_id="paper-acct-1")
+            self.assertTrue(res_dup["resolved"])
+            self.assertTrue(port.reconcile_with_broker().is_synchronized)
+
+            conn = ledger._get_connection()
+            try:
+                oi_cnt = conn.execute("SELECT COUNT(*) FROM order_intents WHERE broker_order_id = ?", (incident_id,)).fetchone()[0]
+                orp_cnt = conn.execute("SELECT COUNT(*) FROM broker_orphan_reconciliations WHERE broker_order_id = ?", (incident_id,)).fetchone()[0]
+            finally:
+                if ledger._shared_conn is None:
+                    conn.close()
+            self.assertEqual(oi_cnt, 0)
+            self.assertGreaterEqual(orp_cnt, 1)
+
+    def test_convex_http_gateway_startup_operations_integration(self):
+        import json
+        http_ts_path = os.path.join(backend_root, "convex", "http.ts")
+        with open(http_ts_path, "r", encoding="utf-8") as f:
+            http_ts_src = f.read()
+
+        startup_ops = [
+            "sukoon:ping",
+            "sukoon:ensureSchemaVersion",
+            "sukoon:getAccountRevision",
+            "sukoon:queryEventsPage",
+            "sukoon:queryFillsPage",
+            "sukoon:queryOrdersPage",
+            "sukoon:queryLotsPage",
+            "sukoon:queryProcessedFillsPage",
+            "sukoon:queryIdempotencyPage",
+            "sukoon:getSystemControlState",
+            "sukoon:listKillSwitchIncidents",
+            "sukoon:setRecoveryState",
+        ]
+        for op in startup_ops:
+            self.assertIn(f'case "{op}":', http_ts_src)
+
+        seen_ops = []
+        def _handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            seen_ops.append(body["op"])
+            if body["op"] not in startup_ops:
+                return httpx.Response(400, json={"status": "error", "errorMessage": "Unsupported operation."})
+            return httpx.Response(200, json={"status": "success", "value": {"ok": True, "items": [], "is_done": True, "state_revision": 0}})
+
+        store = ConvexStore(site_url="https://example.convex.site", gateway_secret="test-secret-xyz")
+        store._client = httpx.Client(transport=httpx.MockTransport(_handler))
+        for op in startup_ops:
+            if op in ("sukoon:ensureSchemaVersion", "sukoon:setRecoveryState"):
+                res = store.mutation(op, {"recovery_state": "RECOVERED"} if "Recovery" in op else {"schema_version": 2})
+            else:
+                res = store.query(op, {"limit": 10, "cursor": None} if "Page" in op else {})
+            self.assertTrue(res["ok"])
+        self.assertEqual(seen_ops, startup_ops)
+
 
 if __name__ == "__main__":
     unittest.main()

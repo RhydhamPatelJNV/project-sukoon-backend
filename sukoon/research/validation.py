@@ -54,6 +54,7 @@ class DeflatedSharpeResult:
     trials_tested: int
     is_statistically_significant: bool  # p_value >= 0.95
     effective_sample_length: Optional[int] = None
+    effective_trials_count: Optional[float] = None
     dependence_estimator: str = "iid_unadjusted"
     dependence_approximation_note: str = ""
     status: str = "EVALUATED"
@@ -258,7 +259,7 @@ class ValidationEngine:
                 "applied to the standard Sharpe SE formula (not a full Sharpe influence-series HAC variance)."
             )
 
-        effective_trials = trials_count
+        effective_trials: float = float(trials_count)
         if trial_correlation_matrix is not None:
             def _invalid_corr(msg: str) -> DeflatedSharpeResult:
                 return DeflatedSharpeResult(
@@ -268,6 +269,7 @@ class ValidationEngine:
                     trials_tested=trials_count,
                     is_statistically_significant=False,
                     effective_sample_length=effective_n,
+                    effective_trials_count=None,
                     dependence_estimator=dependence_estimator,
                     dependence_approximation_note=dependence_note,
                     status="INSUFFICIENT_EVIDENCE",
@@ -280,9 +282,9 @@ class ValidationEngine:
                 return _invalid_corr("Invalid trial_correlation_matrix: non-numeric entries")
             if mat.ndim != 2 or mat.shape[0] < 1 or mat.shape[0] != mat.shape[1]:
                 return _invalid_corr("Invalid trial_correlation_matrix: must be a non-empty square matrix")
-            if mat.shape[0] > trials_count:
+            if mat.shape[0] != trials_count:
                 return _invalid_corr(
-                    f"Invalid trial_correlation_matrix: dimension {mat.shape[0]} exceeds trials_count={trials_count}"
+                    f"Invalid trial_correlation_matrix: partial matrix ({mat.shape[0]}x{mat.shape[1]}) does not cover all trials_count={trials_count}"
                 )
             if not np.all(np.isfinite(mat)):
                 return _invalid_corr("Invalid trial_correlation_matrix: contains non-finite values")
@@ -302,7 +304,7 @@ class ValidationEngine:
             if denom_eigs <= 1e-12:
                 return _invalid_corr("Invalid trial_correlation_matrix: degenerate eigenvalue spectrum")
             n_eff = (float(np.sum(eigs)) ** 2) / denom_eigs
-            effective_trials = max(1, min(trials_count, int(round(n_eff))))
+            effective_trials = max(1.0, min(float(trials_count), n_eff))
 
         # Convert annualized Sharpe to per-period Sharpe
         periodic_sr = observed_sharpe / math.sqrt(annualization_factor) if annualized else observed_sharpe
@@ -326,7 +328,7 @@ class ValidationEngine:
 
         # Expected maximum per-period Sharpe under null hypothesis (Bailey & López de Prado 2014)
         euler_mascheroni = 0.5772156649
-        if effective_trials <= 1:
+        if effective_trials <= 1.0 + 1e-12:
             expected_max_periodic_sr = 0.0
         else:
             p1 = min(0.999999, max(1e-6, 1.0 - (1.0 / effective_trials)))
@@ -353,6 +355,7 @@ class ValidationEngine:
             trials_tested=trials_count,
             is_statistically_significant=p_val >= 0.95,
             effective_sample_length=effective_n,
+            effective_trials_count=round(effective_trials, 6),
             dependence_estimator=dependence_estimator,
             dependence_approximation_note=dependence_note,
             status="EVALUATED",
@@ -368,15 +371,25 @@ class ValidationEngine:
         """
         Combinatorially Symmetric Cross-Validation (CSCV) Probability of Backtest Overfitting (PBO)
         over a matrix of >=min_candidates candidate strategies evaluated on the same >=8 contiguous data blocks.
+        Maximum workload bound: MAX_CSCV_COMBINATIONS = 12870 (C(16, 8)).
         """
         import hashlib
         import json
         from itertools import combinations
 
-        if not isinstance(strategy_block_matrix, dict) or len(strategy_block_matrix) < max(2, min_candidates):
+        MAX_CSCV_COMBINATIONS = 12_870
+
+        if isinstance(max_pbo, bool) or not isinstance(max_pbo, (int, float)) or not math.isfinite(float(max_pbo)) or not (0.0 <= float(max_pbo) <= 1.0):
+            return {"status": "INSUFFICIENT_EVIDENCE", "reason": f"Invalid max_pbo={max_pbo}: must be finite in [0, 1]", "pbo": None, "is_valid": False}
+        if isinstance(min_candidates, bool) or not isinstance(min_candidates, int) or min_candidates < 2:
+            return {"status": "INSUFFICIENT_EVIDENCE", "reason": f"Invalid min_candidates={min_candidates}: must be integer >= 2", "pbo": None, "is_valid": False}
+        if isinstance(n_splits, bool) or not isinstance(n_splits, int) or n_splits < 8 or n_splits % 2 != 0:
+            return {"status": "INSUFFICIENT_EVIDENCE", "reason": f"Invalid n_splits={n_splits}: must be even integer >= 8", "pbo": None, "is_valid": False}
+
+        if not isinstance(strategy_block_matrix, dict) or len(strategy_block_matrix) < min_candidates:
             return {
                 "status": "INSUFFICIENT_EVIDENCE",
-                "reason": f"Requires >= {max(2, min_candidates)} candidate strategies",
+                "reason": f"Requires >= {min_candidates} candidate strategies",
                 "pbo": None,
                 "is_valid": False,
             }
@@ -392,8 +405,16 @@ class ValidationEngine:
         if not sample_shape or min(sample_shape) == 0 or (max(sample_shape) - min(sample_shape)) > 1:
             return {"status": "INSUFFICIENT_EVIDENCE", "reason": "CSCV blocks must be non-empty and equal-sized (diff <= 1)", "pbo": None, "is_valid": False}
         s_blocks = next(iter(block_counts))
-        if s_blocks < max(8, n_splits) or s_blocks % 2 != 0:
-            return {"status": "INSUFFICIENT_EVIDENCE", "reason": f"Requires even >= 8 contiguous blocks, got {s_blocks}", "pbo": None, "is_valid": False}
+        if s_blocks < n_splits or s_blocks % 2 != 0:
+            return {"status": "INSUFFICIENT_EVIDENCE", "reason": f"Requires even >= {n_splits} contiguous blocks, got {s_blocks}", "pbo": None, "is_valid": False}
+        expected_combos = math.comb(s_blocks, s_blocks // 2)
+        if expected_combos > MAX_CSCV_COMBINATIONS:
+            return {
+                "status": "INSUFFICIENT_EVIDENCE",
+                "reason": f"CSCV combination count {expected_combos} exceeds maximum bound {MAX_CSCV_COMBINATIONS}",
+                "pbo": None,
+                "is_valid": False,
+            }
 
         for sid in strat_ids:
             for block in strategy_block_matrix[sid]:

@@ -253,9 +253,10 @@ class TestEndToEndV1Repairs(unittest.TestCase):
             [0.9, 0.9, 1.0, 0.9],
             [0.9, 0.9, 0.9, 1.0],
         ]
-        dsr_corr = ValidationEngine.calculate_deflated_sharpe(2.2, trials_count=100, sample_length=252, trial_correlation_matrix=corr_mat)
+        dsr_4 = ValidationEngine.calculate_deflated_sharpe(2.2, trials_count=4, sample_length=252)
+        dsr_corr = ValidationEngine.calculate_deflated_sharpe(2.2, trials_count=4, sample_length=252, trial_correlation_matrix=corr_mat)
         self.assertGreater(dsr_1.deflated_sharpe_p_value, dsr_100.deflated_sharpe_p_value)
-        self.assertGreater(dsr_corr.deflated_sharpe_p_value, dsr_100.deflated_sharpe_p_value)
+        self.assertGreater(dsr_corr.deflated_sharpe_p_value, dsr_4.deflated_sharpe_p_value)
         dsr_nan = ValidationEngine.calculate_deflated_sharpe(float("nan"), trials_count=10, sample_length=100)
         self.assertFalse(dsr_nan.is_statistically_significant)
 

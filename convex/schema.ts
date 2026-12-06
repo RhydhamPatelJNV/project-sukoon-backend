@@ -109,6 +109,25 @@ export default defineSchema({
     last_daily_reset_date_et: v.optional(v.string()),
   }).index("by_account_key", ["account_key"]),
 
+  broker_orphan_reconciliations: defineTable({
+    reconciliation_id: v.string(),
+    broker_order_id: v.string(),
+    client_order_id: v.optional(v.string()),
+    symbol: v.string(),
+    side: v.string(),
+    requested_qty: v.string(),
+    filled_qty: v.string(),
+    filled_avg_price: v.optional(v.string()),
+    broker_status: v.string(),
+    account_id: v.string(),
+    source_response_hash: v.string(),
+    resolution_status: v.string(),
+    operator: v.string(),
+    reconciled_at_utc: v.string(),
+  })
+    .index("by_reconciliation_id", ["reconciliation_id"])
+    .index("by_broker_order_id", ["broker_order_id"]),
+
   fifo_lots: defineTable({
     lot_id: v.string(),
     symbol: v.string(),

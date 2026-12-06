@@ -1277,6 +1277,12 @@ class PaperPortfolio:
                 if b_status in ("ACCEPTED", "PENDING_NEW", "NEW", "HELD", "PARTIALLY_FILLED"):
                     if b_id not in local_ids and b_id not in local_by_broker_id and b_cid not in local_cids:
                         orphan_mismatches.append(f"Broker-orphan open order detected: id={b_id}, cid={b_cid}, sym={b_sym}")
+                elif b_status in ("FILLED", "CANCELED", "CANCELLED", "EXPIRED", "REJECTED"):
+                    b_filled_qty = _parse_broker_qty(bo.get("filled_qty") or 0)
+                    if b_filled_qty > 0 and b_id not in local_ids and b_id not in local_by_broker_id and b_cid not in local_cids:
+                        orphan_mismatches.append(
+                            f"Broker-orphan filled order requires fill import & reconciliation: id={b_id}, cid={b_cid}, sym={b_sym}, filled_qty={b_filled_qty}"
+                        )
                 matched_local = (self.orders.get(b_id) or local_by_broker_id.get(b_id)) if b_id else None
                 if matched_local is None and b_cid:
                     matched_local = local_by_cid.get(b_cid)
@@ -1648,7 +1654,7 @@ class PaperPortfolio:
                 self.cost_basis.pop(sym, None)
 
     def get_order_history(self, limit: int = 100) -> List[Dict[str, Any]]:
-        """Returns the order execution history, syncing directly with live Alpaca orders when configured."""
+        """Returns order execution history with distinct requested vs filled fields (never substituting limit_price for filled_avg_price)."""
         if self.alpaca_broker and self.alpaca_broker.is_configured:
             try:
                 alpaca_orders = self.alpaca_broker.get_orders(status="all", limit=limit)
@@ -1657,30 +1663,53 @@ class PaperPortfolio:
                     for ao in alpaca_orders:
                         filled_qty = _parse_broker_qty(ao.get("filled_qty") or 0)
                         qty = _parse_broker_qty(ao.get("qty") or 0)
-                        filled_price = float(ao.get("filled_avg_price") or ao.get("limit_price") or 0.0)
-                        limit_p = float(ao.get("limit_price") or 0.0)
-                        notional = round((filled_qty or qty) * (filled_price or limit_p), 2)
-                        
+                        raw_avg = ao.get("filled_avg_price")
+                        filled_price: Optional[float] = (
+                            float(raw_avg)
+                            if (filled_qty > 0 and raw_avg not in (None, "", 0, "0", "0.0"))
+                            else None
+                        )
+                        raw_limit = ao.get("limit_price")
+                        limit_p: Optional[float] = float(raw_limit) if raw_limit not in (None, "") else None
+                        filled_notional = round(filled_qty * filled_price, 2) if (filled_qty > 0 and filled_price is not None) else 0.0
+
                         alpaca_hist.append({
                             "order_id": ao.get("id"),
+                            "broker_order_id": ao.get("id"),
+                            "client_order_id": ao.get("client_order_id"),
                             "strategy_id": "alpaca_broker_order",
                             "symbol": ao.get("symbol"),
-                            "action": ao.get("side", "").upper(),
+                            "action": str(ao.get("side") or "").upper(),
+                            "requested_quantity": qty,
                             "quantity": qty,
                             "limit_price": limit_p,
                             "filled_quantity": filled_qty,
                             "filled_avg_price": filled_price,
-                            "status": ao.get("status", "").upper(),
-                            "total_notional": notional,
+                            "status": str(ao.get("status") or "").upper(),
+                            "filled_notional": filled_notional,
+                            "total_notional": filled_notional,
                             "created_at_utc": ao.get("submitted_at") or ao.get("created_at"),
-                            "filled_at_utc": ao.get("filled_at")
+                            "filled_at_utc": ao.get("filled_at"),
                         })
                     if alpaca_hist:
                         return alpaca_hist[:limit]
             except Exception as e:
                 print(f"[PaperPortfolio] Alpaca orders query notice: {e}")
 
-        return list(reversed(self.history))[:limit]
+        normalized_local: List[Dict[str, Any]] = []
+        for item in list(reversed(self.history))[:limit]:
+            row = dict(item)
+            f_qty = float(row.get("filled_quantity") or 0.0)
+            r_qty = float(row.get("requested_quantity") or row.get("quantity") or 0.0)
+            raw_avg = row.get("filled_avg_price")
+            f_avg = float(raw_avg) if (f_qty > 0 and raw_avg not in (None, "", 0, "0", "0.0")) else None
+            f_notional = round(f_qty * f_avg, 2) if (f_qty > 0 and f_avg is not None) else 0.0
+            row["requested_quantity"] = r_qty
+            row["filled_avg_price"] = f_avg
+            row["filled_notional"] = f_notional
+            row["total_notional"] = f_notional
+            normalized_local.append(row)
+        return normalized_local
 
     def reconcile_pending_intents(self) -> Dict[str, Any]:
         """Reconciles every non-terminal local order intent by client_order_id before retrying or releasing reservations."""
@@ -1711,7 +1740,131 @@ class PaperPortfolio:
                     unknown += 1
             else:
                 unknown += 1
-        return {"checked": checked, "resolved": resolved, "unknown": unknown}
+        return {
+            "checked": checked,
+            "resolved": resolved,
+            "unknown": unknown,
+        }
+
+    def reconcile_broker_orphan(
+        self,
+        broker_order_id: str,
+        operator: str,
+        expected_account_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Auditable reconciliation for a broker order that has no local order_intents row.
+        Verifies paper account identity and fetches the exact order by broker_order_id from Alpaca Paper.
+        Never creates a fake order_intents row and never resolves active or filled orders without fill import.
+        """
+        if self.execution_mode != "BROKER_CONNECTED_PAPER" or not self.alpaca_broker:
+            raise RuntimeError("BROKER_NOT_CONNECTED: cannot verify broker orphan without connected Alpaca Paper broker.")
+        if not getattr(self.alpaca_broker, "is_paper_endpoint", False):
+            raise RuntimeError("BROKER_NOT_PAPER: endpoint is not Alpaca Paper API.")
+
+        acc_res = self.alpaca_broker.fetch_account_checked()
+        if not acc_res.success or not isinstance(acc_res.data, dict):
+            raise RuntimeError(f"BROKER_ACCOUNT_QUERY_FAILED: {acc_res.error_code} {acc_res.error_message}")
+        acc_data = acc_res.data
+        if acc_data.get("is_paper") is False:
+            raise RuntimeError("BROKER_ACCOUNT_NOT_PAPER: account is not a verified paper account.")
+        account_id = str(acc_data.get("id") or acc_data.get("account_number") or "")
+        if not account_id:
+            raise RuntimeError("BROKER_ACCOUNT_ID_MISSING: fresh account read returned empty account_id.")
+        if expected_account_id and account_id != expected_account_id:
+            raise RuntimeError(f"WRONG_ACCOUNT_IDENTITY: expected={expected_account_id} got={account_id}")
+
+        ord_res = self.alpaca_broker.fetch_order_by_id_checked(broker_order_id)
+        if not ord_res.success or not isinstance(ord_res.data, dict):
+            raise RuntimeError(f"BROKER_ORDER_QUERY_FAILED: {ord_res.error_code} {ord_res.error_message}")
+        bo = ord_res.data
+        b_id = str(bo.get("id") or broker_order_id)
+        if b_id != broker_order_id:
+            raise RuntimeError(f"BROKER_ORDER_ID_MISMATCH: requested={broker_order_id} got={b_id}")
+        b_cid = str(bo.get("client_order_id") or "")
+        b_sym = str(bo.get("symbol") or "").upper()
+        b_side = str(bo.get("side") or "").upper()
+        b_status = str(bo.get("status") or "").upper()
+        req_qty = str(bo.get("qty") or "0")
+        filled_qty = _parse_broker_qty(bo.get("filled_qty") or 0)
+        filled_avg = str(bo.get("filled_avg_price")) if bo.get("filled_avg_price") not in (None, "") else None
+
+        # Check for conflicting local order intent
+        for lo in self.orders.values():
+            if getattr(lo, "broker_order_id", None) == b_id and lo.client_order_id != b_cid:
+                return {
+                    "resolved": False,
+                    "resolution_status": "CLIENT_ORDER_ID_CONFLICT",
+                    "broker_order_id": b_id,
+                    "client_order_id": b_cid,
+                    "reason": f"Local order {lo.order_id} has conflicting client_order_id={lo.client_order_id}",
+                }
+            if b_cid and lo.client_order_id == b_cid and getattr(lo, "broker_order_id", None) not in (None, "", b_id):
+                return {
+                    "resolved": False,
+                    "resolution_status": "CLIENT_ORDER_ID_CONFLICT",
+                    "broker_order_id": b_id,
+                    "client_order_id": b_cid,
+                    "reason": f"Local order {lo.order_id} shares client_order_id={b_cid} with different broker_order_id={lo.broker_order_id}",
+                }
+
+        source_hash = hashlib.sha256(json.dumps(bo, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+        now_str = datetime.now(timezone.utc).isoformat()
+        rec_id = f"orphan-{hashlib.sha256(f'{account_id}|{b_id}|{source_hash}'.encode('utf-8')).hexdigest()[:16]}"
+
+        if b_status in ("CANCELED", "CANCELLED", "EXPIRED", "REJECTED") and filled_qty == 0:
+            resolution_status = "TERMINAL_ZERO_FILL_RESOLVED"
+            resolved = True
+        elif filled_qty > 0:
+            resolution_status = "REQUIRES_FILL_IMPORT"
+            resolved = False
+        else:
+            resolution_status = "ACTIVE_OPEN_BLOCKED"
+            resolved = False
+
+        rec_doc = {
+            "reconciliation_id": rec_id,
+            "broker_order_id": b_id,
+            "client_order_id": b_cid or None,
+            "symbol": b_sym,
+            "side": b_side,
+            "requested_qty": req_qty,
+            "filled_qty": str(filled_qty),
+            "filled_avg_price": filled_avg,
+            "broker_status": b_status,
+            "account_id": account_id,
+            "source_response_hash": source_hash,
+            "resolution_status": resolution_status,
+            "operator": operator,
+            "reconciled_at_utc": now_str,
+        }
+
+        if self.ledger is not None:
+            if getattr(self.ledger, "backend_type", "sqlite") == "convex" and self.ledger.convex is not None:
+                convex_args = {k: v for k, v in rec_doc.items() if v is not None}
+                self.ledger.convex.mutation("sukoon:recordBrokerOrphanReconciliation", convex_args)
+            else:
+                with self.ledger.begin_immediate() as conn:
+                    existing = conn.execute(
+                        "SELECT broker_order_id, source_response_hash, resolution_status FROM broker_orphan_reconciliations WHERE reconciliation_id = ?",
+                        (rec_id,),
+                    ).fetchone()
+                    if existing is None:
+                        conn.execute(
+                            """
+                            INSERT INTO broker_orphan_reconciliations (
+                                reconciliation_id, broker_order_id, client_order_id, symbol, side,
+                                requested_qty, filled_qty, filled_avg_price, broker_status, account_id,
+                                source_response_hash, resolution_status, operator, reconciled_at_utc
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                rec_id, b_id, b_cid or None, b_sym, b_side, req_qty, str(filled_qty),
+                                filled_avg, b_status, account_id, source_hash, resolution_status, operator, now_str,
+                            ),
+                        )
+
+        return {"resolved": resolved, **rec_doc}
 
     def submit_risk_reducing_order(
         self,

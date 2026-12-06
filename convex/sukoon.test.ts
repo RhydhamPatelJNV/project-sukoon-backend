@@ -201,7 +201,7 @@ describe("Convex Sukoon core & governance invariants", () => {
         initial_cash: "10000",
         cash: "9440",
         start_of_day_equity: "10000",
-        peak_equity: "10040",
+        peak_equity: "10000",
         realized_pnl: "40",
         total_fees: "0",
         updated_at_utc: "2026-01-02T00:00:00Z",
@@ -963,7 +963,7 @@ describe("Convex Sukoon core & governance invariants", () => {
           initial_cash: "10000",
           cash: "10048",
           start_of_day_equity: "10000",
-          peak_equity: "10048",
+          peak_equity: "10000",
           realized_pnl: "100",
           total_fees: "2",
           updated_at_utc: "2026-01-02T00:00:00Z",
@@ -1903,10 +1903,11 @@ describe("Convex Sukoon core & governance invariants", () => {
       ).rejects.toThrow(errRe);
     }
 
-    // 3. Tampering start_of_day_equity or lowering peak_equity on fill fails closed
+    // 3. Tampering start_of_day_equity or raising/lowering peak_equity on fill fails closed
     for (const [fuid, sod, peak] of [
       ["fp-tamper-sod", "9000", "10000"],
       ["fp-tamper-peak", "10000", "9500"],
+      ["fp-tamper-raise-peak", "10000", "12000"],
     ] as const) {
       await expect(
         t.mutation(internal.sukoon.applyFillTransactionally, {
@@ -2054,7 +2055,7 @@ describe("Convex Sukoon core & governance invariants", () => {
         initial_cash: "10000",
         cash: "10035.5",
         start_of_day_equity: "10000",
-        peak_equity: "10035.5",
+        peak_equity: "10000",
         realized_pnl: "39",
         total_fees: "3.5",
         updated_at_utc: "2026-01-02T00:01:00Z",
@@ -2062,6 +2063,24 @@ describe("Convex Sukoon core & governance invariants", () => {
       fifo_inserts: [],
       fifo_updates: [{ lot_id: "lot-p2", consumed_qty: "2", expected_remaining_qty: "2" }],
     });
+
+    // 6b. Separate MTM mutation derives peak_equity from authoritative cash + open positions + fresh marks
+    const mtmRes = await t.mutation(internal.sukoon.updatePeakEquityFromMarkToMarket, {
+      marks: [{ symbol: "AAPL", price: "112", quoted_at_utc: "2026-01-02T00:01:30Z" }],
+      evaluated_at_utc: "2026-01-02T00:02:00Z",
+      max_mark_age_seconds: 300,
+    });
+    expect(mtmRes.derived_equity).toBe("10035.5");
+    expect(mtmRes.peak_equity).toBe("10035.5");
+
+    // Stale mark rejected
+    await expect(
+      t.mutation(internal.sukoon.updatePeakEquityFromMarkToMarket, {
+        marks: [{ symbol: "AAPL", price: "120", quoted_at_utc: "2026-01-01T00:00:00Z" }],
+        evaluated_at_utc: "2026-01-02T00:02:00Z",
+        max_mark_age_seconds: 300,
+      })
+    ).rejects.toThrow(/STALE_OR_FUTURE_MARK/);
 
     // 7. Explicit daily reset updates start_of_day_equity without lowering peak_equity, and blocks duplicate same-day reset
     const rst = await t.mutation(internal.sukoon.resetDailyEquityBaseline, {
@@ -2080,5 +2099,43 @@ describe("Convex Sukoon core & governance invariants", () => {
         operator: "cron",
       })
     ).rejects.toThrow(/DAILY_RESET_ALREADY_APPLIED_OR_BACKWARD/);
+
+    // 8. Durable broker orphan reconciliation record (idempotent & conflict-rejecting)
+    const orp1 = await t.mutation(internal.sukoon.recordBrokerOrphanReconciliation, {
+      reconciliation_id: "orphan-test-1",
+      broker_order_id: "c275680c-b70a-4077-bf06-92cad3164d65",
+      client_order_id: "suk-5c7127f50e65869b75fee5d0",
+      symbol: "AAPL",
+      side: "BUY",
+      requested_qty: "1",
+      filled_qty: "0",
+      broker_status: "CANCELED",
+      account_id: "paper-acct-1",
+      source_response_hash: "abc123",
+      resolution_status: "TERMINAL_ZERO_FILL_RESOLVED",
+      operator: "AUTHENTICATED_OPERATOR",
+      reconciled_at_utc: "2026-01-03T15:05:00Z",
+    });
+    expect(orp1.idempotent_retry).toBe(false);
+    const orpRetry = await t.mutation(internal.sukoon.recordBrokerOrphanReconciliation, {
+      reconciliation_id: "orphan-test-1",
+      broker_order_id: "c275680c-b70a-4077-bf06-92cad3164d65",
+      client_order_id: "suk-5c7127f50e65869b75fee5d0",
+      symbol: "AAPL",
+      side: "BUY",
+      requested_qty: "1",
+      filled_qty: "0",
+      broker_status: "CANCELED",
+      account_id: "paper-acct-1",
+      source_response_hash: "abc123",
+      resolution_status: "TERMINAL_ZERO_FILL_RESOLVED",
+      operator: "AUTHENTICATED_OPERATOR",
+      reconciled_at_utc: "2026-01-03T15:05:00Z",
+    });
+    expect(orpRetry.idempotent_retry).toBe(true);
+    const orpList = await t.query(internal.sukoon.listBrokerOrphanReconciliations, {
+      broker_order_id: "c275680c-b70a-4077-bf06-92cad3164d65",
+    });
+    expect(orpList).toHaveLength(1);
   });
 });
