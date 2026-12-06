@@ -175,26 +175,59 @@ export const saveQualificationAndConsumeHoldout = internalMutation({
     evaluated_at_utc: v.string(),
     attempt_id: v.string(),
     holdout_key: v.optional(v.string()),
+    reservation_id: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
-    let holdoutConflict = false;
     if (args.holdout_key) {
+      if (!args.reservation_id) {
+        return {
+          ok: false,
+          holdout_conflict: true,
+          reason: "HOLDOUT_RESERVATION_ID_REQUIRED",
+        };
+      }
       const ch = await ctx.db
         .query("consumed_holdouts")
         .withIndex("by_holdout_key", (q) => q.eq("holdout_key", args.holdout_key!))
         .first();
-      if (ch) {
-        holdoutConflict = true;
-      } else {
-        await ctx.db.insert("consumed_holdouts", {
-          holdout_key: args.holdout_key,
-          strategy_id: args.strategy_id,
-          strategy_version: args.strategy_version,
-          parameter_hash: args.parameter_hash,
-          consumed_at_utc: args.evaluated_at_utc,
-        });
+      if (!ch) {
+        return {
+          ok: false,
+          holdout_conflict: true,
+          reason: "HOLDOUT_NOT_RESERVED",
+        };
       }
+      if (ch.reservation_id !== args.reservation_id) {
+        return {
+          ok: false,
+          holdout_conflict: true,
+          reason: "HOLDOUT_RESERVATION_MISMATCH",
+        };
+      }
+      if (ch.state === "CONSUMED") {
+        // Idempotent retry from the exact same reservation
+        return {
+          ok: true,
+          holdout_conflict: false,
+          idempotent_retry: true,
+        };
+      }
+      if (ch.state !== "RESERVED") {
+        return {
+          ok: false,
+          holdout_conflict: true,
+          reason: `HOLDOUT_INVALID_STATE:${ch.state}`,
+        };
+      }
+
+      await ctx.db.patch(ch._id, {
+        state: "CONSUMED",
+        qualification_id: args.qualification_id,
+        finalized_at_utc: args.evaluated_at_utc,
+        consumed_at_utc: args.evaluated_at_utc,
+      });
     }
+
     const qRow = await ctx.db
       .query("qualification_records")
       .withIndex("by_qualification_id", (q) => q.eq("qualification_id", args.qualification_id))
@@ -207,7 +240,7 @@ export const saveQualificationAndConsumeHoldout = internalMutation({
       experiment_id: args.experiment_id,
       backtest_config_hash: args.backtest_config_hash,
       code_version: args.code_version,
-      decision: holdoutConflict ? "FAIL" : args.decision,
+      decision: args.decision,
       payload_json: args.payload_json,
       evaluated_at_utc: args.evaluated_at_utc,
     };
@@ -221,11 +254,11 @@ export const saveQualificationAndConsumeHoldout = internalMutation({
       experiment_id: args.experiment_id,
       strategy_id: args.strategy_id,
       strategy_version: args.strategy_version,
-      outcome: holdoutConflict ? "FAIL" : args.decision,
+      outcome: args.decision,
       payload_json: args.payload_json,
       created_at_utc: args.evaluated_at_utc,
     });
-    return { ok: true, holdout_conflict: holdoutConflict };
+    return { ok: true, holdout_conflict: false, idempotent_retry: false };
   },
 });
 
@@ -236,6 +269,26 @@ export const getActiveDeployments = internalQuery({
       .query("strategy_deployments")
       .withIndex("by_state", (q) => q.eq("state", "PAPER_ACTIVE"))
       .take(100);
+  },
+});
+
+export const queryActiveDeploymentsPage = internalQuery({
+  args: {
+    cursor: v.optional(v.union(v.string(), v.null())),
+    limit: v.number(),
+  },
+  handler: async (ctx, args) => {
+    const safeLimit = Math.min(Math.max(1, args.limit), 200);
+    const page = await ctx.db
+      .query("strategy_deployments")
+      .withIndex("by_state", (q) => q.eq("state", "PAPER_ACTIVE"))
+      .order("asc")
+      .paginate({ numItems: safeLimit, cursor: args.cursor ?? null });
+    return {
+      items: page.page,
+      continue_cursor: page.continueCursor,
+      is_done: page.isDone,
+    };
   },
 });
 
@@ -411,29 +464,6 @@ export const recordIntegrityCheck = internalMutation({
   handler: async (ctx, args) => {
     await ctx.db.insert("integrity_checks", args);
     return { ok: true };
-  },
-});
-
-export const verifyIntegritySnapshot = internalQuery({
-  args: {},
-  handler: async (ctx) => {
-    const events = await ctx.db
-      .query("event_ledger")
-      .withIndex("by_sequence_id")
-      .order("desc")
-      .take(500);
-    events.reverse();
-    const activeDeps = await ctx.db
-      .query("strategy_deployments")
-      .withIndex("by_state", (q) => q.eq("state", "PAPER_ACTIVE"))
-      .take(100);
-    const fills = await ctx.db.query("fill_events").order("desc").take(500);
-    const orders = await ctx.db.query("order_intents").order("desc").take(500);
-    const portfolio = await ctx.db
-      .query("portfolio_state")
-      .withIndex("by_account_key", (q) => q.eq("account_key", "primary"))
-      .first();
-    return { events, activeDeps, fills, orders, portfolio };
   },
 });
 

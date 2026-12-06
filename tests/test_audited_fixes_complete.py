@@ -18,6 +18,7 @@ from sukoon.core.convex_store import ConvexStore, get_runtime_build_sha
 from sukoon.core.ledger import EventLedger
 from sukoon.data.market_data import TimeframeBarPipeline
 from sukoon.evolution.strategy_manager import StrategyEvolutionManager
+from sukoon.orders.alpaca_broker import AlpacaPaperBroker
 from sukoon.orders.models import Order, OrderAction, OrderState, OrderType
 from sukoon.orders.paper_adapter import PaperPortfolio, PersistenceError
 from sukoon.research.backtest import BacktestEngine
@@ -105,7 +106,9 @@ class TestAuditedFixesComplete(unittest.TestCase):
         mock_broker.data_feed = "iex"
         mock_broker.fetch_bars_checked.return_value = MagicMock(
             success=True,
-            data={"bars": sparse_bars, "complete": True},
+            data={"bars": sparse_bars, "complete": True, "page_count": 1, "next_page_token": None},
+            error_code=None,
+            error_message=None,
         )
         with self.assertRaises(RuntimeError) as ctx:
             pipe.get_completed_bars(
@@ -187,12 +190,186 @@ class TestAuditedFixesComplete(unittest.TestCase):
             ],
             "client": ("10.0.0.2", 12345),
         }
-        with patch.dict(os.environ, {"RENDER": "true"}, clear=False):
+        with patch.dict(os.environ, {"RENDER": "true", "SUKOON_TRUSTED_INGRESS_GUARANTEED": "1"}, clear=False):
             k1 = _client_throttle_key(Request(scope_valid))
             k2 = _client_throttle_key(Request(scope_spoofed))
             k3 = _client_throttle_key(Request(scope_invalid_cf))
             self.assertEqual(k1, k2)
             self.assertNotEqual(k1, k3)
+
+        # Direct untrusted public peer ignores spoofed CF-Connecting-IP and X-Forwarded-For
+        scope_direct_untrusted = {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/v1/auth/login",
+            "headers": [
+                (b"x-forwarded-for", b"1.2.3.4"),
+                (b"cf-connecting-ip", b"203.0.113.42"),
+            ],
+            "client": ("198.51.100.77", 12345),
+        }
+        scope_direct_clean = {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/v1/auth/login",
+            "headers": [],
+            "client": ("198.51.100.77", 12345),
+        }
+        with patch.dict(os.environ, {"RENDER": "false", "SUKOON_TRUSTED_INGRESS_GUARANTEED": "0", "SUKOON_TRUST_PROXY_HEADERS": "0"}, clear=False):
+            self.assertEqual(
+                _client_throttle_key(Request(scope_direct_untrusted)),
+                _client_throttle_key(Request(scope_direct_clean)),
+            )
+
+    def test_account_sequence_fill_replay_ordering_and_conflict_checks(self):
+        # Legacy prefix followed by out-of-timestamp-order sequenced fills:
+        # seq=1 is BUY 10 @ 100 (ts later), seq=2 is SELL 5 @ 120 (ts earlier!).
+        # Sequence ordering MUST replay BUY first, then SELL (if timestamp-ordered, SELL before BUY would fail oversell!).
+        fills = [
+            {
+                "fill_uid": "f-leg-1", "order_id": "o0", "symbol": "MSFT", "action": "BUY",
+                "delta_qty": "2", "incremental_price": "50", "fee": "0", "processed_at_utc": "2025-01-01T00:00:00Z",
+            },
+            {
+                "fill_uid": "f-seq-1", "order_id": "o1", "symbol": "AAPL", "action": "BUY",
+                "delta_qty": "10", "incremental_price": "100", "fee": "0", "processed_at_utc": "2026-01-02T00:00:00Z",
+                "account_sequence": 1,
+            },
+            {
+                "fill_uid": "f-seq-2", "order_id": "o2", "symbol": "AAPL", "action": "SELL",
+                "delta_qty": "4", "incremental_price": "120", "fee": "0", "processed_at_utc": "2026-01-01T00:00:00Z",
+                "account_sequence": 2,
+            },
+        ]
+        mock_convex = MagicMock()
+        mock_convex.query.side_effect = lambda op, args=None: (
+            {"state_revision": 2} if op == "sukoon:getAccountRevision"
+            else {"items": fills, "continue_cursor": None, "is_done": True} if op == "sukoon:queryFillsPage"
+            else {}
+        )
+        ledger = EventLedger(convex_store=mock_convex)
+        port = PaperPortfolio(initial_cash=10000.0, persistence_path=None, offline_mode=True, ledger=None)
+        port.ledger = ledger
+        port.cash = 10000.0 - 100.0 - 1000.0 + 480.0
+        port.positions = {"MSFT": 2, "AAPL": 6}
+        res = port.rebuild_projections_from_fills()
+        self.assertTrue(res["verified"])
+        self.assertEqual(res["replayed_fills"], 3)
+
+        # Duplicate sequence must fail closed
+        dup_fills = list(fills) + [{
+            "fill_uid": "f-seq-dup", "order_id": "o3", "symbol": "AAPL", "action": "BUY",
+            "delta_qty": "1", "incremental_price": "100", "fee": "0", "processed_at_utc": "2026-01-03T00:00:00Z",
+            "account_sequence": 2,
+        }]
+        mock_convex.query.side_effect = lambda op, args=None: (
+            {"state_revision": 2} if op == "sukoon:getAccountRevision"
+            else {"items": dup_fills, "continue_cursor": None, "is_done": True} if op == "sukoon:queryFillsPage"
+            else {}
+        )
+        with self.assertRaises(PersistenceError):
+            port.rebuild_projections_from_fills()
+
+        # Missing sequence in sequenced range must fail closed
+        missing_seq = list(fills) + [{
+            "fill_uid": "f-seq-none", "order_id": "o4", "symbol": "AAPL", "action": "BUY",
+            "delta_qty": "1", "incremental_price": "100", "fee": "0", "processed_at_utc": "2026-01-03T00:00:00Z",
+        }]
+        mock_convex.query.side_effect = lambda op, args=None: (
+            {"state_revision": 2} if op == "sukoon:getAccountRevision"
+            else {"items": missing_seq, "continue_cursor": None, "is_done": True} if op == "sukoon:queryFillsPage"
+            else {}
+        )
+        with self.assertRaises(PersistenceError):
+            port.rebuild_projections_from_fills()
+
+    def test_alpaca_pagination_completeness_and_missing_metadata_fail_closed(self):
+        broker = AlpacaPaperBroker(api_key="k", secret_key="s")
+        # Multi-page with empty middle page + continuation token
+        p1 = MagicMock(status_code=200)
+        p1.json.return_value = {"bars": [{"t": "2026-01-02T14:30:00Z", "o": 100, "h": 101, "l": 99, "c": 100.5, "v": 1000}], "next_page_token": "tok2"}
+        p2 = MagicMock(status_code=200)
+        p2.json.return_value = {"bars": [], "next_page_token": "tok3"}
+        p3 = MagicMock(status_code=200)
+        p3.json.return_value = {"bars": [{"t": "2026-01-03T14:30:00Z", "o": 101, "h": 102, "l": 100, "c": 101.5, "v": 1200}], "next_page_token": None}
+        with patch("sukoon.orders.alpaca_broker.httpx.get", side_effect=[p1, p2, p3]):
+            res = broker.fetch_bars_checked("SPY", days=5, timeframe="1Day", max_pages=10)
+            self.assertTrue(res.success)
+            self.assertTrue(res.data["complete"])
+            self.assertEqual(res.data["page_count"], 3)
+            self.assertEqual(len(res.data["bars"]), 2)
+
+        # Missing completeness metadata in TimeframeBarPipeline must fail closed
+        pipe = TimeframeBarPipeline()
+        mock_broker = MagicMock()
+        mock_broker.is_configured = True
+        mock_broker.data_feed = "iex"
+        mock_broker.fetch_bars_checked.return_value = MagicMock(success=True, data={"bars": []}, error_code=None, error_message=None)
+        with self.assertRaises(RuntimeError):
+            pipe.get_completed_bars(mock_broker, "SPY", timeframe="1Day", days=5, force_refresh=True)
+
+    def test_large_history_paginated_integrity_over_500_records_and_100_deployments(self):
+        import hashlib, json
+        events = []
+        for i in range(1, 521):
+            p = json.dumps({"i": i}, sort_keys=True)
+            events.append({
+                "sequence_id": i,
+                "event_id": f"ev-{i}",
+                "payload_json": p,
+                "payload_hash": hashlib.sha256(p.encode("utf-8")).hexdigest(),
+            })
+        deps = [{"strategy_id": f"S_{i}", "state": "PAPER_ACTIVE"} for i in range(110)]
+
+        def _paged(items, cursor, limit=200):
+            off = int(cursor) if cursor is not None else 0
+            chunk = items[off : off + limit]
+            nxt = off + len(chunk)
+            done = nxt >= len(items)
+            return {"items": chunk, "continue_cursor": None if done else str(nxt), "is_done": done}
+
+        mock_convex = MagicMock()
+        mock_convex.query.side_effect = lambda op, args=None: (
+            {"state_revision": 7} if op == "sukoon:getAccountRevision"
+            else _paged(events, (args or {}).get("cursor")) if op == "sukoon:queryEventsPage"
+            else {"count": len(events)} if op == "sukoon:countEvents"
+            else _paged(deps, (args or {}).get("cursor")) if op == "governance:queryActiveDeploymentsPage"
+            else {"items": [], "continue_cursor": None, "is_done": True} if op in ("sukoon:queryOrdersPage", "sukoon:queryFillsPage", "sukoon:queryLotsPage")
+            else {"portfolio": None} if op == "sukoon:getPortfolioSnapshot"
+            else {}
+        )
+        ledger = EventLedger(convex_store=mock_convex)
+        res = ledger.verify_integrity(record_result=False)
+        self.assertTrue(res["intact"], res)
+        self.assertTrue(res["is_complete"])
+        self.assertFalse(res["is_partial"])
+        self.assertEqual(res["total_events"], 520)
+
+    def test_cscv_equal_blocks_divisible_and_non_divisible_and_mismatched_rejection(self):
+        # Non-divisible length -> block sizes differ by at most 1
+        base = datetime(2025, 1, 2, 14, 30, tzinfo=timezone.utc)
+        bars = []
+        px = 100.0
+        for i in range(105):
+            px += 0.2
+            bars.append({
+                "timestamp_utc": (base + timedelta(days=i)).isoformat(),
+                "open": px - 0.1, "high": px + 0.3, "low": px - 0.3, "close": px, "volume": 500000,
+            })
+        mgr = StrategyEvolutionManager(persistence_path=None)
+        strat = mgr.strategies["AUTO_EMA_TREND_MOMENTUM"]
+        mat, meta = mgr._build_server_cscv_matrix(strat, bars, 252.0, n_blocks=8, min_candidates=20)
+        self.assertEqual(len(meta), 8)
+        counts = [m["count"] for m in meta]
+        self.assertLessEqual(max(counts) - min(counts), 1)
+        # Mismatched block lengths rejected by evaluate_cscv_pbo
+        bad_mat = {
+            "A": [[0.01, 0.02]] * 8,
+            "B": [[0.01, 0.02]] * 7 + [[0.01]],
+        }
+        bad_res = ValidationEngine.evaluate_cscv_pbo(bad_mat)
+        self.assertFalse(bad_res["is_valid"])
+        self.assertEqual(bad_res["status"], "INSUFFICIENT_EVIDENCE")
 
 
 if __name__ == "__main__":

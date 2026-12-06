@@ -211,6 +211,12 @@ class ValidationEngine:
         block_counts = {len(strategy_block_matrix[sid]) for sid in strat_ids}
         if len(block_counts) != 1:
             return {"status": "INSUFFICIENT_EVIDENCE", "reason": "Incomplete candidate-by-block matrix", "pbo": None, "is_valid": False}
+        block_shapes = {tuple(len(b) for b in strategy_block_matrix[sid]) for sid in strat_ids}
+        if len(block_shapes) != 1:
+            return {"status": "INSUFFICIENT_EVIDENCE", "reason": "Candidates have mismatched block boundaries", "pbo": None, "is_valid": False}
+        sample_shape = next(iter(block_shapes))
+        if not sample_shape or min(sample_shape) == 0 or (max(sample_shape) - min(sample_shape)) > 1:
+            return {"status": "INSUFFICIENT_EVIDENCE", "reason": "CSCV blocks must be non-empty and equal-sized (diff <= 1)", "pbo": None, "is_valid": False}
         s_blocks = next(iter(block_counts))
         if s_blocks < max(8, n_splits) or s_blocks % 2 != 0:
             return {"status": "INSUFFICIENT_EVIDENCE", "reason": f"Requires even >= 8 contiguous blocks, got {s_blocks}", "pbo": None, "is_valid": False}

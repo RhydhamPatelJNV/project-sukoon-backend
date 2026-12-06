@@ -1139,13 +1139,15 @@ class StrategyEvolutionManager:
         ann_factor: float,
         n_blocks: int = 8,
         min_candidates: int = 20,
-    ) -> Dict[str, List[List[float]]]:
+    ) -> Tuple[Dict[str, List[List[float]]], List[Dict[str, Any]]]:
         """
         Builds a deterministic >=20-candidate x 8-block CSCV return matrix strictly from
         train/validation (`dev_bars`) data only, never from holdout bars or client payloads.
+        Uses equal-sized contiguous blocks (differing by at most 1 observation) and verifies
+        all candidates share identical return timestamps and block boundaries.
         """
         if len(dev_bars) < max(40, n_blocks * 4):
-            return {}
+            return {}, []
         base = normalize_parameters(strat.parameters)
         candidates: List[Dict[str, Any]] = []
         fast_base = int(base.get("fast_period", 5))
@@ -1167,8 +1169,10 @@ class StrategyEvolutionManager:
             if len(candidates) >= min_candidates:
                 break
 
-        matrix: Dict[str, List[List[float]]] = {}
-        for idx, cand_params in enumerate(candidates):
+        raw_runs: List[Tuple[List[str], List[float]]] = []
+        common_ts_set: Optional[set[str]] = None
+
+        for cand_params in candidates:
             bt = BacktestEngine.run_historical_backtest(
                 bars=dev_bars,
                 factor_type=strat.factor_type.value,
@@ -1176,16 +1180,44 @@ class StrategyEvolutionManager:
                 annualization_factor=ann_factor,
             )
             rets = list(bt.get("periodic_returns") or [])
-            if len(rets) < n_blocks * 2:
-                return {}
-            blk_sz = len(rets) // n_blocks
+            eq_curve = list(bt.get("equity_curve") or [])
+            cand_ts = [str(pt.get("timestamp_utc", "")) for pt in eq_curve]
+            if len(rets) < n_blocks * 2 or len(cand_ts) != len(rets):
+                return {}, []
+            ts_set = set(cand_ts)
+            common_ts_set = ts_set if common_ts_set is None else (common_ts_set & ts_set)
+            raw_runs.append((cand_ts, rets))
+
+        if not common_ts_set or len(common_ts_set) < n_blocks * 2:
+            return {}, []
+
+        # Preserve chronological order from the first candidate's timestamps intersected across all candidates
+        ref_timestamps = [ts for ts in raw_runs[0][0] if ts in common_ts_set]
+        if len(ref_timestamps) < n_blocks * 2:
+            return {}, []
+
+        matrix: Dict[str, List[List[float]]] = {}
+        block_metadata: List[Dict[str, Any]] = []
+        base_sz, rem = divmod(len(ref_timestamps), n_blocks)
+
+        for idx, (cand_ts, rets) in enumerate(raw_runs):
+            ts_to_ret = dict(zip(cand_ts, rets))
+            aligned_rets = [ts_to_ret[ts] for ts in ref_timestamps]
             blocks: List[List[float]] = []
+            offset = 0
             for b in range(n_blocks):
-                start_i = b * blk_sz
-                end_i = len(rets) if b == n_blocks - 1 else (b + 1) * blk_sz
-                blocks.append(rets[start_i:end_i])
+                sz = base_sz + (1 if b < rem else 0)
+                blocks.append(aligned_rets[offset : offset + sz])
+                if idx == 0:
+                    block_metadata.append({
+                        "block_index": b,
+                        "count": sz,
+                        "start_utc": ref_timestamps[offset],
+                        "end_utc": ref_timestamps[offset + sz - 1],
+                    })
+                offset += sz
             matrix[f"cand_{idx:02d}"] = blocks
-        return matrix
+        return matrix, block_metadata
 
     def evaluate_paper_qualification(
         self,
@@ -1440,8 +1472,9 @@ class StrategyEvolutionManager:
             failed_gates.append(f"REGIME_ROBUSTNESS:{rob.get('status')}")
 
         # 3b. Mandatory server-side CSCV/PBO multiple-testing gate (train/val only, ignores client matrices)
-        server_matrix = self._build_server_cscv_matrix(strat, dev_bars, ann_factor, n_blocks=8, min_candidates=20)
+        server_matrix, block_metadata = self._build_server_cscv_matrix(strat, dev_bars, ann_factor, n_blocks=8, min_candidates=20)
         pbo_res = ValidationEngine.evaluate_cscv_pbo(server_matrix, n_splits=8, min_candidates=20, max_pbo=0.20)
+        pbo_res["block_metadata"] = block_metadata
         gates["cscv_pbo"] = pbo_res
         if not pbo_res.get("is_valid"):
             failed_gates.append(f"CSCV_PBO_FAILED:{pbo_res.get('status')}")
@@ -1544,15 +1577,8 @@ class StrategyEvolutionManager:
                         evaluated_at_utc=now_str,
                         attempt_id=f"att-{uuid.uuid4().hex[:12]}",
                         holdout_key=holdout_key if (holdout_key and not holdout_pre_blocked) else None,
+                        reservation_id=holdout_reservation_id if (holdout_key and not holdout_pre_blocked) else None,
                     )
-                    if holdout_key and not holdout_pre_blocked:
-                        self.ledger.convex.finalize_holdout(
-                            holdout_key=holdout_key,
-                            reservation_id=holdout_reservation_id,
-                            state="CONSUMED",
-                            finalized_at_utc=now_str,
-                            qualification_id=qual_id,
-                        )
                     if result.get("holdout_conflict"):
                         failed_gates.append("HOLDOUT_ALREADY_CONSUMED")
                         qualified = False

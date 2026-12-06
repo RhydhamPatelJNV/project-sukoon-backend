@@ -200,10 +200,19 @@ class TimeframeBarPipeline:
         t0 = time.time()
         if hasattr(broker, "fetch_bars_checked"):
             res = broker.fetch_bars_checked(symbol=sym, days=days, timeframe=native_tf, limit=1000)
-            if not res.success or not (res.data or {}).get("complete", True):
-                raise RuntimeError(f"Incomplete or failed bar fetch for {sym}: {res.error_code} {res.error_message}")
-            raw_bars = (res.data or {}).get("bars", [])
+            res_data = res.data if isinstance(res.data, dict) else {}
+            has_complete_flag = res_data.get("complete") is True
+            has_valid_pages = isinstance(res_data.get("page_count"), int) and res_data.get("page_count", 0) >= 1
+            if not res.success or not has_complete_flag or not has_valid_pages or res_data.get("next_page_token") is not None:
+                raise RuntimeError(
+                    f"Incomplete or failed bar fetch for {sym}: "
+                    f"success={res.success} complete={res_data.get('complete')} "
+                    f"page_count={res_data.get('page_count')} err={res.error_code} {res.error_message}"
+                )
+            raw_bars = res_data.get("bars", [])
         else:
+            if require_full_coverage:
+                raise RuntimeError(f"Broker adapter for {sym} lacks fetch_bars_checked completeness metadata")
             raw_bars = broker.get_latest_bars(sym, days=days, timeframe=native_tf, limit=1000)
         self.quality_engine.record_latency((time.time() - t0) * 1000.0)
 

@@ -35,6 +35,29 @@ from sukoon.orders.paper_adapter import PaperPortfolio
 from sukoon.research.backtest import BacktestEngine, split_chronological_bars
 
 
+def _make_qualifiable_bars(n: int = 960, start_price: float = 100.0):
+    import math
+    base = datetime(2025, 1, 2, 14, 30, tzinfo=timezone.utc)
+    bars = []
+    px = start_price
+    for i in range(n):
+        delta = 0.6 * math.sin(2 * math.pi * (i % 24) / 24.0) + 0.45
+        o = round(px, 4)
+        c = round(max(10.0, px + delta), 4)
+        h = round(max(o, c) + 0.3, 4)
+        l = round(min(o, c) - 0.3, 4)
+        bars.append({
+            "timestamp_utc": (base + timedelta(days=i)).isoformat(),
+            "open": o,
+            "high": h,
+            "low": l,
+            "close": c,
+            "volume": 500000,
+        })
+        px = c
+    return bars
+
+
 def _make_bars(n: int = 240, start_price: float = 100.0, step: float = 0.45):
     base = datetime(2025, 1, 2, 14, 30, tzinfo=timezone.utc)
     bars = []
@@ -133,24 +156,31 @@ class TestAuditFixesV1(unittest.TestCase):
             "SPY": {"symbol": "SPY", "bid": 100.0, "ask": 100.1, "mid": 100.05, "timestamp_epoch": datetime.now(timezone.utc).timestamp(), "feed": "iex"}
         })
         trader.bar_pipeline.get_completed_bars = MagicMock(return_value=_make_bars(40))
-        asyncio.run(trader.run_scan_cycle())
+        with patch(
+            "sukoon.ops.autonomous_trader.USMarketCalendar.current_status",
+            return_value={"market_phase": "REGULAR_MARKET_OPEN", "is_regular_market_open": True, "indian_standard_time": "", "us_eastern_time": ""},
+        ):
+            asyncio.run(trader.run_scan_cycle())
         self.assertIsNone(trader.last_signal)
         self.assertEqual(len(port.orders), 0)
 
     def test_3_paper_active_only_via_deployed_strategy_and_end_to_end_order(self):
-        bars = _make_bars(960, start_price=100.0, step=0.45)
+        bars = _make_qualifiable_bars(960, start_price=100.0)
         vols = [0.005 + (i % 5) * 0.005 for i in range(176)]
         live_rt = _make_live_rt("APPROVE", "PASS")
         mgr = StrategyEvolutionManager(persistence_path=None, ledger=self.ledger, cortex_runtime=live_rt)
         strat = mgr.strategies["AUTO_EMA_TREND_MOMENTUM"]
         strat.version = "2.1.0"
-        strat.parameters = {"fast_period": 5, "slow_period": 15, "rsi_min": 40.0, "rsi_max": 95.0, "take_profit_pct": 2.2, "stop_loss_pct": 1.2}
+        strat.parameters = {"fast_period": 5, "slow_period": 15, "rsi_min": 30.0, "rsi_max": 95.0, "take_profit_pct": 5.0, "stop_loss_pct": 3.0}
         strat.universe = ["SPY"]
         strat.timeframe = "1Day"
         mgr.save_to_disk()
 
         qual = mgr.evaluate_paper_qualification("AUTO_EMA_TREND_MOMENTUM", historical_bars=bars, market_volatility=vols)
         self.assertTrue(qual["qualified"], qual)
+        self.assertEqual(qual["gates"]["cscv_pbo"]["candidate_count"], 20)
+        self.assertEqual(qual["gates"]["cscv_pbo"]["block_count"], 8)
+        self.assertLessEqual(qual["gates"]["cscv_pbo"]["pbo"], 0.20)
         dep = mgr.deploy_to_paper("AUTO_EMA_TREND_MOMENTUM", operator="owner", deploy_env="DEPLOYED_PAPER", readiness_ok=True, durable_storage_ok=True)
         self.assertEqual(dep["strategy_version"], "2.1.0")
 
@@ -168,12 +198,17 @@ class TestAuditFixesV1(unittest.TestCase):
             execution_control=ctrl, deploy_classifier=lambda: "DEPLOYED_PAPER",
         )
         trader.weekend_replay_mode = True
-        trader.bar_pipeline.get_completed_bars = MagicMock(return_value=bars[-60:])
-        px = bars[-1]["close"]
+        scan_bars = _make_bars(60, start_price=100.0, step=0.45)
+        trader.bar_pipeline.get_completed_bars = MagicMock(return_value=scan_bars)
+        px = scan_bars[-1]["close"]
         trader.fetch_market_quotes = MagicMock(return_value={
             "SPY": {"symbol": "SPY", "bid": px - 0.05, "ask": px + 0.05, "mid": px, "timestamp_epoch": datetime.now(timezone.utc).timestamp(), "feed": "iex"}
         })
-        asyncio.run(trader.run_scan_cycle())
+        with patch(
+            "sukoon.ops.autonomous_trader.USMarketCalendar.current_status",
+            return_value={"market_phase": "REGULAR_MARKET_OPEN", "is_regular_market_open": True, "indian_standard_time": "", "us_eastern_time": ""},
+        ):
+            asyncio.run(trader.run_scan_cycle())
         self.assertIsNotNone(trader.last_signal)
         self.assertEqual(trader.last_signal["action"], "BUY")
         self.assertEqual(len(port.orders), 1)
@@ -235,14 +270,14 @@ class TestAuditFixesV1(unittest.TestCase):
             self.assertEqual(q["gates"]["independent_ai_review"]["passed"], expected_ok, f"Failed for ({prop_v}, {crit_v}): {q}")
 
     def test_6_persisted_payload_hash_binding_rejects_post_qual_mutation(self):
-        bars = _make_bars(960, start_price=100.0, step=0.45)
+        bars = _make_qualifiable_bars(960, start_price=100.0)
         vols = [0.005 + (i % 5) * 0.005 for i in range(176)]
         mgr = StrategyEvolutionManager(persistence_path=None, ledger=self.ledger, cortex_runtime=_make_live_rt("APPROVE", "PASS"))
         mgr.strategies["AUTO_EMA_TREND_MOMENTUM"].universe = ["SPY"]
-        mgr.strategies["AUTO_EMA_TREND_MOMENTUM"].parameters = {"fast_period": 5, "slow_period": 15, "rsi_min": 40.0, "rsi_max": 95.0, "take_profit_pct": 2.2, "stop_loss_pct": 1.2}
+        mgr.strategies["AUTO_EMA_TREND_MOMENTUM"].parameters = {"fast_period": 5, "slow_period": 15, "rsi_min": 30.0, "rsi_max": 95.0, "take_profit_pct": 5.0, "stop_loss_pct": 3.0}
         mgr.save_to_disk()
         qual = mgr.evaluate_paper_qualification("AUTO_EMA_TREND_MOMENTUM", historical_bars=bars, market_volatility=vols)
-        self.assertTrue(qual["qualified"])
+        self.assertTrue(qual["qualified"], qual)
 
         # Mutate persisted parameters in DB after qualification -> deploy_strategy_to_paper must reject!
         with self.ledger.begin_immediate() as conn:

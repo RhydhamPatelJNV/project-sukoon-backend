@@ -238,6 +238,9 @@ const rpcHandler = httpAction(async (ctx, request) => {
       case "governance:getActiveDeployments":
         value = await ctx.runQuery(internal.governance.getActiveDeployments, {});
         break;
+      case "governance:queryActiveDeploymentsPage":
+        value = await ctx.runQuery(internal.governance.queryActiveDeploymentsPage, args as any);
+        break;
       case "governance:deployStrategyToPaper":
         value = await ctx.runMutation(internal.governance.deployStrategyToPaper, args as any);
         break;
@@ -255,9 +258,6 @@ const rpcHandler = httpAction(async (ctx, request) => {
         break;
       case "governance:recordIntegrityCheck":
         value = await ctx.runMutation(internal.governance.recordIntegrityCheck, args as any);
-        break;
-      case "governance:verifyIntegritySnapshot":
-        value = await ctx.runQuery(internal.governance.verifyIntegritySnapshot, {});
         break;
       case "governance:saveStrategyReviews":
         value = await ctx.runMutation(internal.governance.saveStrategyReviews, args as any);

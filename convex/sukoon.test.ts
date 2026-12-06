@@ -201,6 +201,104 @@ describe("Convex Sukoon core & governance invariants", () => {
     });
   });
 
+  it("atomically consumes reserved holdout in saveQualificationAndConsumeHoldout with idempotent retry and fail-closed conflicts", async () => {
+    const t = convexTest(schema, modules);
+    // 1. Unreserved holdout fails closed
+    const unreserved = await t.mutation(internal.governance.saveQualificationAndConsumeHoldout, {
+      qualification_id: "q-unres",
+      strategy_id: "S_ATOM",
+      strategy_version: "1.0",
+      parameter_hash: "ph1",
+      experiment_id: "exp1",
+      backtest_config_hash: "bh1",
+      code_version: "sha1",
+      decision: "PASS",
+      payload_json: "{}",
+      evaluated_at_utc: "2026-01-01T00:00:00Z",
+      attempt_id: "att-1",
+      holdout_key: "S_ATOM:2025-01-01:2025-02-01",
+      reservation_id: "res-missing",
+    });
+    expect(unreserved.holdout_conflict).toBe(true);
+    expect(unreserved.reason).toBe("HOLDOUT_NOT_RESERVED");
+
+    // 2. Reserve holdout
+    const res = await t.mutation(internal.governance.reserveHoldout, {
+      holdout_key: "S_ATOM:2025-01-01:2025-02-01",
+      reservation_id: "res-atom-1",
+      strategy_id: "S_ATOM",
+      strategy_version: "1.0",
+      parameter_hash: "ph1",
+      dataset_manifest_id: "m1",
+      start_epoch_ms: 1_735_689_600_000,
+      end_epoch_ms: 1_738_368_000_000,
+      embargo_ms: 86_400_000,
+      reserved_at_utc: "2026-01-01T00:00:00Z",
+    });
+    expect(res.reserved).toBe(true);
+
+    // 3. Wrong reservation_id rejected
+    const wrongRes = await t.mutation(internal.governance.saveQualificationAndConsumeHoldout, {
+      qualification_id: "q-wrong",
+      strategy_id: "S_ATOM",
+      strategy_version: "1.0",
+      parameter_hash: "ph1",
+      experiment_id: "exp1",
+      backtest_config_hash: "bh1",
+      code_version: "sha1",
+      decision: "PASS",
+      payload_json: "{}",
+      evaluated_at_utc: "2026-01-01T00:01:00Z",
+      attempt_id: "att-wrong",
+      holdout_key: "S_ATOM:2025-01-01:2025-02-01",
+      reservation_id: "res-other",
+    });
+    expect(wrongRes.holdout_conflict).toBe(true);
+    expect(wrongRes.reason).toBe("HOLDOUT_RESERVATION_MISMATCH");
+
+    // 4. Matching reservation transitions RESERVED -> CONSUMED atomically
+    const okRes = await t.mutation(internal.governance.saveQualificationAndConsumeHoldout, {
+      qualification_id: "q-ok-1",
+      strategy_id: "S_ATOM",
+      strategy_version: "1.0",
+      parameter_hash: "ph1",
+      experiment_id: "exp1",
+      backtest_config_hash: "bh1",
+      code_version: "sha1",
+      decision: "PASS",
+      payload_json: "{}",
+      evaluated_at_utc: "2026-01-01T00:02:00Z",
+      attempt_id: "att-ok",
+      holdout_key: "S_ATOM:2025-01-01:2025-02-01",
+      reservation_id: "res-atom-1",
+    });
+    expect(okRes.holdout_conflict).toBe(false);
+    expect(okRes.idempotent_retry).toBe(false);
+
+    // 5. Same-reservation retry is idempotent
+    const retryRes = await t.mutation(internal.governance.saveQualificationAndConsumeHoldout, {
+      qualification_id: "q-ok-1",
+      strategy_id: "S_ATOM",
+      strategy_version: "1.0",
+      parameter_hash: "ph1",
+      experiment_id: "exp1",
+      backtest_config_hash: "bh1",
+      code_version: "sha1",
+      decision: "PASS",
+      payload_json: "{}",
+      evaluated_at_utc: "2026-01-01T00:02:00Z",
+      attempt_id: "att-retry",
+      holdout_key: "S_ATOM:2025-01-01:2025-02-01",
+      reservation_id: "res-atom-1",
+    });
+    expect(retryRes.holdout_conflict).toBe(false);
+    expect(retryRes.idempotent_retry).toBe(true);
+
+    // 6. getPortfolioSnapshot returns only primary portfolio row
+    const snap: any = await t.query(internal.sukoon.getPortfolioSnapshot, {});
+    expect(Object.keys(snap)).toEqual(["portfolio"]);
+  });
+
   it("enforces gateway auth, streaming body limits, and allowlist in http.ts", async () => {
     const t = convexTest(schema, modules);
     process.env.SUKOON_CONVEX_GATEWAY_SECRET = "0123456789abcdef0123456789abcdef";

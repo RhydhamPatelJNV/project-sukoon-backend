@@ -149,8 +149,8 @@ class TestPhase7MarketDataCacheIsolation(unittest.TestCase):
         short_bars = [{"timestamp_utc": "2025-01-01T00:00:00Z", "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5, "volume": 1000}]
         long_bars = short_bars + [{"timestamp_utc": "2025-01-02T00:00:00Z", "open": 100.5, "high": 102.0, "low": 100.0, "close": 101.5, "volume": 1200}]
 
-        res_short = MagicMock(success=True, data={"bars": short_bars, "complete": True})
-        res_long = MagicMock(success=True, data={"bars": long_bars, "complete": True})
+        res_short = MagicMock(success=True, data={"bars": short_bars, "complete": True, "page_count": 1, "next_page_token": None}, error_code=None, error_message=None)
+        res_long = MagicMock(success=True, data={"bars": long_bars, "complete": True, "page_count": 1, "next_page_token": None}, error_code=None, error_message=None)
         broker.fetch_bars_checked.side_effect = [res_short, res_long]
 
         b1 = mgr.get_completed_bars(broker, "SPY", timeframe="1Day", days=5)

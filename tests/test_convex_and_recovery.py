@@ -82,6 +82,8 @@ class _InMemoryConvexBackend:
             }
         if path == "governance:getActiveDeployments":
             return [d for d in self.tables["strategy_deployments"] if d["state"] == "PAPER_ACTIVE"]
+        if path == "governance:queryActiveDeploymentsPage":
+            return {"items": [d for d in self.tables["strategy_deployments"] if d["state"] == "PAPER_ACTIVE"], "continue_cursor": None, "is_done": True}
         if path == "governance:verifyIntegritySnapshot":
             return {
                 "events": list(self.tables["event_ledger"]),

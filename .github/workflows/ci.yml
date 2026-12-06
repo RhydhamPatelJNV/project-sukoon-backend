@@ -61,3 +61,6 @@ jobs:
 
       - name: Typecheck Convex functions & schema
         run: npm run convex:typecheck
+
+      - name: Run Convex vitest suite
+        run: npm run test:convex

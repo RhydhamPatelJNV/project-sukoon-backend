@@ -191,21 +191,20 @@ class PaperPortfolio:
             state_history=item.get("state_history", []),
         )
 
-    def _paginate_convex_collection(self, op: str, limit: int = 200) -> List[Dict[str, Any]]:
-        """Reads an entire Convex collection via cursor pagination without 1000-row truncation."""
-        items: List[Dict[str, Any]] = []
+    def _iter_convex_pages(self, op: str, limit: int = 200):
+        """Yields bounded pages from a Convex cursor-paginated query without buffering the entire collection."""
         cursor: Optional[str] = None
         while True:
             page = self.ledger.convex.query(op, {"cursor": cursor, "limit": limit}) or {}
             batch = page.get("items") or []
-            items.extend(batch)
+            if batch:
+                yield batch
             if page.get("is_done", True):
                 break
             next_cursor = page.get("continue_cursor")
             if next_cursor is None or next_cursor == cursor:
                 raise PersistenceError(f"Convex pagination stalled on {op}")
             cursor = next_cursor
-        return items
 
     def _load_from_db(self) -> None:
         """Restores authoritative portfolio state, FIFO lots, idempotency keys, processed fills, and order intents."""
@@ -217,10 +216,57 @@ class PaperPortfolio:
                 rev0_doc = self.ledger.convex.query("sukoon:getAccountRevision", {}) or {}
                 r0 = int(rev0_doc.get("state_revision", 0))
                 snap = self.ledger.convex.query("sukoon:getPortfolioSnapshot", {}) or {}
-                lots_rows = self._paginate_convex_collection("sukoon:queryLotsPage")
-                order_rows = self._paginate_convex_collection("sukoon:queryOrdersPage")
-                processed_rows = self._paginate_convex_collection("sukoon:queryProcessedFillsPage")
-                idem_rows = self._paginate_convex_collection("sukoon:queryIdempotencyPage")
+
+                new_fifo_lots: Dict[str, List[Dict[str, Any]]] = {}
+                new_positions: Dict[str, Union[int, float]] = {}
+                new_cost_basis: Dict[str, float] = {}
+                for batch in self._iter_convex_pages("sukoon:queryLotsPage"):
+                    for lr in batch:
+                        sym = lr["symbol"]
+                        rem_q = Decimal(str(lr["remaining_qty"]))
+                        unit_c = Decimal(str(lr["unit_cost"]))
+                        if rem_q <= Decimal("0"):
+                            continue
+                        new_fifo_lots.setdefault(sym, []).append({
+                            "lot_id": lr["lot_id"],
+                            "qty": float(rem_q),
+                            "price": float(unit_c),
+                            "unit_cost": float(unit_c),
+                            "qty_dec": rem_q,
+                            "price_dec": unit_c,
+                            "unit_cost_dec": unit_c,
+                            "acquired_at_utc": lr["acquired_at_utc"],
+                            "order_id": lr["order_id"],
+                        })
+                for sym, lots in new_fifo_lots.items():
+                    lots.sort(key=lambda l: (str(l.get("acquired_at_utc", "")), str(l.get("lot_id", ""))))
+                    tot_q = sum((l["qty_dec"] for l in lots), Decimal("0"))
+                    tot_c = sum((l["qty_dec"] * l["unit_cost_dec"] for l in lots), Decimal("0"))
+                    if tot_q > Decimal("0"):
+                        new_positions[sym] = int(tot_q) if tot_q == tot_q.to_integral_value() else float(tot_q)
+                        new_cost_basis[sym] = float((tot_c / tot_q).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP))
+
+                new_orders: Dict[str, Order] = {}
+                for batch in self._iter_convex_pages("sukoon:queryOrdersPage"):
+                    for orow in batch:
+                        try:
+                            ord_obj = self._deserialize_order(json.loads(orow["payload_json"]))
+                        except Exception as exc:
+                            raise PersistenceError(
+                                f"Corrupt persisted Convex order_intent {orow.get('intent_id') or orow.get('client_order_id')}: {exc}"
+                            ) from exc
+                        new_orders[ord_obj.order_id] = ord_obj
+
+                new_processed: set[str] = set()
+                for batch in self._iter_convex_pages("sukoon:queryProcessedFillsPage"):
+                    for p in batch:
+                        new_processed.add(p["fill_uid"])
+
+                new_idem: Dict[str, str] = {}
+                for batch in self._iter_convex_pages("sukoon:queryIdempotencyPage"):
+                    for k in batch:
+                        new_idem[k["idempotency_key"]] = k["order_id"]
+
                 rev1_doc = self.ledger.convex.query("sukoon:getAccountRevision", {}) or {}
                 r1 = int(rev1_doc.get("state_revision", 0))
                 if r0 != r1:
@@ -230,7 +276,7 @@ class PaperPortfolio:
                         )
                     continue
 
-                self.state_revision = r1
+                # Commit temporary staged state atomically only after revision stability is confirmed
                 row = snap.get("portfolio")
                 if row and row.get("initial_cash") is not None and Decimal(str(row["initial_cash"])) > Decimal("0"):
                     self.initial_cash = float(Decimal(str(row["initial_cash"])))
@@ -239,44 +285,13 @@ class PaperPortfolio:
                     self.peak_equity = float(Decimal(str(row["peak_equity"])))
                     self.realized_pnl = Decimal(str(row["realized_pnl"]))
                     self.total_fees = Decimal(str(row["total_fees"]))
-                self.fifo_lots = {}
-                self.positions = {}
-                self.cost_basis = {}
-                for lr in lots_rows:
-                    sym = lr["symbol"]
-                    rem_q = Decimal(str(lr["remaining_qty"]))
-                    unit_c = Decimal(str(lr["unit_cost"]))
-                    if rem_q <= Decimal("0"):
-                        continue
-                    self.fifo_lots.setdefault(sym, []).append({
-                        "lot_id": lr["lot_id"],
-                        "qty": float(rem_q),
-                        "price": float(unit_c),
-                        "unit_cost": float(unit_c),
-                        "qty_dec": rem_q,
-                        "price_dec": unit_c,
-                        "unit_cost_dec": unit_c,
-                        "acquired_at_utc": lr["acquired_at_utc"],
-                        "order_id": lr["order_id"],
-                    })
-                for sym, lots in self.fifo_lots.items():
-                    lots.sort(key=lambda l: (str(l.get("acquired_at_utc", "")), str(l.get("lot_id", ""))))
-                    tot_q = sum((l["qty_dec"] for l in lots), Decimal("0"))
-                    tot_c = sum((l["qty_dec"] * l["unit_cost_dec"] for l in lots), Decimal("0"))
-                    if tot_q > Decimal("0"):
-                        self.positions[sym] = int(tot_q) if tot_q == tot_q.to_integral_value() else float(tot_q)
-                        self.cost_basis[sym] = float((tot_c / tot_q).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP))
-                self.orders = {}
-                for orow in order_rows:
-                    try:
-                        ord_obj = self._deserialize_order(json.loads(orow["payload_json"]))
-                    except Exception as exc:
-                        raise PersistenceError(
-                            f"Corrupt persisted Convex order_intent {orow.get('intent_id') or orow.get('client_order_id')}: {exc}"
-                        ) from exc
-                    self.orders[ord_obj.order_id] = ord_obj
-                self._processed_fill_ids = {p["fill_uid"] for p in processed_rows}
-                self.idempotency_keys = {k["idempotency_key"]: k["order_id"] for k in idem_rows}
+                self.state_revision = r1
+                self.fifo_lots = new_fifo_lots
+                self.positions = new_positions
+                self.cost_basis = new_cost_basis
+                self.orders = new_orders
+                self._processed_fill_ids = new_processed
+                self.idempotency_keys = new_idem
                 return
         conn = self.ledger._get_connection()
         try:
@@ -750,58 +765,139 @@ class PaperPortfolio:
             self.fifo_lots = prev_lots
             raise
 
+    @staticmethod
+    def _normalize_convex_fill(f: Dict[str, Any]) -> Dict[str, Any]:
+        inc_price = f.get("incremental_price") if f.get("incremental_price") is not None else f.get("fill_price")
+        fee_val = f.get("fee") if f.get("fee") is not None else f.get("commission")
+        ts_val = f.get("processed_at_utc") if f.get("processed_at_utc") is not None else f.get("timestamp_utc")
+        norm = {
+            "fill_uid": f.get("fill_uid"),
+            "order_id": f.get("order_id"),
+            "symbol": f.get("symbol"),
+            "action": f.get("action"),
+            "delta_qty": f.get("delta_qty"),
+            "incremental_price": inc_price,
+            "fee": fee_val,
+            "processed_at_utc": ts_val,
+            "account_sequence": f.get("account_sequence"),
+            "_creationTime": f.get("_creationTime", 0),
+        }
+        for req_field in ("fill_uid", "order_id", "symbol", "action", "delta_qty", "incremental_price", "fee", "processed_at_utc"):
+            if norm.get(req_field) is None or str(norm.get(req_field)).strip() == "":
+                raise PersistenceError(f"Corrupt Convex fill_event missing required field '{req_field}'")
+        return norm
+
+    @staticmethod
+    def _apply_fill_row_to_replay(replay: "PaperPortfolio", r: tuple) -> None:
+        qty_parsed = _parse_broker_qty(r[4])
+        qty_dec = Decimal(str(qty_parsed))
+        price_dec = Decimal(str(r[5]))
+        fee_dec = Decimal(str(r[6]))
+        if not (qty_dec.is_finite() and price_dec.is_finite() and fee_dec.is_finite()):
+            raise PersistenceError(f"Non-finite numeric field in fill_event '{r[0]}'")
+        if qty_dec <= 0 or price_dec <= 0 or fee_dec < 0:
+            raise PersistenceError(
+                f"Invalid fill_event quantities/prices in '{r[0]}': qty={qty_dec}, price={price_dec}, fee={fee_dec}"
+            )
+        fr = FillResult(
+            order_id=r[1],
+            symbol=r[2],
+            action=OrderAction(r[3]),
+            filled_qty=qty_parsed,
+            fill_price=float(price_dec),
+            commission=float(fee_dec),
+            slippage_bps=0.0,
+            is_complete=True,
+            timestamp_utc=r[7],
+        )
+        replay._update_position(fr)
+
     def rebuild_projections_from_fills(self) -> Dict[str, Any]:
-        """Replays append-only fill_events from durable storage to verify portfolio_state & positions consistency."""
+        """
+        Replays append-only fill_events from durable storage into a temporary projection
+        in bounded pages to verify portfolio_state & positions consistency.
+        Uses strictly increasing `account_sequence` when present, with a deliberate
+        legacy-ordering prefix for pre-sequence rows.
+        """
         if not self.ledger:
             return {"verified": True, "replayed_fills": 0, "cash_delta": 0.0, "position_mismatches": []}
-        if getattr(self.ledger, "backend_type", "sqlite") == "convex" and self.ledger.convex is not None:
-            fills_raw: List[Dict[str, Any]] = []
-            cursor: Optional[str] = None
-            while True:
-                page = self.ledger.convex.query("sukoon:queryFillsPage", {"cursor": cursor, "limit": 200}) or {}
-                items = page.get("items") or []
-                fills_raw.extend(items)
-                if page.get("is_done", True) or not items:
-                    break
-                cursor = page.get("continue_cursor")
-            # Normalize canonical and legacy field names without fabricating missing values
-            normalized_fills = []
-            for f in fills_raw:
-                inc_price = f.get("incremental_price") if f.get("incremental_price") is not None else f.get("fill_price")
-                fee_val = f.get("fee") if f.get("fee") is not None else f.get("commission")
-                ts_val = f.get("processed_at_utc") if f.get("processed_at_utc") is not None else f.get("timestamp_utc")
-                norm = {
-                    "fill_uid": f.get("fill_uid"),
-                    "order_id": f.get("order_id"),
-                    "symbol": f.get("symbol"),
-                    "action": f.get("action"),
-                    "delta_qty": f.get("delta_qty"),
-                    "incremental_price": inc_price,
-                    "fee": fee_val,
-                    "processed_at_utc": ts_val,
-                    "_creationTime": f.get("_creationTime", 0),
-                }
-                for req_field in ("fill_uid", "order_id", "symbol", "action", "delta_qty", "incremental_price", "fee", "processed_at_utc"):
-                    if norm.get(req_field) is None or str(norm.get(req_field)).strip() == "":
-                        raise PersistenceError(f"Corrupt Convex fill_event missing required field '{req_field}'")
-                normalized_fills.append(norm)
 
-            normalized_fills.sort(
-                key=lambda f: (str(f["processed_at_utc"]), float(f.get("_creationTime", 0)), str(f["fill_uid"]))
-            )
-            rows = [
-                (
-                    f["fill_uid"],
-                    f["order_id"],
-                    f["symbol"],
-                    f["action"],
-                    f["delta_qty"],
-                    f["incremental_price"],
-                    f["fee"],
-                    f["processed_at_utc"],
+        replay = PaperPortfolio(initial_cash=self.initial_cash, persistence_path=None, offline_mode=True, ledger=None)
+        replayed_count = 0
+
+        if getattr(self.ledger, "backend_type", "sqlite") == "convex" and self.ledger.convex is not None:
+            rev0 = int((self.ledger.convex.query("sukoon:getAccountRevision", {}) or {}).get("state_revision", 0))
+            in_sequenced_phase = False
+            last_seq = 0
+            seen_seqs: set[int] = set()
+            legacy_buffer: List[Dict[str, Any]] = []
+
+            def _flush_legacy_buffer() -> None:
+                nonlocal replayed_count
+                if not legacy_buffer:
+                    return
+                legacy_buffer.sort(
+                    key=lambda f: (str(f["processed_at_utc"]), float(f.get("_creationTime", 0)), str(f["fill_uid"]))
                 )
-                for f in normalized_fills
-            ]
+                for lf in legacy_buffer:
+                    self._apply_fill_row_to_replay(
+                        replay,
+                        (
+                            lf["fill_uid"],
+                            lf["order_id"],
+                            lf["symbol"],
+                            lf["action"],
+                            lf["delta_qty"],
+                            lf["incremental_price"],
+                            lf["fee"],
+                            lf["processed_at_utc"],
+                        ),
+                    )
+                    replayed_count += 1
+                legacy_buffer.clear()
+
+            for batch in self._iter_convex_pages("sukoon:queryFillsPage"):
+                for raw_f in batch:
+                    f = self._normalize_convex_fill(raw_f)
+                    seq_raw = f.get("account_sequence")
+                    if seq_raw is None:
+                        if in_sequenced_phase:
+                            raise PersistenceError(
+                                f"MISSING_ACCOUNT_SEQUENCE: unsequenced fill '{f['fill_uid']}' encountered in sequenced range"
+                            )
+                        legacy_buffer.append(f)
+                    else:
+                        seq = int(seq_raw)
+                        if seq <= 0:
+                            raise PersistenceError(f"INVALID_ACCOUNT_SEQUENCE:{seq}")
+                        if not in_sequenced_phase:
+                            _flush_legacy_buffer()
+                            in_sequenced_phase = True
+                        if seq in seen_seqs or seq <= last_seq:
+                            raise PersistenceError(
+                                f"DUPLICATE_OR_OUT_OF_ORDER_ACCOUNT_SEQUENCE: seq={seq} last_seq={last_seq}"
+                            )
+                        seen_seqs.add(seq)
+                        last_seq = seq
+                        self._apply_fill_row_to_replay(
+                            replay,
+                            (
+                                f["fill_uid"],
+                                f["order_id"],
+                                f["symbol"],
+                                f["action"],
+                                f["delta_qty"],
+                                f["incremental_price"],
+                                f["fee"],
+                                f["processed_at_utc"],
+                            ),
+                        )
+                        replayed_count += 1
+
+            _flush_legacy_buffer()
+            rev1 = int((self.ledger.convex.query("sukoon:getAccountRevision", {}) or {}).get("state_revision", 0))
+            if rev0 != rev1:
+                raise PersistenceError(f"REPLAY_REVISION_UNSTABLE: state_revision changed {rev0} -> {rev1} during fill replay")
         else:
             conn = self.ledger._get_connection()
             try:
@@ -811,29 +907,9 @@ class PaperPortfolio:
             finally:
                 if self.ledger._shared_conn is None:
                     conn.close()
-
-        replay = PaperPortfolio(initial_cash=self.initial_cash, persistence_path=None, offline_mode=True, ledger=None)
-        for r in rows:
-            qty_parsed = _parse_broker_qty(r[4])
-            qty_dec = Decimal(str(qty_parsed))
-            price_dec = Decimal(str(r[5]))
-            fee_dec = Decimal(str(r[6]))
-            if not (qty_dec.is_finite() and price_dec.is_finite() and fee_dec.is_finite()):
-                raise PersistenceError(f"Non-finite numeric field in fill_event '{r[0]}'")
-            if qty_dec <= 0 or price_dec <= 0 or fee_dec < 0:
-                raise PersistenceError(f"Invalid fill_event quantities/prices in '{r[0]}': qty={qty_dec}, price={price_dec}, fee={fee_dec}")
-            fr = FillResult(
-                order_id=r[1],
-                symbol=r[2],
-                action=OrderAction(r[3]),
-                filled_qty=qty_parsed,
-                fill_price=float(price_dec),
-                commission=float(fee_dec),
-                slippage_bps=0.0,
-                is_complete=True,
-                timestamp_utc=r[7],
-            )
-            replay._update_position(fr)
+            for r in rows:
+                self._apply_fill_row_to_replay(replay, r)
+                replayed_count += 1
 
         cash_delta = round(abs(replay.cash - self.cash), 4)
         mismatches = []
@@ -845,7 +921,7 @@ class PaperPortfolio:
                 mismatches.append(f"{sym}: replayed={rq} vs live={lq}")
         return {
             "verified": cash_delta <= 0.01 and len(mismatches) == 0,
-            "replayed_fills": len(rows),
+            "replayed_fills": replayed_count,
             "cash_delta": cash_delta,
             "position_mismatches": mismatches,
         }

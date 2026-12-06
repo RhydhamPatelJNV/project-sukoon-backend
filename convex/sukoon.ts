@@ -730,12 +730,7 @@ export const getPortfolioSnapshot = internalQuery({
       .query("portfolio_state")
       .withIndex("by_account_key", (q) => q.eq("account_key", "primary"))
       .first();
-    const lots = await ctx.db.query("fifo_lots").take(1000);
-    const orders = await ctx.db.query("order_intents").take(1000);
-    const fills = await ctx.db.query("fill_events").order("asc").take(1000);
-    const processed = await ctx.db.query("processed_fills").take(1000);
-    const idempotency = await ctx.db.query("idempotency_keys").take(1000);
-    return { portfolio, lots, orders, fills, processed, idempotency };
+    return { portfolio };
   },
 });
 

@@ -176,12 +176,40 @@ def is_session_jti_revoked(jti: str, ledger: Any = None) -> bool:
     return True
 
 
+def _is_trusted_proxy_peer(peer_ip: str) -> bool:
+    import ipaddress
+    try:
+        peer_addr = ipaddress.ip_address(peer_ip)
+    except ValueError:
+        return False
+
+    cidrs_raw = os.getenv("SUKOON_TRUSTED_PROXY_CIDRS", "").strip()
+    if cidrs_raw:
+        for entry in cidrs_raw.split(","):
+            entry = entry.strip()
+            if not entry:
+                continue
+            try:
+                if peer_addr in ipaddress.ip_network(entry, strict=False):
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    if os.getenv("SUKOON_TRUSTED_INGRESS_GUARANTEED", "").strip() == "1":
+        return True
+
+    trust_env = os.getenv("SUKOON_TRUST_PROXY_HEADERS", "").strip() == "1" or os.getenv("RENDER", "").lower() == "true"
+    if trust_env and (peer_addr.is_private or peer_addr.is_loopback):
+        return True
+    return False
+
+
 def _client_throttle_key(request: Request) -> str:
     import ipaddress
-    trust_proxy = os.getenv("SUKOON_TRUST_PROXY_HEADERS", "").strip() == "1" or os.getenv("RENDER", "").lower() == "true"
     peer_ip = request.client.host if request.client else "degraded_unknown_peer"
     ip = peer_ip
-    if trust_proxy:
+    if _is_trusted_proxy_peer(peer_ip):
         cf_ip = (request.headers.get("CF-Connecting-IP") or "").strip()
         if cf_ip:
             try:

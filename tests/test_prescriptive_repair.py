@@ -192,21 +192,41 @@ class TestPrescriptivePersonalTradingRepair(unittest.TestCase):
                 model_runtime_id="groq-cloud", model_id="qwen/qwen3.8-27b",
             )
 
+        import math
+        base = datetime(2025, 1, 2, 14, 30, tzinfo=timezone.utc)
+        qual_bars = []
+        px = 100.0
+        for i in range(960):
+            delta = 0.6 * math.sin(2 * math.pi * (i % 24) / 24.0) + 0.45
+            o = round(px, 4)
+            c = round(max(10.0, px + delta), 4)
+            qual_bars.append({
+                "timestamp_utc": (base + timedelta(days=i)).isoformat(),
+                "open": o,
+                "high": round(max(o, c) + 0.3, 4),
+                "low": round(min(o, c) - 0.3, 4),
+                "close": c,
+                "volume": 500000,
+            })
+            px = c
+
         live_rt.execute_specialist_task.side_effect = _fake_exec
         l_fresh = EventLedger(db_path=os.path.join(self.tmpdir.name, "fresh_qual.db"))
         mgr = StrategyEvolutionManager(persistence_path=None, ledger=l_fresh, cortex_runtime=live_rt)
         mgr.strategies["AUTO_EMA_TREND_MOMENTUM"].universe = ["SPY"]
-        mgr.strategies["AUTO_EMA_TREND_MOMENTUM"].parameters = {"fast_period": 5, "slow_period": 15, "rsi_min": 40.0, "rsi_max": 95.0, "take_profit_pct": 2.2, "stop_loss_pct": 1.2}
+        mgr.strategies["AUTO_EMA_TREND_MOMENTUM"].parameters = {"fast_period": 5, "slow_period": 15, "rsi_min": 30.0, "rsi_max": 95.0, "take_profit_pct": 5.0, "stop_loss_pct": 3.0}
         mgr.save_to_disk()
 
         # Pass volatility points matching holdout
-        bt_preview = split_chronological_bars(bars)["holdout"]
+        bt_preview = split_chronological_bars(qual_bars)["holdout"]
         from sukoon.research.backtest import BacktestEngine
         bt_len = len(BacktestEngine.run_historical_backtest(bt_preview, factor_type="MOMENTUM", parameters=mgr.strategies["AUTO_EMA_TREND_MOMENTUM"].parameters)["periodic_returns"])
         vols_exact = [0.005 + (i % 5) * 0.005 for i in range(bt_len)]
 
-        qual = mgr.evaluate_paper_qualification("AUTO_EMA_TREND_MOMENTUM", historical_bars=bars, market_volatility=vols_exact)
+        qual = mgr.evaluate_paper_qualification("AUTO_EMA_TREND_MOMENTUM", historical_bars=qual_bars, market_volatility=vols_exact)
         self.assertTrue(qual["qualified"], qual)
+        self.assertEqual(qual["gates"]["cscv_pbo"]["candidate_count"], 20)
+        self.assertLessEqual(qual["gates"]["cscv_pbo"]["pbo"], 0.20)
         self.assertEqual(mgr.strategies["AUTO_EMA_TREND_MOMENTUM"].lifecycle, StrategyLifecycle.PAPER_QUALIFICATION)
 
         # Wrong env or unverified durable storage rejected

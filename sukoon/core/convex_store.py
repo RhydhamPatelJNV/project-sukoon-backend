@@ -270,6 +270,7 @@ class ConvexStore:
         evaluated_at_utc: str,
         attempt_id: str,
         holdout_key: Optional[str] = None,
+        reservation_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         args: Dict[str, Any] = {
             "qualification_id": qualification_id,
@@ -286,6 +287,8 @@ class ConvexStore:
         }
         if holdout_key is not None:
             args["holdout_key"] = holdout_key
+        if reservation_id is not None:
+            args["reservation_id"] = reservation_id
         result = self.mutation("governance:saveQualificationAndConsumeHoldout", args)
         return result if isinstance(result, dict) else {"ok": True, "holdout_conflict": False}
 

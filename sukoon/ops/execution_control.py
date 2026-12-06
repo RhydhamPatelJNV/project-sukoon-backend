@@ -594,12 +594,12 @@ class ExecutionControl:
                                 and list(sp.get("universe", [])) == list(dep.get("universe", []))
                                 and str(sp.get("timeframe", "")) == dep.get("timeframe")
                             )
-                        from sukoon.core.convex_store import get_runtime_build_sha, get_deployment_classification
+                        from sukoon.core.convex_store import get_runtime_build_sha
                         try:
                             runtime_sha = get_runtime_build_sha()
                         except RuntimeError:
                             runtime_sha = ""
-                        is_deployed_paper = get_deployment_classification() == "DEPLOYED_PAPER"
+                        is_deployed_paper = self.readiness_gate.deploy_classifier() == "DEPLOYED_PAPER"
                         build_mismatch = is_deployed_paper and (not runtime_sha or dep.get("code_version") != runtime_sha)
                         if (
                             not q_row

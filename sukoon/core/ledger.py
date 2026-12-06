@@ -1391,7 +1391,7 @@ class EventLedger:
             orders = _paginate_all("sukoon:queryOrdersPage")
             fills = _paginate_all("sukoon:queryFillsPage")
             lots = _paginate_all("sukoon:queryLotsPage")
-            active_deps = self.convex.query("governance:getActiveDeployments", {}) or []
+            active_deps = _paginate_all("governance:queryActiveDeploymentsPage")
             snap_ps = (self.convex.query("sukoon:getPortfolioSnapshot", {}) or {}).get("portfolio")
 
             rev1 = int((self.convex.query("sukoon:getAccountRevision", {}) or {}).get("state_revision", 0))
@@ -1444,6 +1444,7 @@ class EventLedger:
             result = {
                 "intact": intact,
                 "is_partial": False,
+                "is_complete": True,
                 "sqlite_integrity": "convex_ok",
                 "foreign_key_violations": 0,
                 "total_events": total_events,

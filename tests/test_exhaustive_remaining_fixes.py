@@ -77,10 +77,15 @@ class TestPhase3And4FillReplayCountPaginationIntegrity(unittest.TestCase):
         pf.cash = 200000.0 - (1100 * 100.0)
         pf.positions = {"SPY": 1100}
         mock_convex.query.reset_mock()
-        mock_convex.query.side_effect = [
+        pages_iter = iter([
             {"items": page1, "continue_cursor": "c1", "is_done": False},
             {"items": page2, "continue_cursor": "c2", "is_done": True},
-        ]
+        ])
+        mock_convex.query.side_effect = lambda op, args=None: (
+            {"state_revision": 0} if op == "sukoon:getAccountRevision"
+            else next(pages_iter) if op == "sukoon:queryFillsPage"
+            else {}
+        )
 
         res = pf.rebuild_projections_from_fills()
         self.assertTrue(res["verified"])
@@ -135,6 +140,8 @@ class TestPhase3And4FillReplayCountPaginationIntegrity(unittest.TestCase):
                 return {"items": [], "continue_cursor": None, "is_done": True}
             if op == "governance:getActiveDeployments":
                 return []
+            if op == "governance:queryActiveDeploymentsPage":
+                return {"items": [], "continue_cursor": None, "is_done": True}
             if op == "sukoon:getPortfolioSnapshot":
                 return {"portfolio": None}
             return {}
@@ -162,7 +169,12 @@ class TestPhase6And7MultiAssetNetReturnAndCoverage(unittest.TestCase):
             {"timestamp_utc": "2025-01-01T00:00:00Z", "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5, "volume": 1000},
             {"timestamp_utc": "2025-01-03T00:00:00Z", "open": 100.5, "high": 102.0, "low": 100.0, "close": 101.5, "volume": 1200},
         ]
-        broker.fetch_bars_checked.return_value = MagicMock(success=True, data={"bars": short_bars, "complete": True})
+        broker.fetch_bars_checked.return_value = MagicMock(
+            success=True,
+            data={"bars": short_bars, "complete": True, "page_count": 1, "next_page_token": None},
+            error_code=None,
+            error_message=None,
+        )
         with self.assertRaises(RuntimeError) as ctx:
             mgr.get_completed_bars(broker, "SPY", timeframe="1Day", days=365, require_full_coverage=True)
         self.assertIn("Incomplete history coverage", str(ctx.exception))
