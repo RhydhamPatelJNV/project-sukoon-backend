@@ -11,7 +11,7 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterator, List, Optional
-from sukoon.core.events import EventEnvelope
+from sukoon.core.events import EventEnvelope, EventType
 
 
 def resolve_database_path(db_path: str = ":memory:", database_url: Optional[str] = None) -> str:
