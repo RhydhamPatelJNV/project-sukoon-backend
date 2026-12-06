@@ -1113,6 +1113,31 @@ class EventLedger:
         limit: int = 100,
         offset: int = 0
     ) -> List[EventEnvelope]:
+        if self.backend_type == "convex" and self.convex is not None:
+            args: Dict[str, Any] = {"limit": limit + offset}
+            if event_type:
+                args["event_type"] = event_type
+            rows = self.convex.query("sukoon:queryEvents", args) or []
+            envelopes: List[EventEnvelope] = []
+            for r in rows:
+                env_val = str(r.get("environment", ""))
+                if environment and env_val.upper() != environment.upper():
+                    continue
+                envelopes.append(
+                    EventEnvelope(
+                        event_id=r["event_id"],
+                        event_type=EventType(r["event_type"]),
+                        schema_version=int(r.get("schema_version", 1)),
+                        occurred_at_utc=r["occurred_at_utc"],
+                        received_at_utc=r.get("recorded_at_utc", r["occurred_at_utc"]),
+                        source=r["source"],
+                        environment=env_val,
+                        correlation_id=r["correlation_id"],
+                        payload_hash=r["payload_hash"],
+                        payload=json.loads(r.get("payload_json", "{}")),
+                    )
+                )
+            return envelopes[offset : offset + limit]
         query = "SELECT * FROM event_ledger WHERE 1=1"
         params: List[Any] = []
         if event_type:
@@ -1132,6 +1157,9 @@ class EventLedger:
         return results
 
     def count(self) -> int:
+        if self.backend_type == "convex" and self.convex is not None:
+            rows = self.convex.query("sukoon:queryEvents", {"limit": 10000}) or []
+            return len(rows)
         conn = self._get_connection()
         count = conn.execute("SELECT COUNT(*) FROM event_ledger").fetchone()[0]
         if self._shared_conn is None:
