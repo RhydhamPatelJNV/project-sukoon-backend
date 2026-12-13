@@ -1355,14 +1355,31 @@ class TestAuditedFixesComplete(unittest.TestCase):
 
         # Non-trading day (weekend/holiday) fails closed for reset_daily_baseline
         from sukoon.core.clock import SukoonClock
+        from sukoon.orders.alpaca_broker import BrokerQueryResult
+        mock_cal_broker = MagicMock()
+        mock_cal_broker.is_configured = True
+        mock_cal_broker.is_paper_endpoint = True
+        mock_cal_broker.fetch_account_checked.return_value = BrokerQueryResult(success=True, data={"cash": str(port.cash)})
+        mock_cal_broker.fetch_positions_checked.return_value = BrokerQueryResult(success=True, data=[{"symbol": "AAPL", "qty": "10"}])
+        mock_cal_broker.fetch_orders_checked.return_value = BrokerQueryResult(success=True, data=[])
+        port.alpaca_broker = mock_cal_broker
+
         session_ts = "2026-01-05T14:29:50+00:00"
         port.clock = SukoonClock(datetime(2026, 1, 3, 14, 28, 0, tzinfo=timezone.utc))  # Saturday
+        mock_cal_broker.fetch_calendar_checked.return_value = BrokerQueryResult(
+            success=True, data=[], retrieved_at=datetime(2026, 1, 3, 14, 27, 50, tzinfo=timezone.utc)
+        )
         with self.assertRaises(RuntimeError):
             port.reset_daily_baseline({"AAPL": {"price": 115.0, "quoted_at_utc": "2026-01-03T14:27:50+00:00", "feed": "iex", "source_adapter": "alpaca_market_data"}})
         self.assertEqual(port.start_of_day_equity, 10_000.0)
 
         # Valid trading day in pre-open window (Monday 2026-01-05 09:29:59 EST) syncs calendar and calls sukoon:resetDailyEquityBaseline
         port.clock = SukoonClock(datetime(2026, 1, 5, 14, 29, 59, tzinfo=timezone.utc))
+        mock_cal_broker.fetch_calendar_checked.return_value = BrokerQueryResult(
+            success=True,
+            data=[{"date": "2026-01-05", "open": "09:30", "close": "16:00"}],
+            retrieved_at=datetime(2026, 1, 5, 14, 29, 0, tzinfo=timezone.utc),
+        )
         rst = port.reset_daily_baseline({"AAPL": {"price": 115.0, "quoted_at_utc": session_ts, "feed": "iex", "source_adapter": "alpaca_market_data"}}, operator="op-1")
         self.assertTrue(rst["ok"])
         self.assertEqual(port.start_of_day_equity, 10150.0)
@@ -1558,12 +1575,30 @@ class TestAuditedFixesComplete(unittest.TestCase):
                     "state_revision": self.rev,
                 }
 
+        from sukoon.orders.alpaca_broker import BrokerQueryResult
         ledger = MagicMock()
         ledger.backend_type = "convex"
         ledger.convex = _ResetConvex()
+        cal_broker = MagicMock()
+        cal_broker.is_configured = True
+        cal_broker.is_paper_endpoint = True
+        cal_broker.fetch_account_checked.return_value = BrokerQueryResult(success=True, data={"cash": "10500.0"})
+        cal_broker.fetch_positions_checked.return_value = BrokerQueryResult(success=True, data=[])
+        cal_broker.fetch_orders_checked.return_value = BrokerQueryResult(success=True, data=[])
+
+        def _cal_for(d_str, is_open=True, open_t="09:30", close_t="16:00", age_s=30, success=True):
+            now_d = port.clock.now()
+            return BrokerQueryResult(
+                success=success,
+                data=([{"date": d_str, "open": open_t, "close": close_t}] if is_open else []) if success else None,
+                retrieved_at=now_d - timedelta(seconds=age_s),
+                error_code=None if success else "TIMEOUT",
+            )
+
         port = PaperPortfolio(initial_cash=10_000.0, persistence_path=None, ledger=ledger, offline_mode=True)
         port.cash = 10_500.0
         port.peak_equity = 12_000.0
+        port.alpaca_broker = cal_broker
 
         # Outside window: 09:24:59 ET, 09:30:00 ET (post-open boundary), and midday 12:00 ET rejected
         for dt_utc in [
@@ -1572,20 +1607,43 @@ class TestAuditedFixesComplete(unittest.TestCase):
             datetime(2026, 1, 5, 17, 0, 0, tzinfo=timezone.utc),
         ]:
             port.clock = SukoonClock(dt_utc)
+            cal_broker.fetch_calendar_checked.return_value = _cal_for("2026-01-05")
             with self.assertRaises(RuntimeError):
                 port.reset_daily_baseline({}, operator="cron")
 
-        # Holiday (2026-01-01 New Year's Day) and Weekend (2026-01-03 Sat) rejected
+        # Holiday (2026-01-01), Weekend (2026-01-03 Sat), and exceptional closure omitted by Alpaca -> rejected
         for dt_utc in [
             datetime(2026, 1, 1, 14, 28, 0, tzinfo=timezone.utc),
             datetime(2026, 1, 3, 14, 28, 0, tzinfo=timezone.utc),
+            datetime(2026, 1, 2, 14, 28, 0, tzinfo=timezone.utc),
         ]:
             port.clock = SukoonClock(dt_utc)
+            cal_broker.fetch_calendar_checked.return_value = _cal_for(dt_utc.strftime("%Y-%m-%d"), is_open=False)
+            with self.assertRaises(RuntimeError):
+                port.reset_daily_baseline({}, operator="cron")
+
+        # Provider failure, stale (>300s), malformed times, and contradictory duplicate rows -> rejected (no local fallback!)
+        port.clock = SukoonClock(datetime(2026, 1, 5, 14, 28, 0, tzinfo=timezone.utc))
+        for bad_cal in [
+            _cal_for("2026-01-05", success=False),
+            _cal_for("2026-01-05", age_s=301),
+            _cal_for("2026-01-05", open_t="16:00", close_t="09:30"),
+            BrokerQueryResult(
+                success=True,
+                data=[
+                    {"date": "2026-01-05", "open": "09:30", "close": "16:00"},
+                    {"date": "2026-01-05", "open": "09:30", "close": "13:00"},
+                ],
+                retrieved_at=port.clock.now() - timedelta(seconds=10),
+            ),
+        ]:
+            cal_broker.fetch_calendar_checked.return_value = bad_cal
             with self.assertRaises(RuntimeError):
                 port.reset_daily_baseline({}, operator="cron")
 
         # Order already recorded today -> rejected
         port.clock = SukoonClock(datetime(2026, 1, 5, 14, 29, 59, tzinfo=timezone.utc))
+        cal_broker.fetch_calendar_checked.return_value = _cal_for("2026-01-05")
         o = Order.create("S1", "1.0.0", "AAPL", OrderAction.BUY, 1, OrderType.LIMIT, 100.0, environment="PAPER")
         o.created_at_utc = "2026-01-05T14:26:00+00:00"
         port.orders[o.order_id] = o
@@ -1611,8 +1669,9 @@ class TestAuditedFixesComplete(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             port.reset_daily_baseline({}, operator="cron")
 
-        # DST transition pre-open (2026-03-09 09:29:59 EDT = 13:29:59 UTC) succeeds
+        # DST transition pre-open with early close (2026-03-09 09:29:59 EDT = 13:29:59 UTC, close 13:00) succeeds
         port.clock = SukoonClock(datetime(2026, 3, 9, 13, 29, 59, tzinfo=timezone.utc))
+        cal_broker.fetch_calendar_checked.return_value = _cal_for("2026-03-09", close_t="13:00")
         rst_dst = port.reset_daily_baseline({}, operator="cron")
         self.assertTrue(rst_dst["ok"])
 
@@ -1810,8 +1869,16 @@ class TestAuditedFixesComplete(unittest.TestCase):
         class _PagedConvex:
             def __init__(self, mode="normal"):
                 self.mode = mode
+                self.rev = 1
+                self.rev_reads = 0
 
             def query(self, path, args=None):
+                if path == "sukoon:getOrphanReconciliationRevision":
+                    if self.mode == "concurrent_write":
+                        self.rev_reads += 1
+                        # Revision advances on every second read (between rev0 and rev1)
+                        return {"revision": self.rev + (1 if self.rev_reads % 2 == 0 else 0), "updated_at_utc": None}
+                    return {"revision": self.rev, "updated_at_utc": None}
                 if path != "sukoon:listBrokerOrphanReconciliationsPage":
                     if path == "sukoon:getAccountRevision":
                         return {"state_revision": 0}
@@ -1849,8 +1916,8 @@ class TestAuditedFixesComplete(unittest.TestCase):
         })
         self.assertTrue(port.has_unresolved_orphan_reconciliations())
 
-        # 4. Incomplete/stalled cursor, missing cursor, and query failure -> all fail closed (True)
-        for bad_mode in ("stalled", "missing_cursor", "error"):
+        # 4. Incomplete/stalled cursor, missing cursor, concurrent write during pagination, and query failure -> all fail closed (True)
+        for bad_mode in ("stalled", "missing_cursor", "concurrent_write", "error"):
             ledger.convex = _PagedConvex(bad_mode)
             self.assertTrue(port.has_unresolved_orphan_reconciliations())
 
@@ -1948,6 +2015,125 @@ class TestAuditedFixesComplete(unittest.TestCase):
         )
         self.assertFalse(d_above_dd.approved)
         self.assertFalse(d_above_dd.check_results["trailing_drawdown_ok"])
+
+        # Order-notional and concentration boundaries using exact Decimal (no float rounding)
+        guard2 = SukoonGuardianEngine(
+            policy=GuardianPolicy(max_order_notional=1000.0, max_position_pct=0.25),
+        )
+        # Just below max_order_notional=1000 -> approved
+        o_below_notional = Order.create("S1", "1.0.0", "AAPL", OrderAction.BUY, 1, OrderType.LIMIT, 999.9999999999, environment="PAPER")
+        d_n_below = guard2.evaluate_order(
+            order=o_below_notional, current_cash=10_000.0, portfolio_equity=10_000.0, current_position_qty=0,
+            latest_quote_age_seconds=1.0, is_reconciled=True,
+            intraday_loss_pct=Decimal("0"), trailing_drawdown_pct=Decimal("0"),
+            active_feed="iex", quote_spread_pct=0.001, current_mark_price=100.0,
+        )
+        self.assertTrue(d_n_below.approved)
+
+        # Exactly at max_order_notional=1000 -> approved (<= cap)
+        o_at_notional = Order.create("S1", "1.0.0", "AAPL", OrderAction.BUY, 1, OrderType.LIMIT, 1000.0, environment="PAPER")
+        d_n_at = guard2.evaluate_order(
+            order=o_at_notional, current_cash=10_000.0, portfolio_equity=10_000.0, current_position_qty=0,
+            latest_quote_age_seconds=1.0, is_reconciled=True,
+            intraday_loss_pct=Decimal("0"), trailing_drawdown_pct=Decimal("0"),
+            active_feed="iex", quote_spread_pct=0.001, current_mark_price=100.0,
+        )
+        self.assertTrue(d_n_at.approved)
+
+        # Just above max_order_notional=1000 -> vetoed
+        o_above_notional = Order.create("S1", "1.0.0", "AAPL", OrderAction.BUY, 1, OrderType.LIMIT, 1000.0000000001, environment="PAPER")
+        d_n_above = guard2.evaluate_order(
+            order=o_above_notional, current_cash=10_000.0, portfolio_equity=10_000.0, current_position_qty=0,
+            latest_quote_age_seconds=1.0, is_reconciled=True,
+            intraday_loss_pct=Decimal("0"), trailing_drawdown_pct=Decimal("0"),
+            active_feed="iex", quote_spread_pct=0.001, current_mark_price=100.0,
+        )
+        self.assertFalse(d_n_above.approved)
+        self.assertFalse(d_n_above.check_results["order_notional_ok"])
+
+        # Concentration: equity=4000, max_position_pct=0.25 => cap=1000; current_qty=5*100=500, pending=250, new=250.0000000001 -> vetoed
+        o_conc_above = Order.create("S1", "1.0.0", "AAPL", OrderAction.BUY, 2.500000000001, OrderType.LIMIT, 100.0, environment="PAPER")
+        d_c_above = guard2.evaluate_order(
+            order=o_conc_above, current_cash=4_000.0, portfolio_equity=4_000.0, current_position_qty=5,
+            latest_quote_age_seconds=1.0, is_reconciled=True,
+            intraday_loss_pct=Decimal("0"), trailing_drawdown_pct=Decimal("0"),
+            active_feed="iex", quote_spread_pct=0.001, pending_buy_notional=250.0, current_mark_price=100.0,
+        )
+        self.assertFalse(d_c_above.approved)
+        self.assertFalse(d_c_above.check_results["position_concentration_ok"])
+
+        # Malformed Decimal string / NaN / Inf / bool inputs -> vetoed fail-closed
+        for bad_val in ("not-a-decimal", float("nan"), float("inf"), True):
+            d_bad = guard2.evaluate_order(
+                order=o_at_notional, current_cash=10_000.0, portfolio_equity=10_000.0, current_position_qty=0,
+                latest_quote_age_seconds=1.0, is_reconciled=True,
+                intraday_loss_pct=bad_val, trailing_drawdown_pct=Decimal("0"),  # type: ignore[arg-type]
+                active_feed="iex", quote_spread_pct=0.001, current_mark_price=100.0,
+            )
+            self.assertFalse(d_bad.approved)
+            self.assertFalse(d_bad.check_results["valid_account_inputs"])
+
+    def test_alpaca_before_order_id_pagination_shared_timestamps_and_failures(self):
+        from sukoon.orders.alpaca_broker import AlpacaPaperBroker, BrokerQueryResult
+        from sukoon.orders.paper_adapter import PaperPortfolio
+
+        broker = AlpacaPaperBroker(api_key="test-key", secret_key="test-secret", base_url="https://paper-api.alpaca.markets")
+        # 5 orders across 3 pages (limit=2) where 3 orders share exact boundary timestamp "2026-01-05T14:30:00Z"
+        orders_all = [
+            {"id": "ord-5", "created_at": "2026-01-05T14:31:00Z", "symbol": "AAPL", "side": "buy", "qty": "1", "status": "filled"},
+            {"id": "ord-4", "created_at": "2026-01-05T14:30:00Z", "symbol": "AAPL", "side": "buy", "qty": "1", "status": "filled"},
+            {"id": "ord-3", "created_at": "2026-01-05T14:30:00Z", "symbol": "MSFT", "side": "buy", "qty": "1", "status": "filled"},
+            {"id": "ord-2", "created_at": "2026-01-05T14:30:00Z", "symbol": "NVDA", "side": "buy", "qty": "1", "status": "filled"},
+            {"id": "ord-1", "created_at": "2026-01-05T14:29:00Z", "symbol": "SPY", "side": "buy", "qty": "1", "status": "filled"},
+        ]
+
+        def _checked_get(qs, expect_type=list):
+            if "before_order_id=" not in qs:
+                return BrokerQueryResult(success=True, data=orders_all[0:2], retrieved_at=datetime.now(timezone.utc))
+            if "before_order_id=ord-4" in qs:
+                return BrokerQueryResult(success=True, data=orders_all[2:4], retrieved_at=datetime.now(timezone.utc))
+            if "before_order_id=ord-2" in qs:
+                return BrokerQueryResult(success=True, data=orders_all[4:5], retrieved_at=datetime.now(timezone.utc))
+            return BrokerQueryResult(success=True, data=[], retrieved_at=datetime.now(timezone.utc))
+
+        broker._checked_get = _checked_get  # type: ignore[method-assign]
+        res = broker.fetch_orders_checked(status="all", limit=2, max_pages=10)
+        self.assertTrue(res.success)
+        self.assertEqual([o["id"] for o in res.data], ["ord-5", "ord-4", "ord-3", "ord-2", "ord-1"])
+
+        # Repeated/non-advancing cursor -> success=False (PAGINATION_CURSOR_STALLED)
+        broker._checked_get = lambda qs, expect_type=list: BrokerQueryResult(  # type: ignore[method-assign]
+            success=True,
+            data=[{"id": "ord-same-1", "created_at": "2026-01-05T14:30:00Z"}, {"id": "ord-same-2", "created_at": "2026-01-05T14:30:00Z"}],
+            retrieved_at=datetime.now(timezone.utc),
+        )
+        res_stalled = broker.fetch_orders_checked(status="all", limit=2, max_pages=5)
+        self.assertFalse(res_stalled.success)
+        self.assertEqual(res_stalled.error_code, "PAGINATION_CURSOR_STALLED")
+
+        # Max pages exhaustion -> success=False (PAGINATION_INCOMPLETE)
+        page_counter = {"n": 0}
+        def _infinite_pages(qs, expect_type=list):
+            page_counter["n"] += 1
+            n = page_counter["n"]
+            return BrokerQueryResult(success=True, data=[{"id": f"o-{n}-a"}, {"id": f"o-{n}-b"}], retrieved_at=datetime.now(timezone.utc))
+        broker._checked_get = _infinite_pages  # type: ignore[method-assign]
+        res_max = broker.fetch_orders_checked(status="all", limit=2, max_pages=3)
+        self.assertFalse(res_max.success)
+        self.assertEqual(res_max.error_code, "PAGINATION_INCOMPLETE")
+
+        # Reconciliation treats pagination failure as failure (is_synchronized=False)
+        broker.fetch_account_checked = lambda: BrokerQueryResult(success=True, data={"cash": "100000.0"})  # type: ignore[method-assign]
+        broker.fetch_positions_checked = lambda: BrokerQueryResult(success=True, data=[])  # type: ignore[method-assign]
+        broker.fetch_orders_checked = lambda **kw: BrokerQueryResult(  # type: ignore[method-assign]
+            success=False, data=[], error_code="PAGINATION_INCOMPLETE", error_message="Exceeded max_pages"
+        )
+        from unittest.mock import PropertyMock
+        port = PaperPortfolio(initial_cash=100_000.0, persistence_path=None, offline_mode=True)
+        port.alpaca_broker = broker
+        with patch.object(type(broker), "is_configured", new_callable=PropertyMock, return_value=True):
+            rec = port.reconcile_with_broker()
+        self.assertFalse(rec.is_synchronized)
 
 
 if __name__ == "__main__":

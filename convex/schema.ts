@@ -399,4 +399,10 @@ export default defineSchema({
     source: v.string(),
     verified_at_utc: v.string(),
   }).index("by_date_et", ["date_et"]),
+
+  orphan_reconciliation_state: defineTable({
+    state_key: v.string(),
+    revision: v.number(),
+    updated_at_utc: v.string(),
+  }).index("by_state_key", ["state_key"]),
 });

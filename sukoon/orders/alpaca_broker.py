@@ -151,39 +151,71 @@ class AlpacaPaperBroker:
         return self._checked_get(qs, expect_type=list)
 
     def fetch_orders_checked(self, status: str = "all", limit: int = 500, max_pages: int = 20) -> BrokerQueryResult:
-        """Paginates through Alpaca orders using until cursor until exhausted or max_pages reached."""
+        """
+        Paginates through Alpaca orders using stable order-ID cursor (before_order_id)
+        with direction=desc until exhausted. Rejects repeated/non-advancing cursors and
+        fails closed if max_pages is reached before exhaustion.
+        """
         all_orders: List[Dict[str, Any]] = []
         seen_ids = set()
-        until_cursor: Optional[str] = None
+        seen_cursors = set()
+        before_order_id: Optional[str] = None
         page_limit = max(1, min(limit, 500))
 
         for _ in range(max_pages):
             qs = f"/v2/orders?status={status}&limit={page_limit}&direction=desc"
-            if until_cursor:
-                qs += f"&until={until_cursor}"
+            if before_order_id:
+                qs += f"&before_order_id={before_order_id}"
             res = self._checked_get(qs, expect_type=list)
             if not res.success:
                 return res
             page = res.data or []
             added = 0
-            oldest_ts: Optional[str] = None
             for o in page:
-                oid = o.get("id")
-                if oid and oid not in seen_ids:
+                if not isinstance(o, dict):
+                    return BrokerQueryResult(
+                        success=False,
+                        data=all_orders,
+                        error_code="INVALID_ORDER_PAYLOAD",
+                        error_message="Non-dict order entry returned by Alpaca",
+                        retrieved_at=res.retrieved_at,
+                        request_id=res.request_id,
+                    )
+                oid = str(o.get("id") or "").strip()
+                if not oid:
+                    return BrokerQueryResult(
+                        success=False,
+                        data=all_orders,
+                        error_code="MISSING_ORDER_ID",
+                        error_message="Order entry missing id during pagination",
+                        retrieved_at=res.retrieved_at,
+                        request_id=res.request_id,
+                    )
+                if oid not in seen_ids:
                     seen_ids.add(oid)
                     all_orders.append(o)
                     added += 1
-                ts = o.get("created_at") or o.get("submitted_at")
-                if ts:
-                    oldest_ts = ts
-            if len(page) < page_limit or added == 0 or not oldest_ts or until_cursor == oldest_ts:
+
+            if len(page) < page_limit:
                 return BrokerQueryResult(
                     success=True,
                     data=all_orders,
                     retrieved_at=res.retrieved_at,
                     request_id=res.request_id,
                 )
-            until_cursor = oldest_ts
+
+            next_cursor = str(page[-1].get("id") or "").strip()
+            if not next_cursor or next_cursor == before_order_id or next_cursor in seen_cursors or added == 0:
+                return BrokerQueryResult(
+                    success=False,
+                    data=all_orders,
+                    error_code="PAGINATION_CURSOR_STALLED",
+                    error_message=f"Repeated or non-advancing before_order_id cursor: {next_cursor!r}",
+                    retrieved_at=res.retrieved_at,
+                    request_id=res.request_id,
+                )
+            seen_cursors.add(next_cursor)
+            before_order_id = next_cursor
 
         return BrokerQueryResult(
             success=False,

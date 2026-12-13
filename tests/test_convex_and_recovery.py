@@ -136,6 +136,8 @@ class _InMemoryConvexBackend:
         if path == "sukoon:listBrokerOrphanReconciliationsPage":
             rows = list(self.tables.get("broker_orphan_reconciliations", []))
             return {"items": rows, "is_done": True, "continue_cursor": None}
+        if path == "sukoon:getOrphanReconciliationRevision":
+            return {"revision": 0, "updated_at_utc": None}
         raise ValueError(f"Unknown query {path}")
 
     def _bump_rev(self) -> int:

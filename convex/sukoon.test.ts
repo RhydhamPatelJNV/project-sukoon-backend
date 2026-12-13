@@ -2121,14 +2121,31 @@ describe("Convex Sukoon core & governance invariants", () => {
       )
     ).rejects.toThrow(/DAILY_RESET_CALENDAR_UNAVAILABLE/);
 
-    // Sync authoritative calendar sessions (including closed holiday, exceptional closure, stale entry, and open days)
+    // Reject untrusted local calendar source, invalid date, and invalid session times
+    await expect(
+      t.mutation(internal.sukoon.syncTradingCalendarSessions, {
+        sessions: [{ date_et: "2026-01-05", is_open: true, open_et: "09:30", close_et: "16:00", source: "us_market_calendar_authoritative", verified_at_utc: "2026-01-05T14:28:00Z" }],
+      })
+    ).rejects.toThrow(/UNTRUSTED_CALENDAR_SOURCE/);
+    await expect(
+      t.mutation(internal.sukoon.syncTradingCalendarSessions, {
+        sessions: [{ date_et: "2026-02-30", is_open: true, open_et: "09:30", close_et: "16:00", source: "alpaca_v2_calendar", verified_at_utc: "2026-02-28T14:28:00Z" }],
+      })
+    ).rejects.toThrow(/INVALID_CALENDAR_DATE_ET/);
+    await expect(
+      t.mutation(internal.sukoon.syncTradingCalendarSessions, {
+        sessions: [{ date_et: "2026-01-05", is_open: true, open_et: "16:00", close_et: "09:30", source: "alpaca_v2_calendar", verified_at_utc: "2026-01-05T14:28:00Z" }],
+      })
+    ).rejects.toThrow(/INVALID_CALENDAR_SESSION_TIMES/);
+
+    // Sync authoritative calendar sessions (within 300s freshness of resetMs, including early close 09:30-13:00)
     await t.mutation(internal.sukoon.syncTradingCalendarSessions, {
       sessions: [
-        { date_et: "2026-01-01", is_open: false, source: "alpaca_v2_calendar", verified_at_utc: "2026-01-01T12:00:00Z" },
-        { date_et: "2026-01-02", is_open: false, source: "alpaca_v2_calendar", verified_at_utc: "2026-01-02T12:00:00Z" }, // exceptional closure
-        { date_et: "2026-01-05", is_open: true, open_et: "09:30", close_et: "16:00", source: "alpaca_v2_calendar", verified_at_utc: "2026-01-05T12:00:00Z" },
-        { date_et: "2026-01-06", is_open: true, open_et: "09:30", close_et: "16:00", source: "alpaca_v2_calendar", verified_at_utc: "2025-12-20T12:00:00Z" }, // stale (>7d)
-        { date_et: "2026-03-09", is_open: true, open_et: "09:30", close_et: "16:00", source: "alpaca_v2_calendar", verified_at_utc: "2026-03-09T12:00:00Z" },
+        { date_et: "2026-01-01", is_open: false, source: "alpaca_v2_calendar", verified_at_utc: "2026-01-01T14:27:00Z" },
+        { date_et: "2026-01-02", is_open: false, source: "alpaca_v2_calendar", verified_at_utc: "2026-01-02T14:27:00Z" }, // exceptional closure
+        { date_et: "2026-01-05", is_open: true, open_et: "09:30", close_et: "16:00", source: "alpaca_v2_calendar", verified_at_utc: "2026-01-05T14:28:00Z" },
+        { date_et: "2026-01-06", is_open: true, open_et: "09:30", close_et: "16:00", source: "alpaca_v2_calendar", verified_at_utc: "2026-01-06T14:20:00Z" }, // stale (>300s)
+        { date_et: "2026-03-09", is_open: true, open_et: "09:30", close_et: "13:00", source: "alpaca_v2_calendar", verified_at_utc: "2026-03-09T13:28:00Z" }, // early close
       ],
     });
 
@@ -2156,12 +2173,18 @@ describe("Convex Sukoon core & governance invariants", () => {
       )
     ).rejects.toThrow(/DAILY_RESET_CALENDAR_STALE/);
 
-    // Outside pre-open window: 09:24:59 EST and 09:30:00 EST (post-open) and 12:00 EST rejected
+    // Outside pre-open window: 09:24:59 EST and 09:30:00 EST (post-open) and 12:00 EST rejected even with fresh calendar
     for (const iso of ["2026-01-05T14:24:59Z", "2026-01-05T14:30:00Z", "2026-01-05T17:00:00Z"]) {
+      await t.mutation(internal.sukoon.syncTradingCalendarSessions, {
+        sessions: [{ date_et: "2026-01-05", is_open: true, open_et: "09:30", close_et: "16:00", source: "alpaca_v2_calendar", verified_at_utc: iso }],
+      });
       await expect(
         t.run((ctx) => executeResetDailyEquityBaseline(ctx, { marks: [], operator: "cron" }, Date.parse(iso)))
       ).rejects.toThrow(/DAILY_RESET_OUTSIDE_SESSION_WINDOW/);
     }
+    await t.mutation(internal.sukoon.syncTradingCalendarSessions, {
+      sessions: [{ date_et: "2026-01-05", is_open: true, open_et: "09:30", close_et: "16:00", source: "alpaca_v2_calendar", verified_at_utc: "2026-01-05T14:28:00Z" }],
+    });
 
     // Valid pre-open boundary (Monday 2026-01-05 09:29:59 EST = 14:29:59 UTC) succeeds & records audit
     const rst = await t.run((ctx) =>
@@ -2294,5 +2317,7 @@ describe("Convex Sukoon core & governance invariants", () => {
     }
     expect(allItems.length).toBe(111);
     expect(allItems.some((r) => r.broker_order_id === "ord-bulk-105" && r.resolution_status === "ACTIVE_OPEN_BLOCKED")).toBe(true);
+    const revState = await t.query(internal.sukoon.getOrphanReconciliationRevision, {});
+    expect(revState.revision).toBe(111);
   });
 });

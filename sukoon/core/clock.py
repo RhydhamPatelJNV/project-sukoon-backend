@@ -63,6 +63,33 @@ class USMarketCalendar:
     _official_calendar_cache: Dict[str, tuple] = {}
 
     @classmethod
+    def parse_alpaca_calendar_session(cls, entry: Dict[str, Any], expected_date_et: str) -> tuple[time, time]:
+        """Validates a single Alpaca /v2/calendar row for expected_date_et and returns (open_time, close_time)."""
+        if not isinstance(entry, dict):
+            raise ValueError("INVALID_CALENDAR_ENTRY: expected dict")
+        d_str = str(entry.get("date") or "").strip()
+        try:
+            parsed_d = date.fromisoformat(d_str)
+        except Exception:
+            raise ValueError(f"INVALID_CALENDAR_DATE: {d_str!r}")
+        if parsed_d.isoformat() != expected_date_et:
+            raise ValueError(f"CALENDAR_DATE_MISMATCH: expected={expected_date_et} got={d_str}")
+        open_str = str(entry.get("open") or "").strip()
+        close_str = str(entry.get("close") or "").strip()
+        if len(open_str) != 5 or len(close_str) != 5 or open_str[2] != ":" or close_str[2] != ":":
+            raise ValueError(f"INVALID_CALENDAR_SESSION_TIMES: open={open_str!r} close={close_str!r}")
+        try:
+            oh, om = int(open_str[:2]), int(open_str[3:])
+            ch, cm = int(close_str[:2]), int(close_str[3:])
+            open_t = time(oh, om)
+            close_t = time(ch, cm)
+        except Exception:
+            raise ValueError(f"INVALID_CALENDAR_SESSION_TIMES: open={open_str!r} close={close_str!r}")
+        if open_t >= close_t:
+            raise ValueError(f"INVALID_CALENDAR_SESSION_ORDER: open={open_str} >= close={close_str}")
+        return (open_t, close_t)
+
+    @classmethod
     def update_exchange_calendar(cls, calendar_entries: list[Dict[str, Any]]) -> int:
         """Populates official exchange trading calendar entries from Alpaca /v2/calendar."""
         updated = 0

@@ -1530,15 +1530,36 @@ class PaperPortfolio:
         now_dt = clock_obj.now() if clock_obj is not None else datetime.now(timezone.utc)
         ny_dt = now_dt.astimezone(USMarketCalendar.get_eastern_tz(now_dt))
         ny_date = ny_dt.date()
-        bounds = USMarketCalendar.get_session_bounds_et(ny_date)
-        if bounds is None:
-            raise RuntimeError(f"DAILY_RESET_NON_TRADING_DAY: {ny_date.isoformat()}")
+        trading_date_et = ny_date.isoformat()
         et_minutes = ny_dt.hour * 60 + ny_dt.minute
         # Strictly pre-open window only: 09:25:00 to 09:29:59 America/New_York
         if et_minutes < 565 or et_minutes > 569:
             raise RuntimeError(f"DAILY_RESET_OUTSIDE_SESSION_WINDOW: et_minutes={et_minutes} (allowed 565..569)")
 
-        trading_date_et = ny_date.isoformat()
+        # Require fresh authoritative Alpaca exchange calendar response (zero local holiday fallback)
+        if self.alpaca_broker is None or not getattr(self.alpaca_broker, "is_configured", False):
+            raise RuntimeError("DAILY_RESET_CALENDAR_UNAVAILABLE: Alpaca broker not configured for authoritative calendar check")
+        cal_res = self.alpaca_broker.fetch_calendar_checked(start_date=trading_date_et, end_date=trading_date_et)
+        if not getattr(cal_res, "success", False) or not isinstance(getattr(cal_res, "data", None), list):
+            raise RuntimeError(f"DAILY_RESET_CALENDAR_UNAVAILABLE: {getattr(cal_res, 'error_code', 'QUERY_FAILED')}")
+        cal_retrieved = getattr(cal_res, "retrieved_at", None)
+        if not isinstance(cal_retrieved, datetime) or cal_retrieved.tzinfo is None:
+            raise RuntimeError("DAILY_RESET_CALENDAR_STALE: missing timezone-aware retrieved_at")
+        cal_age_s = (now_dt - cal_retrieved.astimezone(timezone.utc)).total_seconds()
+        if cal_age_s < -5.0 or cal_age_s > 300.0:
+            raise RuntimeError(f"DAILY_RESET_CALENDAR_STALE: age_seconds={cal_age_s:.2f}")
+        matching_rows = [
+            row for row in cal_res.data
+            if isinstance(row, dict) and str(row.get("date") or "").strip() == trading_date_et
+        ]
+        if len(matching_rows) == 0:
+            raise RuntimeError(f"DAILY_RESET_NON_TRADING_DAY: {trading_date_et} omitted by Alpaca calendar")
+        if len(matching_rows) > 1:
+            raise RuntimeError(f"DAILY_RESET_CALENDAR_CONTRADICTORY: multiple rows for {trading_date_et}")
+        try:
+            bounds = USMarketCalendar.parse_alpaca_calendar_session(matching_rows[0], trading_date_et)
+        except ValueError as cal_err:
+            raise RuntimeError(f"DAILY_RESET_CALENDAR_MALFORMED: {cal_err}") from cal_err
         if getattr(self, "_last_daily_reset_date_et", None) and trading_date_et <= self._last_daily_reset_date_et:
             raise RuntimeError(f"DAILY_RESET_ALREADY_APPLIED_OR_BACKWARD: {trading_date_et}")
         # Reject if any order or fill already exists on today's ET date
@@ -1560,11 +1581,6 @@ class PaperPortfolio:
         if self.ledger is not None and getattr(self.ledger, "backend_type", "sqlite") == "convex":
             if self.ledger.convex is None:
                 raise PersistenceError("CONVEX_UNAVAILABLE: cannot reset daily baseline")
-            cal_source = (
-                "alpaca_v2_calendar"
-                if trading_date_et in getattr(USMarketCalendar, "_official_calendar_cache", {})
-                else "us_market_calendar_authoritative"
-            )
             self.ledger.convex.mutation(
                 "sukoon:syncTradingCalendarSessions",
                 {
@@ -1574,8 +1590,8 @@ class PaperPortfolio:
                             "is_open": True,
                             "open_et": bounds[0].strftime("%H:%M"),
                             "close_et": bounds[1].strftime("%H:%M"),
-                            "source": cal_source,
-                            "verified_at_utc": now_dt.astimezone(timezone.utc).isoformat(),
+                            "source": "alpaca_v2_calendar",
+                            "verified_at_utc": cal_retrieved.astimezone(timezone.utc).isoformat(),
                         }
                     ]
                 },
@@ -2054,24 +2070,42 @@ class PaperPortfolio:
         if getattr(self.ledger, "backend_type", "sqlite") == "convex":
             if self.ledger.convex is None:
                 return True
-            cursor: Optional[str] = None
-            seen_cursors: set[str] = set()
             try:
-                while True:
-                    page = self.ledger.convex.query(
-                        "sukoon:listBrokerOrphanReconciliationsPage",
-                        {"cursor": cursor, "num_items": 100},
-                    )
-                    if not isinstance(page, dict) or not isinstance(page.get("items"), list) or not isinstance(page.get("is_done"), bool):
+                stable_rows: Optional[List[Dict[str, Any]]] = None
+                for _ in range(3):
+                    rev0_doc = self.ledger.convex.query("sukoon:getOrphanReconciliationRevision", {})
+                    if not isinstance(rev0_doc, dict) or not isinstance(rev0_doc.get("revision"), int):
                         return True
-                    rows.extend(page["items"])
-                    if page["is_done"]:
+                    rev0 = rev0_doc["revision"]
+
+                    candidate_rows: List[Dict[str, Any]] = []
+                    cursor: Optional[str] = None
+                    seen_cursors: set[str] = set()
+                    while True:
+                        page = self.ledger.convex.query(
+                            "sukoon:listBrokerOrphanReconciliationsPage",
+                            {"cursor": cursor, "num_items": 100},
+                        )
+                        if not isinstance(page, dict) or not isinstance(page.get("items"), list) or not isinstance(page.get("is_done"), bool):
+                            return True
+                        candidate_rows.extend(page["items"])
+                        if page["is_done"]:
+                            break
+                        next_cursor = page.get("continue_cursor")
+                        if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor or next_cursor in seen_cursors:
+                            return True
+                        seen_cursors.add(next_cursor)
+                        cursor = next_cursor
+
+                    rev1_doc = self.ledger.convex.query("sukoon:getOrphanReconciliationRevision", {})
+                    if not isinstance(rev1_doc, dict) or not isinstance(rev1_doc.get("revision"), int):
+                        return True
+                    if rev1_doc["revision"] == rev0:
+                        stable_rows = candidate_rows
                         break
-                    next_cursor = page.get("continue_cursor")
-                    if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor or next_cursor in seen_cursors:
-                        return True
-                    seen_cursors.add(next_cursor)
-                    cursor = next_cursor
+                if stable_rows is None:
+                    return True
+                rows = stable_rows
             except Exception:
                 return True
         else:

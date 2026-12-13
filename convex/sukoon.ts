@@ -1243,11 +1243,40 @@ export const recordBrokerOrphanReconciliation = internalMutation({
       };
     }
     await ctx.db.insert("broker_orphan_reconciliations", args);
+    const revRow = await ctx.db
+      .query("orphan_reconciliation_state")
+      .withIndex("by_state_key", (q) => q.eq("state_key", "primary"))
+      .first();
+    const nextOrphanRev = (revRow?.revision ?? 0) + 1;
+    if (revRow) {
+      await ctx.db.patch(revRow._id, { revision: nextOrphanRev, updated_at_utc: args.reconciled_at_utc });
+    } else {
+      await ctx.db.insert("orphan_reconciliation_state", {
+        state_key: "primary",
+        revision: nextOrphanRev,
+        updated_at_utc: args.reconciled_at_utc,
+      });
+    }
     return {
       ok: true,
       idempotent_retry: false,
       reconciliation_id: args.reconciliation_id,
       reconciled_at_utc: args.reconciled_at_utc,
+      orphan_revision: nextOrphanRev,
+    };
+  },
+});
+
+export const getOrphanReconciliationRevision = internalQuery({
+  args: {},
+  handler: async (ctx) => {
+    const revRow = await ctx.db
+      .query("orphan_reconciliation_state")
+      .withIndex("by_state_key", (q) => q.eq("state_key", "primary"))
+      .first();
+    return {
+      revision: revRow?.revision ?? 0,
+      updated_at_utc: revRow?.updated_at_utc ?? null,
     };
   },
 });
@@ -1289,6 +1318,21 @@ export const listBrokerOrphanReconciliationsPage = internalQuery({
   },
 });
 
+function isValidIsoCalendarDate(dateStr: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return false;
+  const [y, m, d] = dateStr.split("-").map(Number);
+  if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
+function parseHhMmMinutes(tStr: string | undefined): number | null {
+  if (typeof tStr !== "string" || !/^\d{2}:\d{2}$/.test(tStr)) return null;
+  const [hh, mm] = tStr.split(":").map(Number);
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return null;
+  return hh * 60 + mm;
+}
+
 export const syncTradingCalendarSessions = internalMutation({
   args: {
     sessions: v.array(
@@ -1303,14 +1347,23 @@ export const syncTradingCalendarSessions = internalMutation({
     ),
   },
   handler: async (ctx, args) => {
-    const allowedSources = new Set(["alpaca_v2_calendar", "us_market_calendar_authoritative"]);
+    const allowedSources = new Set(["alpaca_v2_calendar"]);
     let upserted = 0;
     for (const s of args.sessions) {
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(s.date_et)) {
+      if (!isValidIsoCalendarDate(s.date_et)) {
         throw new Error(`INVALID_CALENDAR_DATE_ET: ${s.date_et}`);
       }
       if (!allowedSources.has(s.source)) {
         throw new Error(`UNTRUSTED_CALENDAR_SOURCE: ${s.source}`);
+      }
+      if (s.is_open) {
+        const openMin = parseHhMmMinutes(s.open_et);
+        const closeMin = parseHhMmMinutes(s.close_et);
+        if (openMin === null || closeMin === null || openMin >= closeMin) {
+          throw new Error(`INVALID_CALENDAR_SESSION_TIMES: date=${s.date_et} open=${s.open_et} close=${s.close_et}`);
+        }
+      } else if (s.open_et !== undefined || s.close_et !== undefined) {
+        throw new Error(`CONTRADICTORY_CLOSED_SESSION_TIMES: date=${s.date_et}`);
       }
       const vMs = Date.parse(s.verified_at_utc);
       if (!Number.isFinite(vMs)) {
@@ -1383,16 +1436,24 @@ export async function executeResetDailyEquityBaseline(
     if (!calSession) {
       throw new Error(`DAILY_RESET_CALENDAR_UNAVAILABLE: missing session status for ${dateEt}`);
     }
+    if (calSession.source !== "alpaca_v2_calendar") {
+      throw new Error(`DAILY_RESET_CALENDAR_UNTRUSTED_SOURCE: ${calSession.source}`);
+    }
     const calVerifiedMs = Date.parse(calSession.verified_at_utc ?? "");
     if (
       !Number.isFinite(calVerifiedMs) ||
-      resetMs - calVerifiedMs > 7 * 86_400_000 ||
+      resetMs - calVerifiedMs > 300_000 ||
       calVerifiedMs - resetMs > 5_000
     ) {
       throw new Error(`DAILY_RESET_CALENDAR_STALE: ${dateEt}`);
     }
     if (calSession.is_open !== true) {
       throw new Error(`DAILY_RESET_NON_TRADING_DAY: ${dateEt} (${weekday}, source=${calSession.source})`);
+    }
+    const calOpenMin = parseHhMmMinutes(calSession.open_et);
+    const calCloseMin = parseHhMmMinutes(calSession.close_et);
+    if (calOpenMin === null || calCloseMin === null || calOpenMin >= calCloseMin) {
+      throw new Error(`DAILY_RESET_CALENDAR_MALFORMED_TIMES: open=${calSession.open_et} close=${calSession.close_et}`);
     }
     // Strictly pre-open window only: 09:25:00 to 09:29:59 America/New_York (565..569 inclusive; 09:30:00 is 570 -> rejected)
     if (minutesEt < 565 || minutesEt > 569) {

@@ -94,41 +94,27 @@ class SukoonGuardianEngine:
     def evaluate_order(
         self,
         order: Order,
-        current_cash: float,
-        portfolio_equity: float,
-        current_position_qty: float,
-        latest_quote_age_seconds: float,
+        current_cash: Union[float, int, Decimal, str],
+        portfolio_equity: Union[float, int, Decimal, str],
+        current_position_qty: Union[float, int, Decimal, str],
+        latest_quote_age_seconds: Union[float, int, Decimal, str],
         is_reconciled: bool,
         intraday_loss_pct: Union[float, int, Decimal, str],
         trailing_drawdown_pct: Union[float, int, Decimal, str],
         active_feed: str = "unknown",
-        quote_spread_pct: Optional[float] = None,
+        quote_spread_pct: Optional[Union[float, int, Decimal, str]] = None,
         is_paused: bool = False,
         safe_mode: bool = False,
-        pending_buy_qty: float = 0.0,
-        pending_buy_notional: float = 0.0,
-        current_mark_price: Optional[float] = None,
-        slippage_buffer_pct: float = 0.01,
+        pending_buy_qty: Union[float, int, Decimal, str] = 0.0,
+        pending_buy_notional: Union[float, int, Decimal, str] = 0.0,
+        current_mark_price: Optional[Union[float, int, Decimal, str]] = None,
+        slippage_buffer_pct: Union[float, int, Decimal, str] = 0.01,
     ) -> GuardianDecision:
         veto_reasons: List[str] = []
         checks: Dict[str, bool] = {}
 
-        # Interlock 0: Operational state & fail-closed finite input validation
-        checks["operational_not_paused"] = not is_paused and not safe_mode
-        if is_paused or safe_mode:
-            veto_reasons.append("VETO: System is PAUSED or in SAFE_MODE. New entries prohibited.")
-
-        qty_valid = math.isfinite(float(order.quantity)) and float(order.quantity) > 0.0
-        limit_valid = (
-            order.order_type != OrderType.LIMIT
-            or (order.limit_price is not None and math.isfinite(float(order.limit_price)) and float(order.limit_price) > 0.0)
-        )
-        checks["valid_order_params"] = qty_valid and limit_valid
-        if not checks["valid_order_params"]:
-            veto_reasons.append("VETO: Invalid order quantity or non-positive/non-finite limit price.")
-
-        def _to_exact_decimal(val: Union[float, int, Decimal, str]) -> Optional[Decimal]:
-            if isinstance(val, bool):
+        def _to_exact_decimal(val: Any) -> Optional[Decimal]:
+            if val is None or isinstance(val, bool):
                 return None
             try:
                 d = val if isinstance(val, Decimal) else Decimal(str(val))
@@ -136,37 +122,60 @@ class SukoonGuardianEngine:
                 return None
             return d if d.is_finite() else None
 
+        # Interlock 0: Operational state & fail-closed finite Decimal input validation
+        checks["operational_not_paused"] = not is_paused and not safe_mode
+        if is_paused or safe_mode:
+            veto_reasons.append("VETO: System is PAUSED or in SAFE_MODE. New entries prohibited.")
+
+        qty_dec = _to_exact_decimal(order.quantity)
+        limit_price_dec = _to_exact_decimal(order.limit_price) if order.limit_price is not None else None
+        qty_valid = qty_dec is not None and qty_dec > Decimal("0")
+        limit_valid = (
+            order.order_type != OrderType.LIMIT
+            or (limit_price_dec is not None and limit_price_dec > Decimal("0"))
+        )
+        checks["valid_order_params"] = qty_valid and limit_valid
+        if not checks["valid_order_params"]:
+            veto_reasons.append("VETO: Invalid order quantity or non-positive/non-finite limit price.")
+
+        cash_dec = _to_exact_decimal(current_cash)
+        equity_dec = _to_exact_decimal(portfolio_equity)
+        pos_dec = _to_exact_decimal(current_position_qty)
+        quote_age_dec = _to_exact_decimal(latest_quote_age_seconds)
         intraday_loss_dec = _to_exact_decimal(intraday_loss_pct)
         trailing_dd_dec = _to_exact_decimal(trailing_drawdown_pct)
+        pending_qty_dec = _to_exact_decimal(pending_buy_qty)
+        pending_notional_dec = _to_exact_decimal(pending_buy_notional)
+        slippage_dec = _to_exact_decimal(slippage_buffer_pct)
+        mark_dec = _to_exact_decimal(current_mark_price) if current_mark_price is not None else None
+        spread_dec = _to_exact_decimal(quote_spread_pct) if quote_spread_pct is not None else None
 
-        mark_valid = current_mark_price is None or (math.isfinite(float(current_mark_price)) and float(current_mark_price) > 0.0)
-        spread_valid = quote_spread_pct is None or (math.isfinite(float(quote_spread_pct)) and float(quote_spread_pct) >= 0.0)
+        mark_valid = current_mark_price is None or (mark_dec is not None and mark_dec > Decimal("0"))
+        spread_valid = quote_spread_pct is None or (spread_dec is not None and spread_dec >= Decimal("0"))
         risk_inputs_finite = (
-            math.isfinite(float(current_cash))
-            and math.isfinite(float(portfolio_equity))
-            and math.isfinite(float(current_position_qty))
-            and math.isfinite(float(latest_quote_age_seconds))
+            cash_dec is not None
+            and equity_dec is not None
+            and pos_dec is not None
+            and quote_age_dec is not None
             and intraday_loss_dec is not None
             and trailing_dd_dec is not None
-            and math.isfinite(float(pending_buy_qty))
-            and math.isfinite(float(pending_buy_notional))
-            and math.isfinite(float(slippage_buffer_pct))
+            and pending_qty_dec is not None
+            and pending_notional_dec is not None
+            and slippage_dec is not None
             and mark_valid
             and spread_valid
         )
         checks["valid_account_inputs"] = (
             risk_inputs_finite
-            and float(current_cash) >= 0.0
-            and float(portfolio_equity) > 0.0
-            and float(current_position_qty) >= 0.0
-            and float(latest_quote_age_seconds) >= 0.0
-            and float(pending_buy_qty) >= 0.0
-            and float(pending_buy_notional) >= 0.0
-            and intraday_loss_dec is not None
-            and intraday_loss_dec >= Decimal("0")
-            and trailing_dd_dec is not None
-            and trailing_dd_dec >= Decimal("0")
-            and float(slippage_buffer_pct) >= 0.0
+            and cash_dec >= Decimal("0")  # type: ignore[operator]
+            and equity_dec > Decimal("0")  # type: ignore[operator]
+            and pos_dec >= Decimal("0")  # type: ignore[operator]
+            and quote_age_dec >= Decimal("0")  # type: ignore[operator]
+            and pending_qty_dec >= Decimal("0")  # type: ignore[operator]
+            and pending_notional_dec >= Decimal("0")  # type: ignore[operator]
+            and intraday_loss_dec >= Decimal("0")  # type: ignore[operator]
+            and trailing_dd_dec >= Decimal("0")  # type: ignore[operator]
+            and slippage_dec >= Decimal("0")  # type: ignore[operator]
         )
         if not checks["valid_account_inputs"]:
             veto_reasons.append("VETO: Missing, non-finite, or invalid account/quote risk inputs (fail-closed).")
@@ -201,24 +210,27 @@ class SukoonGuardianEngine:
             loss_disp = f"{float(intraday_loss_dec):.2%}" if intraday_loss_dec is not None else "INVALID"
             veto_reasons.append(f"VETO: Daily loss limit breached ({loss_disp}). Trading halted for day.")
 
-        # Compute conservative worst-case notional for BUY orders
-        if order.order_type == OrderType.LIMIT and order.limit_price is not None and math.isfinite(float(order.limit_price)) and float(order.limit_price) > 0.0:
-            new_order_worst_notional = float(order.quantity) * float(order.limit_price)
-        elif current_mark_price is not None and math.isfinite(float(current_mark_price)) and float(current_mark_price) > 0.0:
-            new_order_worst_notional = float(order.quantity) * float(current_mark_price) * (1.0 + max(0.0, float(slippage_buffer_pct)))
-        else:
-            new_order_worst_notional = float("nan")
+        # Compute conservative worst-case notional using exact Decimal arithmetic
+        new_notional_dec: Optional[Decimal] = None
+        if qty_valid:
+            if order.order_type == OrderType.LIMIT and limit_price_dec is not None and limit_price_dec > Decimal("0"):
+                new_notional_dec = qty_dec * limit_price_dec  # type: ignore[operator]
+            elif mark_dec is not None and mark_dec > Decimal("0") and slippage_dec is not None:
+                new_notional_dec = qty_dec * mark_dec * (Decimal("1") + max(Decimal("0"), slippage_dec))  # type: ignore[operator]
 
-        # Interlock 4: Cash-Only & No-Short-Sale Guard (deduct pending buy reserves)
+        # Interlock 4: Cash-Only & No-Short-Sale Guard (deduct pending buy reserves in Decimal)
         cash_only_ok = True
         if self.policy.cash_only_enforced:
-            available_cash = max(0.0, float(current_cash) - float(pending_buy_notional)) if risk_inputs_finite else 0.0
-            cash_only_ok, cash_msg = self.cash_guard.verify_order_compliance(
-                order,
-                available_cash,
-                current_position_qty,
-                estimated_cost=new_order_worst_notional if order.action == OrderAction.BUY else None,
-            )
+            if risk_inputs_finite and cash_dec is not None and pending_notional_dec is not None and pos_dec is not None:
+                available_cash_dec = max(Decimal("0"), cash_dec - pending_notional_dec)
+                cash_only_ok, cash_msg = self.cash_guard.verify_order_compliance(
+                    order,
+                    available_cash_dec,
+                    pos_dec,
+                    estimated_cost=new_notional_dec if order.action == OrderAction.BUY else None,
+                )
+            else:
+                cash_only_ok, cash_msg = False, "CASH-ONLY VETO: Invalid or non-finite cash/position inputs."
             if not cash_only_ok:
                 veto_reasons.append(cash_msg)
         checks["lrs_cash_only_ok"] = cash_only_ok
@@ -231,16 +243,21 @@ class SukoonGuardianEngine:
             veto_reasons.append(f"VETO: {sym_msg}")
 
         # Interlock 6: Quote Freshness & Spread
-        checks["quote_fresh"] = math.isfinite(latest_quote_age_seconds) and 0.0 <= latest_quote_age_seconds <= self.policy.quote_freshness_seconds
+        checks["quote_fresh"] = (
+            quote_age_dec is not None
+            and Decimal("0") <= quote_age_dec <= Decimal(str(self.policy.quote_freshness_seconds))
+        )
         if not checks["quote_fresh"]:
+            age_disp = float(quote_age_dec) if quote_age_dec is not None else float("nan")
             veto_reasons.append(
-                f"VETO: Stale quote ({latest_quote_age_seconds:.1f}s > {self.policy.quote_freshness_seconds:.1f}s limit)."
+                f"VETO: Stale quote ({age_disp:.1f}s > {self.policy.quote_freshness_seconds:.1f}s limit)."
             )
 
         if quote_spread_pct is not None:
-            checks["spread_ok"] = math.isfinite(quote_spread_pct) and 0.0 <= quote_spread_pct <= 0.02
+            checks["spread_ok"] = spread_dec is not None and Decimal("0") <= spread_dec <= Decimal("0.02")
             if not checks["spread_ok"]:
-                veto_reasons.append(f"VETO: Excessive quote spread ({quote_spread_pct:.2%} > 2.00%).")
+                sp_disp = f"{float(spread_dec):.2%}" if spread_dec is not None else "INVALID"
+                veto_reasons.append(f"VETO: Excessive quote spread ({sp_disp} > 2.00%).")
 
         # Interlock 7: Restrictive Feed Limit-Order Requirement (IEX or unknown feed forbids MARKET orders)
         feed_norm = str(active_feed or "unknown").strip().lower()
@@ -250,39 +267,40 @@ class SukoonGuardianEngine:
             veto_reasons.append(f"VETO: MARKET orders prohibited on feed '{feed_norm}'. Must use LIMIT order.")
         checks["iex_limit_only_ok"] = iex_ok
 
-        # Interlock 8: Single Order Size / Notional Cap
-        notional_ok = math.isfinite(new_order_worst_notional) and new_order_worst_notional <= self.policy.max_order_notional
+        # Interlock 8: Single Order Size / Notional Cap (exact Decimal comparison)
+        max_order_notional_dec = Decimal(str(self.policy.max_order_notional))
+        notional_ok = new_notional_dec is not None and new_notional_dec <= max_order_notional_dec
         checks["order_notional_ok"] = notional_ok
         if not notional_ok:
+            notional_disp = float(new_notional_dec) if new_notional_dec is not None else float("nan")
             veto_reasons.append(
-                f"VETO: Order notional ${new_order_worst_notional:,.2f} exceeds cap of ${self.policy.max_order_notional:,.2f}."
+                f"VETO: Order notional ${notional_disp:,.2f} exceeds cap of ${self.policy.max_order_notional:,.2f}."
             )
 
-        # Interlock 9: Single Stock Projected Portfolio Concentration
+        # Interlock 9: Single Stock Projected Portfolio Concentration (exact Decimal comparison)
         # V_current = q_current * P_mark; V_projected = V_current + V_pending_buys + V_new_order_worst
         conc_ok = True
-        if order.action == OrderAction.BUY and portfolio_equity > 0 and risk_inputs_finite:
-            if float(current_position_qty) > 0.0:
-                if current_mark_price is None or not math.isfinite(float(current_mark_price)) or float(current_mark_price) <= 0.0:
+        if order.action == OrderAction.BUY and equity_dec is not None and equity_dec > Decimal("0") and risk_inputs_finite:
+            v_current_dec = Decimal("0")
+            if pos_dec is not None and pos_dec > Decimal("0"):
+                if mark_dec is None or mark_dec <= Decimal("0"):
                     conc_ok = False
                     veto_reasons.append("VETO: Missing or invalid current mark price for existing holding concentration check.")
-                    v_current = 0.0
                 else:
-                    v_current = float(current_position_qty) * float(current_mark_price)
-            else:
-                v_current = 0.0
+                    v_current_dec = pos_dec * mark_dec
 
-            if not math.isfinite(new_order_worst_notional):
+            if new_notional_dec is None:
                 conc_ok = False
                 veto_reasons.append("VETO: Cannot compute worst-case order notional for concentration check.")
-            elif conc_ok:
-                v_projected = v_current + float(pending_buy_notional) + new_order_worst_notional
-                concentration_pct = v_projected / float(portfolio_equity)
-                if concentration_pct > self.policy.max_position_pct:
+            elif conc_ok and pending_notional_dec is not None:
+                v_projected_dec = v_current_dec + pending_notional_dec + new_notional_dec
+                concentration_dec = v_projected_dec / equity_dec
+                max_pos_pct_dec = Decimal(str(self.policy.max_position_pct))
+                if concentration_dec > max_pos_pct_dec:
                     conc_ok = False
                     veto_reasons.append(
-                        f"VETO: Projected position concentration {concentration_pct:.2%} "
-                        f"(existing=${v_current:,.2f}, pending=${pending_buy_notional:,.2f}, new=${new_order_worst_notional:,.2f}) "
+                        f"VETO: Projected position concentration {float(concentration_dec):.2%} "
+                        f"(existing=${float(v_current_dec):,.2f}, pending=${float(pending_notional_dec):,.2f}, new=${float(new_notional_dec):,.2f}) "
                         f"exceeds max limit of {self.policy.max_position_pct:.2%}."
                     )
         checks["position_concentration_ok"] = conc_ok
