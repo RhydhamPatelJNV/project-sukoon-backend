@@ -1056,7 +1056,11 @@ export const updatePeakEquityFromMarkToMarket = internalMutation({
     if (!Number.isFinite(evalMs)) {
       throw new Error(`INVALID_MARK_TIMESTAMP: evaluated_at_utc=${args.evaluated_at_utc}`);
     }
-    const maxAgeMs = Math.max(1, args.max_mark_age_seconds ?? 300) * 1000;
+    const requestedAge = args.max_mark_age_seconds ?? 300;
+    if (!Number.isFinite(requestedAge) || requestedAge <= 0 || requestedAge > 300) {
+      throw new Error(`INVALID_MAX_MARK_AGE_SECONDS: ${requestedAge} (must be in (0, 300])`);
+    }
+    const maxAgeMs = requestedAge * 1000;
 
     const ps = await ctx.db
       .query("portfolio_state")
@@ -1071,6 +1075,9 @@ export const updatePeakEquityFromMarkToMarket = internalMutation({
       const sym = m.symbol.trim().toUpperCase();
       if (!sym) {
         throw new Error("INVALID_MARK_SYMBOL");
+      }
+      if (markMap.has(sym)) {
+        throw new Error(`DUPLICATE_MARK_SYMBOL: ${sym}`);
       }
       const quotedMs = Date.parse(m.quoted_at_utc);
       if (!Number.isFinite(quotedMs) || evalMs - quotedMs > maxAgeMs || quotedMs - evalMs > 5_000) {
@@ -1149,6 +1156,37 @@ export const recordBrokerOrphanReconciliation = internalMutation({
     reconciled_at_utc: v.string(),
   },
   handler: async (ctx, args) => {
+    const ALLOWED_ZERO_FILL_TERMINAL = new Set(["CANCELED", "CANCELLED", "EXPIRED", "REJECTED"]);
+    const statusUpper = args.broker_status.trim().toUpperCase();
+    const sideUpper = args.side.trim().toUpperCase();
+    if (sideUpper !== "BUY" && sideUpper !== "SELL") {
+      throw new Error(`INVALID_ORPHAN_SIDE: ${args.side}`);
+    }
+    if (!args.symbol.trim() || !args.account_id.trim() || !args.operator.trim()) {
+      throw new Error("INVALID_ORPHAN_REQUIRED_FIELDS");
+    }
+    if (!Number.isFinite(Date.parse(args.reconciled_at_utc))) {
+      throw new Error(`INVALID_ORPHAN_TIMESTAMP: ${args.reconciled_at_utc}`);
+    }
+    const reqQtyFixed = parseFixed12(args.requested_qty);
+    const filledQtyFixed = parseFixed12(args.filled_qty);
+    if (reqQtyFixed <= 0n || filledQtyFixed < 0n || filledQtyFixed > reqQtyFixed) {
+      throw new Error("INVALID_ORPHAN_QUANTITIES");
+    }
+    if (args.filled_avg_price !== undefined) {
+      const avgFixed = parseFixed12(args.filled_avg_price);
+      if (avgFixed <= 0n) {
+        throw new Error("INVALID_ORPHAN_FILL_PRICE");
+      }
+    }
+    if (args.resolution_status === "TERMINAL_ZERO_FILL_RESOLVED") {
+      if (!ALLOWED_ZERO_FILL_TERMINAL.has(statusUpper) || filledQtyFixed !== 0n || args.filled_avg_price !== undefined) {
+        throw new Error(
+          `INVALID_ORPHAN_RESOLUTION_STATE: TERMINAL_ZERO_FILL_RESOLVED requires terminal zero-fill status, got status=${args.broker_status} filled_qty=${args.filled_qty}`
+        );
+      }
+    }
+
     const existing = await ctx.db
       .query("broker_orphan_reconciliations")
       .withIndex("by_reconciliation_id", (q) => q.eq("reconciliation_id", args.reconciliation_id))
@@ -1156,8 +1194,18 @@ export const recordBrokerOrphanReconciliation = internalMutation({
     if (existing) {
       const same =
         existing.broker_order_id === args.broker_order_id &&
+        (existing.client_order_id ?? undefined) === (args.client_order_id ?? undefined) &&
+        existing.symbol === args.symbol &&
+        existing.side === args.side &&
+        existing.requested_qty === args.requested_qty &&
+        existing.filled_qty === args.filled_qty &&
+        (existing.filled_avg_price ?? undefined) === (args.filled_avg_price ?? undefined) &&
+        existing.broker_status === args.broker_status &&
+        existing.account_id === args.account_id &&
         existing.source_response_hash === args.source_response_hash &&
-        existing.resolution_status === args.resolution_status;
+        existing.resolution_status === args.resolution_status &&
+        existing.operator === args.operator &&
+        existing.reconciled_at_utc === args.reconciled_at_utc;
       if (!same) {
         throw new Error(`ORPHAN_RECONCILIATION_ID_CONFLICT: ${args.reconciliation_id}`);
       }
@@ -1183,19 +1231,48 @@ export const listBrokerOrphanReconciliations = internalQuery({
 
 export const resetDailyEquityBaseline = internalMutation({
   args: {
+    marks: v.array(
+      v.object({
+        symbol: v.string(),
+        price: v.string(),
+        quoted_at_utc: v.string(),
+      })
+    ),
     trading_date_et: v.string(),
-    current_equity: v.string(),
+    calendar_verified: v.boolean(),
     reset_at_utc: v.string(),
+    max_mark_age_seconds: v.optional(v.number()),
     operator: v.string(),
   },
   handler: async (ctx, args) => {
+    if (!args.calendar_verified) {
+      throw new Error("TRADING_CALENDAR_UNVERIFIED_FOR_DAILY_RESET");
+    }
     if (!/^\d{4}-\d{2}-\d{2}$/.test(args.trading_date_et)) {
       throw new Error(`INVALID_TRADING_DATE_ET: ${args.trading_date_et}`);
     }
-    const eqFixed = parseFixed12(args.current_equity);
-    if (eqFixed <= 0n) {
-      throw new Error(`INVALID_EQUITY_FOR_DAILY_RESET: ${args.current_equity}`);
+    const resetMs = Date.parse(args.reset_at_utc);
+    if (!Number.isFinite(resetMs)) {
+      throw new Error(`INVALID_RESET_TIMESTAMP: ${args.reset_at_utc}`);
     }
+    const derivedEtDate = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "America/New_York",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(new Date(resetMs));
+    if (derivedEtDate !== args.trading_date_et) {
+      throw new Error(
+        `TRADING_DATE_ET_MISMATCH: supplied=${args.trading_date_et} derived_et=${derivedEtDate}`
+      );
+    }
+
+    const requestedAge = args.max_mark_age_seconds ?? 300;
+    if (!Number.isFinite(requestedAge) || requestedAge <= 0 || requestedAge > 300) {
+      throw new Error(`INVALID_MAX_MARK_AGE_SECONDS: ${requestedAge}`);
+    }
+    const maxAgeMs = requestedAge * 1000;
+
     const ps = await ctx.db
       .query("portfolio_state")
       .withIndex("by_account_key", (q) => q.eq("account_key", "primary"))
@@ -1203,10 +1280,56 @@ export const resetDailyEquityBaseline = internalMutation({
     if (!ps) {
       throw new Error("PORTFOLIO_STATE_MISSING_FOR_DAILY_RESET");
     }
-    if (ps.last_daily_reset_date_et && args.trading_date_et <= ps.last_daily_reset_date_et) {
+    if (ps.last_daily_reset_date_et && derivedEtDate <= ps.last_daily_reset_date_et) {
       throw new Error(
-        `DAILY_RESET_ALREADY_APPLIED_OR_BACKWARD: requested=${args.trading_date_et} last=${ps.last_daily_reset_date_et}`
+        `DAILY_RESET_ALREADY_APPLIED_OR_BACKWARD: requested=${derivedEtDate} last=${ps.last_daily_reset_date_et}`
       );
+    }
+
+    const markMap = new Map<string, bigint>();
+    for (const m of args.marks) {
+      const sym = m.symbol.trim().toUpperCase();
+      if (!sym) throw new Error("INVALID_MARK_SYMBOL");
+      if (markMap.has(sym)) throw new Error(`DUPLICATE_MARK_SYMBOL: ${sym}`);
+      const quotedMs = Date.parse(m.quoted_at_utc);
+      if (!Number.isFinite(quotedMs) || resetMs - quotedMs > maxAgeMs || quotedMs - resetMs > 5_000) {
+        throw new Error(`STALE_OR_FUTURE_MARK: symbol=${sym} quoted_at_utc=${m.quoted_at_utc}`);
+      }
+      const pxFixed = parseFixed12(m.price);
+      if (pxFixed <= 0n) throw new Error(`INVALID_MARK_PRICE: symbol=${sym} price=${m.price}`);
+      markMap.set(sym, pxFixed);
+    }
+
+    const qtyBySymbol = new Map<string, bigint>();
+    let lotCursor: string | null = null;
+    while (true) {
+      const lotPage: any = await ctx.db
+        .query("fifo_lots")
+        .order("asc")
+        .paginate({ numItems: 200, cursor: lotCursor });
+      for (const lot of lotPage.page) {
+        const rem = parseFixed12(lot.remaining_qty);
+        if (rem > 0n) {
+          const sym = String(lot.symbol).toUpperCase();
+          qtyBySymbol.set(sym, (qtyBySymbol.get(sym) ?? 0n) + rem);
+        }
+      }
+      if (lotPage.isDone) break;
+      lotCursor = lotPage.continueCursor;
+    }
+
+    let posValue = 0n;
+    for (const [sym, qty] of qtyBySymbol.entries()) {
+      const px = markMap.get(sym);
+      if (px === undefined) {
+        throw new Error(`MISSING_FRESH_MARK: symbol=${sym}`);
+      }
+      posValue += mulFixed12Round12(qty, px);
+    }
+
+    const eqFixed = round4Fixed12(parseFixed12(ps.cash) + posValue);
+    if (eqFixed <= 0n) {
+      throw new Error(`INVALID_DERIVED_EQUITY_FOR_DAILY_RESET: ${formatFixed12(eqFixed)}`);
     }
     const prevPeak = parseFixed12(ps.peak_equity);
     const nextPeak = eqFixed > prevPeak ? eqFixed : prevPeak;
@@ -1214,13 +1337,13 @@ export const resetDailyEquityBaseline = internalMutation({
     await ctx.db.patch(ps._id, {
       start_of_day_equity: formatFixed12(eqFixed),
       peak_equity: formatFixed12(nextPeak),
-      last_daily_reset_date_et: args.trading_date_et,
+      last_daily_reset_date_et: derivedEtDate,
       updated_at_utc: args.reset_at_utc,
       state_revision: nextRev,
     });
     return {
       ok: true,
-      trading_date_et: args.trading_date_et,
+      trading_date_et: derivedEtDate,
       start_of_day_equity: formatFixed12(eqFixed),
       peak_equity: formatFixed12(nextPeak),
       state_revision: nextRev,

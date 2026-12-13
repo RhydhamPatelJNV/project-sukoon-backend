@@ -584,7 +584,24 @@ class AutonomousTrader:
                 spread_pct = (q["ask"] - q["bid"]) / q["mid"] if q["mid"] > 0 else 1.0
 
                 def _atomic_auto_guard_and_submit(_ctx=None):
-                    risk_metrics = self.portfolio.get_risk_metrics({s: q_item["mid"] for s, q_item in quotes.items()})
+                    trusted_marks = {
+                        s.upper(): {
+                            "price": q_item["mid"],
+                            "quoted_at_utc": datetime.fromtimestamp(float(q_item["timestamp_epoch"]), tz=timezone.utc).isoformat(),
+                            "feed": str(q_item.get("feed") or "iex"),
+                        }
+                        for s, q_item in quotes.items()
+                        if float(q_item.get("timestamp_epoch", 0.0)) > 0 and float(q_item.get("mid", 0.0)) > 0
+                    }
+                    all_covered = all(
+                        sym_k.upper() in trusted_marks
+                        for sym_k, qty_v in self.portfolio.positions.items()
+                        if float(qty_v) > 0
+                    )
+                    risk_metrics = self.portfolio.get_risk_metrics(
+                        {s: q_item["mid"] for s, q_item in quotes.items()},
+                        trusted_marks=trusted_marks if (trusted_marks and all_covered) else None,
+                    )
                     pending_exp = self.portfolio.get_pending_exposure(sym)
                     decision = self.guardian.evaluate_order(
                         order=order,

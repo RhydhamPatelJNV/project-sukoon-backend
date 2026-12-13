@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import time
 from datetime import datetime, timezone
@@ -1346,19 +1347,219 @@ class PaperPortfolio:
             self._last_reconcile_epoch = time.time()
             return report
 
+    TRUSTED_MARK_FEEDS = frozenset({"iex", "sip", "alpaca_iex", "alpaca_sip"})
+    HARD_MAX_MARK_AGE_SECONDS = 300
+
+    def _validate_trusted_marks(
+        self,
+        trusted_marks: Dict[str, Dict[str, Any]],
+        now_dt: datetime,
+        max_mark_age_seconds: int = 300,
+    ) -> List[Dict[str, str]]:
+        """Validates trusted mark-to-market quotes for every open position (hard max age <= 300s)."""
+        if not isinstance(trusted_marks, dict):
+            raise ValueError("INVALID_TRUSTED_MARKS: expected dict mapping symbol -> mark")
+        if isinstance(max_mark_age_seconds, bool) or not isinstance(max_mark_age_seconds, int) or not (1 <= max_mark_age_seconds <= self.HARD_MAX_MARK_AGE_SECONDS):
+            raise ValueError(f"INVALID_MAX_MARK_AGE_SECONDS: {max_mark_age_seconds} (must be in [1, 300])")
+
+        normalized: Dict[str, Dict[str, str]] = {}
+        for raw_sym, meta in trusted_marks.items():
+            sym = str(raw_sym or "").strip().upper()
+            if not sym:
+                raise ValueError("INVALID_MARK_SYMBOL: empty symbol")
+            if sym in normalized:
+                raise ValueError(f"DUPLICATE_MARK_SYMBOL: {sym}")
+            if not isinstance(meta, dict):
+                raise ValueError(f"INVALID_MARK_ENTRY: symbol={sym}")
+
+            feed = str(meta.get("feed") or "iex").strip().lower()
+            if feed not in self.TRUSTED_MARK_FEEDS:
+                raise ValueError(f"UNTRUSTED_MARK_FEED: symbol={sym} feed={feed}")
+
+            raw_price = meta.get("price")
+            try:
+                px_float = float(raw_price)  # type: ignore[arg-type]
+                px_dec = Decimal(str(raw_price))
+            except Exception:
+                raise ValueError(f"INVALID_MARK_PRICE: symbol={sym} price={raw_price}")
+            if not math.isfinite(px_float) or px_dec <= Decimal("0"):
+                raise ValueError(f"NONPOSITIVE_OR_NONFINITE_MARK: symbol={sym} price={raw_price}")
+
+            raw_ts = meta.get("quoted_at_utc")
+            if not isinstance(raw_ts, str) or not raw_ts.strip():
+                raise ValueError(f"MISSING_MARK_TIMESTAMP: symbol={sym}")
+            ts_norm = raw_ts.strip().replace("Z", "+00:00")
+            try:
+                q_dt = datetime.fromisoformat(ts_norm)
+            except Exception:
+                raise ValueError(f"INVALID_MARK_TIMESTAMP: symbol={sym} quoted_at_utc={raw_ts}")
+            if q_dt.tzinfo is None:
+                raise ValueError(f"NAIVE_MARK_TIMESTAMP: symbol={sym} quoted_at_utc={raw_ts}")
+            age_s = (now_dt - q_dt.astimezone(timezone.utc)).total_seconds()
+            if age_s < -5.0 or age_s > float(max_mark_age_seconds):
+                raise ValueError(f"STALE_OR_FUTURE_MARK: symbol={sym} age_seconds={age_s:.2f}")
+
+            normalized[sym] = {
+                "symbol": sym,
+                "price": str(px_dec),
+                "quoted_at_utc": q_dt.astimezone(timezone.utc).isoformat(),
+            }
+
+        for sym, qty in self.positions.items():
+            if Decimal(str(qty)) > Decimal("0") and sym.strip().upper() not in normalized:
+                raise ValueError(f"MISSING_OPEN_POSITION_MARK: symbol={sym}")
+
+        return [normalized[k] for k in sorted(normalized.keys())]
+
+    def sync_peak_equity_mtm(
+        self,
+        trusted_marks: Dict[str, Dict[str, Any]],
+        max_mark_age_seconds: int = 300,
+    ) -> Dict[str, Any]:
+        """
+        Derives authoritative mark-to-market equity and updates peak_equity in durable storage
+        (Convex `sukoon:updatePeakEquityFromMarkToMarket` or SQLite transaction).
+        Fails closed on any validation or persistence error; never advances peak_equity only in memory.
+        """
+        now_dt = datetime.now(timezone.utc)
+        eval_utc = now_dt.isoformat()
+        marks_payload = self._validate_trusted_marks(trusted_marks, now_dt, max_mark_age_seconds=max_mark_age_seconds)
+
+        if self.ledger is not None and getattr(self.ledger, "backend_type", "sqlite") == "convex":
+            if self.ledger.convex is None:
+                raise PersistenceError("CONVEX_UNAVAILABLE: cannot update peak_equity MTM")
+            res = self.ledger.convex.mutation(
+                "sukoon:updatePeakEquityFromMarkToMarket",
+                {
+                    "marks": marks_payload,
+                    "evaluated_at_utc": eval_utc,
+                    "max_mark_age_seconds": max_mark_age_seconds,
+                },
+            )
+            if not isinstance(res, dict) or not res.get("ok") or "peak_equity" not in res or "state_revision" not in res:
+                raise PersistenceError(f"INVALID_MTM_RESPONSE: {res}")
+            self.peak_equity = float(Decimal(str(res["peak_equity"])))
+            self.state_revision = int(res["state_revision"])
+            return res
+
+        # Local/SQLite authoritative calculation
+        mark_map = {m["symbol"]: Decimal(m["price"]) for m in marks_payload}
+        pos_val = sum(
+            Decimal(str(qty)) * mark_map[sym.strip().upper()]
+            for sym, qty in self.positions.items()
+            if Decimal(str(qty)) > Decimal("0")
+        )
+        derived_eq = (Decimal(str(self.cash)) + pos_val).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+        old_peak = Decimal(str(self.peak_equity))
+        new_peak = max(old_peak, derived_eq)
+        if self.ledger is not None:
+            with self.ledger.begin_immediate() as conn:
+                self.peak_equity = float(new_peak)
+                self._save_snapshot_tx(conn)
+        else:
+            self.peak_equity = float(new_peak)
+        return {
+            "ok": True,
+            "derived_equity": str(derived_eq),
+            "old_peak_equity": str(old_peak),
+            "peak_equity": str(new_peak),
+            "state_revision": self.state_revision,
+        }
+
+    def reset_daily_baseline(
+        self,
+        trusted_marks: Dict[str, Dict[str, Any]],
+        operator: str = "SYSTEM",
+        max_mark_age_seconds: int = 300,
+    ) -> Dict[str, Any]:
+        """
+        Authoritative once-per-trading-day baseline reset in America/New_York using the configured
+        trading calendar. Never lowers peak_equity and fails closed if unverified.
+        """
+        from sukoon.core.clock import USMarketCalendar
+
+        if self.execution_mode == "BROKER_CONNECTED_PAPER":
+            rec = self.reconcile_with_broker()
+            if not rec.is_synchronized:
+                raise RuntimeError(f"DAILY_RESET_BLOCKED_UNSYNCHRONIZED: {rec.position_mismatches}")
+
+        now_dt = datetime.now(timezone.utc)
+        ny_dt = now_dt.astimezone(USMarketCalendar.get_eastern_tz(now_dt))
+        ny_date = ny_dt.date()
+        if USMarketCalendar.get_session_bounds_et(ny_date) is None:
+            raise RuntimeError(f"DAILY_RESET_NON_TRADING_DAY: {ny_date.isoformat()}")
+
+        marks_payload = self._validate_trusted_marks(trusted_marks, now_dt, max_mark_age_seconds=max_mark_age_seconds)
+        trading_date_et = ny_date.isoformat()
+        reset_utc = now_dt.isoformat()
+
+        if self.ledger is not None and getattr(self.ledger, "backend_type", "sqlite") == "convex":
+            if self.ledger.convex is None:
+                raise PersistenceError("CONVEX_UNAVAILABLE: cannot reset daily baseline")
+            res = self.ledger.convex.mutation(
+                "sukoon:resetDailyEquityBaseline",
+                {
+                    "marks": marks_payload,
+                    "trading_date_et": trading_date_et,
+                    "calendar_verified": True,
+                    "reset_at_utc": reset_utc,
+                    "max_mark_age_seconds": max_mark_age_seconds,
+                    "operator": operator,
+                },
+            )
+            if not isinstance(res, dict) or not res.get("ok"):
+                raise PersistenceError(f"DAILY_RESET_REJECTED: {res}")
+            self.start_of_day_equity = float(Decimal(str(res["start_of_day_equity"])))
+            self.peak_equity = float(Decimal(str(res["peak_equity"])))
+            self.state_revision = int(res["state_revision"])
+            return res
+
+        mark_map = {m["symbol"]: Decimal(m["price"]) for m in marks_payload}
+        pos_val = sum(
+            Decimal(str(qty)) * mark_map[sym.strip().upper()]
+            for sym, qty in self.positions.items()
+            if Decimal(str(qty)) > Decimal("0")
+        )
+        derived_eq = (Decimal(str(self.cash)) + pos_val).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+        if derived_eq <= Decimal("0"):
+            raise RuntimeError(f"INVALID_DERIVED_EQUITY: {derived_eq}")
+        if getattr(self, "_last_daily_reset_date_et", None) and trading_date_et <= self._last_daily_reset_date_et:
+            raise RuntimeError(f"DAILY_RESET_ALREADY_APPLIED_OR_BACKWARD: {trading_date_et}")
+        new_peak = max(Decimal(str(self.peak_equity)), derived_eq)
+        if self.ledger is not None:
+            with self.ledger.begin_immediate() as conn:
+                self.start_of_day_equity = float(derived_eq)
+                self.peak_equity = float(new_peak)
+                self._save_snapshot_tx(conn)
+        else:
+            self.start_of_day_equity = float(derived_eq)
+            self.peak_equity = float(new_peak)
+        self._last_daily_reset_date_et = trading_date_et
+        return {
+            "ok": True,
+            "trading_date_et": trading_date_et,
+            "start_of_day_equity": str(derived_eq),
+            "peak_equity": str(new_peak),
+            "state_revision": self.state_revision,
+        }
+
     def get_risk_metrics(
         self,
         current_prices: Optional[Dict[str, float]] = None,
         max_reconcile_age_seconds: float = 15.0,
+        trusted_marks: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """
         Calculates verified, un-fabricated risk inputs for Sukoon Guardian (Section 5 & 8.2).
-        Never reuses stale broker reconciliation in BROKER_CONNECTED_PAPER mode.
+        Never reuses stale broker reconciliation in BROKER_CONNECTED_PAPER mode and never
+        advances peak_equity only in memory.
         """
-        prices = current_prices or {}
-        equity = self.get_equity(prices)
-        if equity > self.peak_equity:
-            self.peak_equity = equity
+        if trusted_marks is not None:
+            mtm_res = self.sync_peak_equity_mtm(trusted_marks)
+            equity = float(Decimal(str(mtm_res["derived_equity"])))
+        else:
+            prices = current_prices or {}
+            equity = self.get_equity(prices)
 
         intraday_loss_pct = 0.0
         if self.start_of_day_equity > 0 and equity < self.start_of_day_equity:
@@ -1746,17 +1947,54 @@ class PaperPortfolio:
             "unknown": unknown,
         }
 
+    ALLOWED_TERMINAL_ZERO_FILL_STATUSES = frozenset({"CANCELED", "CANCELLED", "EXPIRED", "REJECTED"})
+
+    def has_unresolved_orphan_reconciliations(self) -> bool:
+        """Returns True if any audited broker orphan remains unresolved (ACTIVE_OPEN_BLOCKED or REQUIRES_FILL_IMPORT)."""
+        if self.ledger is None:
+            return False
+        rows: List[Dict[str, Any]] = []
+        if getattr(self.ledger, "backend_type", "sqlite") == "convex":
+            if self.ledger.convex is None:
+                return True
+            rows = self.ledger.convex.query("sukoon:listBrokerOrphanReconciliations", {}) or []
+        else:
+            conn = self.ledger._get_connection()
+            try:
+                cur = conn.execute(
+                    "SELECT broker_order_id, resolution_status, reconciled_at_utc FROM broker_orphan_reconciliations ORDER BY reconciled_at_utc ASC"
+                )
+                rows = [
+                    {"broker_order_id": r[0], "resolution_status": r[1], "reconciled_at_utc": r[2]}
+                    for r in cur.fetchall()
+                ]
+            finally:
+                if self.ledger._shared_conn is None:
+                    conn.close()
+        latest_by_order: Dict[str, str] = {}
+        for r in sorted(rows, key=lambda x: str(x.get("reconciled_at_utc") or "")):
+            oid = str(r.get("broker_order_id") or "")
+            if oid:
+                latest_by_order[oid] = str(r.get("resolution_status") or "")
+        return any(st != "TERMINAL_ZERO_FILL_RESOLVED" for st in latest_by_order.values())
+
     def reconcile_broker_orphan(
         self,
         broker_order_id: str,
         operator: str,
-        expected_account_id: Optional[str] = None,
+        expected_account_id: str,
+        reconciled_at_utc: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Auditable reconciliation for a broker order that has no local order_intents row.
-        Verifies paper account identity and fetches the exact order by broker_order_id from Alpaca Paper.
-        Never creates a fake order_intents row and never resolves active or filled orders without fill import.
+        Requires expected_account_id, verifies paper account identity and fetches the exact order
+        by broker_order_id from Alpaca Paper. Never creates a fake order_intents row and never
+        resolves active or filled orders without fill import.
         """
+        if not expected_account_id or not str(expected_account_id).strip():
+            raise ValueError("EXPECTED_ACCOUNT_ID_REQUIRED: expected_account_id must be provided.")
+        if not broker_order_id or not str(broker_order_id).strip():
+            raise ValueError("BROKER_ORDER_ID_REQUIRED")
         if self.execution_mode != "BROKER_CONNECTED_PAPER" or not self.alpaca_broker:
             raise RuntimeError("BROKER_NOT_CONNECTED: cannot verify broker orphan without connected Alpaca Paper broker.")
         if not getattr(self.alpaca_broker, "is_paper_endpoint", False):
@@ -1766,28 +2004,54 @@ class PaperPortfolio:
         if not acc_res.success or not isinstance(acc_res.data, dict):
             raise RuntimeError(f"BROKER_ACCOUNT_QUERY_FAILED: {acc_res.error_code} {acc_res.error_message}")
         acc_data = acc_res.data
-        if acc_data.get("is_paper") is False:
+        if acc_data.get("is_paper") is not True:
             raise RuntimeError("BROKER_ACCOUNT_NOT_PAPER: account is not a verified paper account.")
         account_id = str(acc_data.get("id") or acc_data.get("account_number") or "")
         if not account_id:
             raise RuntimeError("BROKER_ACCOUNT_ID_MISSING: fresh account read returned empty account_id.")
-        if expected_account_id and account_id != expected_account_id:
+        if account_id != expected_account_id.strip():
             raise RuntimeError(f"WRONG_ACCOUNT_IDENTITY: expected={expected_account_id} got={account_id}")
 
         ord_res = self.alpaca_broker.fetch_order_by_id_checked(broker_order_id)
         if not ord_res.success or not isinstance(ord_res.data, dict):
             raise RuntimeError(f"BROKER_ORDER_QUERY_FAILED: {ord_res.error_code} {ord_res.error_message}")
         bo = ord_res.data
-        b_id = str(bo.get("id") or broker_order_id)
+        b_id = str(bo.get("id") or "")
         if b_id != broker_order_id:
             raise RuntimeError(f"BROKER_ORDER_ID_MISMATCH: requested={broker_order_id} got={b_id}")
         b_cid = str(bo.get("client_order_id") or "")
-        b_sym = str(bo.get("symbol") or "").upper()
-        b_side = str(bo.get("side") or "").upper()
-        b_status = str(bo.get("status") or "").upper()
-        req_qty = str(bo.get("qty") or "0")
-        filled_qty = _parse_broker_qty(bo.get("filled_qty") or 0)
-        filled_avg = str(bo.get("filled_avg_price")) if bo.get("filled_avg_price") not in (None, "") else None
+        b_sym = str(bo.get("symbol") or "").strip().upper()
+        b_side = str(bo.get("side") or "").strip().upper()
+        b_status = str(bo.get("status") or "").strip().upper()
+        if not b_sym or b_side not in ("BUY", "SELL") or not b_status:
+            raise ValueError(f"INVALID_BROKER_ORDER_FIELDS: symbol={b_sym} side={b_side} status={b_status}")
+
+        try:
+            req_qty_dec = Decimal(str(bo.get("qty")))
+            filled_qty_dec = Decimal(str(bo.get("filled_qty") or "0"))
+        except Exception:
+            raise ValueError(f"INVALID_BROKER_ORDER_QUANTITIES: qty={bo.get('qty')} filled_qty={bo.get('filled_qty')}")
+        if not req_qty_dec.is_finite() or req_qty_dec <= Decimal("0") or not filled_qty_dec.is_finite() or filled_qty_dec < Decimal("0") or filled_qty_dec > req_qty_dec:
+            raise ValueError(f"INVALID_BROKER_ORDER_QUANTITIES: qty={req_qty_dec} filled_qty={filled_qty_dec}")
+
+        raw_avg = bo.get("filled_avg_price")
+        filled_avg: Optional[str] = None
+        if filled_qty_dec > Decimal("0"):
+            try:
+                avg_dec = Decimal(str(raw_avg))
+            except Exception:
+                raise ValueError(f"INVALID_BROKER_FILL_PRICE: {raw_avg}")
+            if not avg_dec.is_finite() or avg_dec <= Decimal("0"):
+                raise ValueError(f"INVALID_BROKER_FILL_PRICE: {raw_avg}")
+            filled_avg = str(avg_dec)
+        elif raw_avg not in (None, "", 0, "0", "0.0"):
+            raise ValueError(f"UNEXPECTED_FILL_PRICE_FOR_ZERO_FILLS: {raw_avg}")
+
+        raw_ord_ts = bo.get("submitted_at") or bo.get("created_at")
+        if raw_ord_ts is not None:
+            ts_check = datetime.fromisoformat(str(raw_ord_ts).replace("Z", "+00:00"))
+            if ts_check.tzinfo is None:
+                raise ValueError(f"NAIVE_BROKER_ORDER_TIMESTAMP: {raw_ord_ts}")
 
         # Check for conflicting local order intent
         for lo in self.orders.values():
@@ -1809,13 +2073,13 @@ class PaperPortfolio:
                 }
 
         source_hash = hashlib.sha256(json.dumps(bo, sort_keys=True, default=str).encode("utf-8")).hexdigest()
-        now_str = datetime.now(timezone.utc).isoformat()
+        now_str = reconciled_at_utc or datetime.now(timezone.utc).isoformat()
         rec_id = f"orphan-{hashlib.sha256(f'{account_id}|{b_id}|{source_hash}'.encode('utf-8')).hexdigest()[:16]}"
 
-        if b_status in ("CANCELED", "CANCELLED", "EXPIRED", "REJECTED") and filled_qty == 0:
+        if b_status in self.ALLOWED_TERMINAL_ZERO_FILL_STATUSES and filled_qty_dec == Decimal("0"):
             resolution_status = "TERMINAL_ZERO_FILL_RESOLVED"
             resolved = True
-        elif filled_qty > 0:
+        elif filled_qty_dec > Decimal("0"):
             resolution_status = "REQUIRES_FILL_IMPORT"
             resolved = False
         else:
@@ -1828,8 +2092,8 @@ class PaperPortfolio:
             "client_order_id": b_cid or None,
             "symbol": b_sym,
             "side": b_side,
-            "requested_qty": req_qty,
-            "filled_qty": str(filled_qty),
+            "requested_qty": str(req_qty_dec),
+            "filled_qty": str(filled_qty_dec),
             "filled_avg_price": filled_avg,
             "broker_status": b_status,
             "account_id": account_id,
@@ -1846,10 +2110,22 @@ class PaperPortfolio:
             else:
                 with self.ledger.begin_immediate() as conn:
                     existing = conn.execute(
-                        "SELECT broker_order_id, source_response_hash, resolution_status FROM broker_orphan_reconciliations WHERE reconciliation_id = ?",
+                        """
+                        SELECT broker_order_id, client_order_id, symbol, side, requested_qty, filled_qty,
+                               filled_avg_price, broker_status, account_id, source_response_hash,
+                               resolution_status, operator, reconciled_at_utc
+                        FROM broker_orphan_reconciliations WHERE reconciliation_id = ?
+                        """,
                         (rec_id,),
                     ).fetchone()
-                    if existing is None:
+                    if existing is not None:
+                        expected_tuple = (
+                            b_id, b_cid or None, b_sym, b_side, str(req_qty_dec), str(filled_qty_dec),
+                            filled_avg, b_status, account_id, source_hash, resolution_status, operator, now_str,
+                        )
+                        if tuple(existing) != expected_tuple:
+                            raise ValueError(f"ORPHAN_RECONCILIATION_ID_CONFLICT: {rec_id}")
+                    else:
                         conn.execute(
                             """
                             INSERT INTO broker_orphan_reconciliations (
@@ -1859,7 +2135,7 @@ class PaperPortfolio:
                             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
-                                rec_id, b_id, b_cid or None, b_sym, b_side, req_qty, str(filled_qty),
+                                rec_id, b_id, b_cid or None, b_sym, b_side, str(req_qty_dec), str(filled_qty_dec),
                                 filled_avg, b_status, account_id, source_hash, resolution_status, operator, now_str,
                             ),
                         )

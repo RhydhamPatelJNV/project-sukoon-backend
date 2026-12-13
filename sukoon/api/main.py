@@ -9,7 +9,7 @@ import hmac
 import os
 import time
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 try:
@@ -698,14 +698,16 @@ def reconcile_orphan_order(
     _auth: str = Depends(require_operator_auth),
 ) -> Dict[str, Any]:
     broker_order_id = str(payload.get("broker_order_id") or "").strip()
+    expected_account_id = str(payload.get("expected_account_id") or "").strip()
     if not broker_order_id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="broker_order_id is required")
-    expected_account_id = payload.get("expected_account_id")
+    if not expected_account_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="expected_account_id is required")
     try:
         res = paper_portfolio.reconcile_broker_orphan(
             broker_order_id=broker_order_id,
             operator=_auth,
-            expected_account_id=str(expected_account_id) if expected_account_id else None,
+            expected_account_id=expected_account_id,
         )
     except Exception as e:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
@@ -813,9 +815,15 @@ def submit_paper_order(req: PaperOrderRequest, _auth: str = Depends(require_oper
     # 3-5. Atomically evaluate Guardian, verify token, persist intent, and dispatch under ExecutionControl lock
     def _atomic_guard_and_dispatch(_ctx):
         mark_p = (market_bid + market_ask) / 2.0
-        risk_metrics = paper_portfolio.get_risk_metrics({sym_upper: mark_p})
-        pending_exp = paper_portfolio.get_pending_exposure(sym_upper)
+        q_ts = (q or {}).get("timestamp_utc") or (datetime.now(timezone.utc) - timedelta(seconds=quote_age)).isoformat()
         feed_src = str((q or {}).get("feed") or "unknown").lower()
+        t_marks = None
+        if mark_p > 0 and feed_src in paper_portfolio.TRUSTED_MARK_FEEDS:
+            open_syms = {s.upper() for s, qty_v in paper_portfolio.positions.items() if float(qty_v) > 0}
+            if open_syms.issubset({sym_upper}):
+                t_marks = {sym_upper: {"price": mark_p, "quoted_at_utc": q_ts, "feed": feed_src}}
+        risk_metrics = paper_portfolio.get_risk_metrics({sym_upper: mark_p}, trusted_marks=t_marks)
+        pending_exp = paper_portfolio.get_pending_exposure(sym_upper)
         decision = guardian.evaluate_order(
             order=order,
             current_cash=risk_metrics["cash"],

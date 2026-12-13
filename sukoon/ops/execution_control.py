@@ -414,6 +414,9 @@ class ExecutionControl:
             if self.portfolio.has_unresolved_unknown_orders():
                 r = self.readiness_gate.evaluate(ignore_pause=True)
                 return False, "Unresolved UNKNOWN_REQUIRES_RECONCILIATION orders exist.", r.to_dict()
+            if hasattr(self.portfolio, "has_unresolved_orphan_reconciliations") and self.portfolio.has_unresolved_orphan_reconciliations():
+                r = self.readiness_gate.evaluate(ignore_pause=True)
+                return False, "Unresolved broker-orphan reconciliations exist (active or require fill import).", r.to_dict()
 
             # Verify durable storage and ledger integrity before allowing recovery
             pre_check = self.readiness_gate.evaluate(ignore_pause=True)

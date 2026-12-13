@@ -1165,41 +1165,56 @@ class TestAuditedFixesComplete(unittest.TestCase):
             port.alpaca_broker = broker
 
             # 1. Active open orphan blocks reconcile_with_broker and reconcile_broker_orphan
-            open_order = {"id": incident_id, "client_order_id": incident_cid, "symbol": "AAPL", "side": "buy", "qty": "1", "filled_qty": "0", "status": "new"}
+            open_order = {"id": incident_id, "client_order_id": incident_cid, "symbol": "AAPL", "side": "buy", "qty": "1", "filled_qty": "0", "status": "new", "submitted_at": "2026-01-03T14:00:00Z"}
             broker.fetch_orders_checked.return_value = MagicMock(success=True, data=[open_order])
             broker.fetch_order_by_id_checked.return_value = MagicMock(success=True, data=open_order)
             rec_open = port.reconcile_with_broker()
             self.assertFalse(rec_open.is_synchronized)
-            res_open = port.reconcile_broker_orphan(incident_id, operator="op-1")
+            res_open = port.reconcile_broker_orphan(incident_id, operator="op-1", expected_account_id="paper-acct-1", reconciled_at_utc="2026-01-03T14:01:00Z")
             self.assertFalse(res_open["resolved"])
             self.assertEqual(res_open["resolution_status"], "ACTIVE_OPEN_BLOCKED")
+            self.assertTrue(port.has_unresolved_orphan_reconciliations())
 
             # 2. Partially filled orphan requires fill import
             part_order = {**open_order, "status": "canceled", "filled_qty": "1", "filled_avg_price": "190.0"}
             broker.fetch_orders_checked.return_value = MagicMock(success=True, data=[part_order])
             broker.fetch_order_by_id_checked.return_value = MagicMock(success=True, data=part_order)
             self.assertFalse(port.reconcile_with_broker().is_synchronized)
-            res_part = port.reconcile_broker_orphan(incident_id, operator="op-1")
+            res_part = port.reconcile_broker_orphan(incident_id, operator="op-1", expected_account_id="paper-acct-1", reconciled_at_utc="2026-01-03T14:02:00Z")
             self.assertFalse(res_part["resolved"])
             self.assertEqual(res_part["resolution_status"], "REQUIRES_FILL_IMPORT")
+            self.assertTrue(port.has_unresolved_orphan_reconciliations())
 
-            # 3. Wrong account identity and API timeout fail closed
+            # 3. Missing expected_account_id, wrong account, non-paper account, mismatched order ID, and API timeout fail closed
+            with self.assertRaises(ValueError):
+                port.reconcile_broker_orphan(incident_id, operator="op-1", expected_account_id="")
             with self.assertRaises(RuntimeError):
                 port.reconcile_broker_orphan(incident_id, operator="op-1", expected_account_id="different-acct")
+            broker.fetch_account_checked.return_value = MagicMock(success=True, data={"id": "paper-acct-1", "is_paper": False, "cash": "100000"})
+            with self.assertRaises(RuntimeError):
+                port.reconcile_broker_orphan(incident_id, operator="op-1", expected_account_id="paper-acct-1")
+            broker.fetch_account_checked.return_value = MagicMock(success=True, data={"id": "paper-acct-1", "is_paper": True, "cash": "100000"})
+            broker.fetch_order_by_id_checked.return_value = MagicMock(success=True, data={**open_order, "id": "other-order-id"})
+            with self.assertRaises(RuntimeError):
+                port.reconcile_broker_orphan(incident_id, operator="op-1", expected_account_id="paper-acct-1")
             broker.fetch_order_by_id_checked.return_value = MagicMock(success=False, error_code="TIMEOUT", error_message="timed out", data=None)
             with self.assertRaises(RuntimeError):
-                port.reconcile_broker_orphan(incident_id, operator="op-1")
+                port.reconcile_broker_orphan(incident_id, operator="op-1", expected_account_id="paper-acct-1")
 
             # 4. Canceled with 0 fills confirmed by fresh Alpaca read resolves auditable orphan without fake order_intents
             canc_order = {**open_order, "status": "canceled", "filled_qty": "0"}
             broker.fetch_orders_checked.return_value = MagicMock(success=True, data=[canc_order])
             broker.fetch_order_by_id_checked.return_value = MagicMock(success=True, data=canc_order)
-            res_canc = port.reconcile_broker_orphan(incident_id, operator="op-1", expected_account_id="paper-acct-1")
+            fixed_ts = "2026-01-03T14:05:00Z"
+            res_canc = port.reconcile_broker_orphan(incident_id, operator="op-1", expected_account_id="paper-acct-1", reconciled_at_utc=fixed_ts)
             self.assertTrue(res_canc["resolved"])
             self.assertEqual(res_canc["resolution_status"], "TERMINAL_ZERO_FILL_RESOLVED")
-            # Duplicate call is idempotent
-            res_dup = port.reconcile_broker_orphan(incident_id, operator="op-1", expected_account_id="paper-acct-1")
+            self.assertFalse(port.has_unresolved_orphan_reconciliations())
+            # Duplicate call with exact same canonical fields is idempotent; altered operator conflicts
+            res_dup = port.reconcile_broker_orphan(incident_id, operator="op-1", expected_account_id="paper-acct-1", reconciled_at_utc=fixed_ts)
             self.assertTrue(res_dup["resolved"])
+            with self.assertRaises(ValueError):
+                port.reconcile_broker_orphan(incident_id, operator="other-op", expected_account_id="paper-acct-1", reconciled_at_utc=fixed_ts)
             self.assertTrue(port.reconcile_with_broker().is_synchronized)
 
             conn = ledger._get_connection()
@@ -1252,6 +1267,105 @@ class TestAuditedFixesComplete(unittest.TestCase):
                 res = store.query(op, {"limit": 10, "cursor": None} if "Page" in op else {})
             self.assertTrue(res["ok"])
         self.assertEqual(seen_ops, startup_ops)
+
+    def test_python_mtm_peak_equity_and_daily_reset_convex_http_path(self):
+        import json
+        from sukoon.core.clock import USMarketCalendar
+
+        calls = []
+        fail_next_mtm = {"flag": False}
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            op = body["op"]
+            args = body.get("args", {})
+            calls.append(op)
+            if op == "sukoon:updatePeakEquityFromMarkToMarket":
+                if fail_next_mtm["flag"]:
+                    return httpx.Response(500, json={"status": "error", "errorMessage": "Convex unavailable"})
+                return httpx.Response(200, json={
+                    "status": "success",
+                    "value": {
+                        "ok": True,
+                        "derived_equity": "10150",
+                        "old_peak_equity": "10000",
+                        "peak_equity": "10150",
+                        "state_revision": 4,
+                    },
+                })
+            if op == "sukoon:resetDailyEquityBaseline":
+                return httpx.Response(200, json={
+                    "status": "success",
+                    "value": {
+                        "ok": True,
+                        "trading_date_et": args["trading_date_et"],
+                        "start_of_day_equity": "10150",
+                        "peak_equity": "10150",
+                        "state_revision": 5,
+                    },
+                })
+            return httpx.Response(200, json={"status": "success", "value": {"ok": True, "items": [], "is_done": True, "state_revision": 0}})
+
+        store = ConvexStore(site_url="https://example.convex.site", gateway_secret="test-secret-xyz")
+        store._client = httpx.Client(transport=httpx.MockTransport(_handler))
+        ledger = MagicMock()
+        ledger.backend_type = "convex"
+        ledger.convex = store
+
+        port = PaperPortfolio(initial_cash=10_000.0, persistence_path=None, offline_mode=True, ledger=None)
+        port.ledger = ledger
+        port.cash = 9_000.0
+        port.positions = {"AAPL": 10}
+        port.peak_equity = 10_000.0
+        port.state_revision = 3
+
+        now_utc = datetime.now(timezone.utc)
+        fresh_ts = (now_utc - timedelta(seconds=10)).isoformat()
+        stale_ts = (now_utc - timedelta(seconds=301)).isoformat()
+        future_ts = (now_utc + timedelta(seconds=30)).isoformat()
+
+        # Stale, future, missing open position, nonpositive, untrusted feed, and max_age > 300 all fail closed without changing peak_equity
+        bad_marks = [
+            ({"AAPL": {"price": 115.0, "quoted_at_utc": stale_ts, "feed": "iex"}}, 300),
+            ({"AAPL": {"price": 115.0, "quoted_at_utc": future_ts, "feed": "iex"}}, 300),
+            ({}, 300),
+            ({"AAPL": {"price": 0.0, "quoted_at_utc": fresh_ts, "feed": "iex"}}, 300),
+            ({"AAPL": {"price": 115.0, "quoted_at_utc": fresh_ts, "feed": "untrusted_feed"}}, 300),
+            ({"AAPL": {"price": 115.0, "quoted_at_utc": fresh_ts, "feed": "iex"}}, 301),
+        ]
+        for bm, max_age in bad_marks:
+            with self.assertRaises(ValueError):
+                port.sync_peak_equity_mtm(bm, max_mark_age_seconds=max_age)
+            self.assertEqual(port.peak_equity, 10_000.0)
+
+        # Convex HTTP failure fails closed without advancing peak_equity in memory
+        from sukoon.core.convex_store import ConvexStorageError
+        fail_next_mtm["flag"] = True
+        with self.assertRaises((PersistenceError, ConvexStorageError)):
+            port.sync_peak_equity_mtm({"AAPL": {"price": 115.0, "quoted_at_utc": fresh_ts, "feed": "iex"}})
+        self.assertEqual(port.peak_equity, 10_000.0)
+        fail_next_mtm["flag"] = False
+
+        # Valid MTM via Convex HTTP gateway updates peak_equity and state_revision
+        rm = port.get_risk_metrics(trusted_marks={"AAPL": {"price": 115.0, "quoted_at_utc": fresh_ts, "feed": "iex"}})
+        self.assertEqual(rm["peak_equity"], 10150.0)
+        self.assertEqual(port.state_revision, 4)
+
+        # Non-trading day (weekend/holiday) fails closed for reset_daily_baseline
+        with patch.object(USMarketCalendar, "get_session_bounds_et", return_value=None):
+            with self.assertRaises(RuntimeError):
+                port.reset_daily_baseline({"AAPL": {"price": 115.0, "quoted_at_utc": fresh_ts, "feed": "iex"}})
+            self.assertEqual(port.start_of_day_equity, 10_000.0)
+
+        # Valid trading day calls sukoon:resetDailyEquityBaseline and updates baseline + revision
+        from datetime import time as dt_time
+        with patch.object(USMarketCalendar, "get_session_bounds_et", return_value=(dt_time(9, 30), dt_time(16, 0))):
+            rst = port.reset_daily_baseline({"AAPL": {"price": 115.0, "quoted_at_utc": fresh_ts, "feed": "iex"}}, operator="op-1")
+        self.assertTrue(rst["ok"])
+        self.assertEqual(port.start_of_day_equity, 10150.0)
+        self.assertEqual(port.state_revision, 5)
+        self.assertIn("sukoon:updatePeakEquityFromMarkToMarket", calls)
+        self.assertIn("sukoon:resetDailyEquityBaseline", calls)
 
 
 if __name__ == "__main__":
