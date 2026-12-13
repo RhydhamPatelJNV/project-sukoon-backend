@@ -75,12 +75,16 @@ def build_allowed_cors_origins() -> List[str]:
         deploy_env = "DEPLOYED_PAPER"
     extra = [o.strip() for o in os.getenv("SUKOON_CORS_ORIGINS", "").split(",") if o.strip() and o.strip() != "*"]
     if deploy_env in ("DEPLOYED_PAPER", "LIVE"):
-        base = ["https://sukoon-m98f.onrender.com"]
+        base = [
+            "https://sukoon-m98f.onrender.com",
+            "https://project-sukoon-dashboard.vercel.app",
+        ]
     else:
         base = [
             "http://localhost:3000",
             "http://127.0.0.1:3000",
             "https://sukoon-m98f.onrender.com",
+            "https://project-sukoon-dashboard.vercel.app",
         ]
     seen = set()
     origins: List[str] = []
