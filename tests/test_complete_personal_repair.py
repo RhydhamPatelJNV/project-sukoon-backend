@@ -192,6 +192,7 @@ class TestCompletePersonalRepair(unittest.TestCase):
         # Implicit fallback removed when local_simulation_only=False and no active deployments
         from unittest.mock import patch
         trader = AutonomousTrader(port, guardian, self.ledger, mgr, execution_control=ctrl, local_simulation_only=False)
+        trader.set_monitor_state("RUNNING", "tester", "Enable monitor for fallback test")
         import asyncio
         with patch("sukoon.ops.autonomous_trader.USMarketCalendar.current_status", return_value={"is_regular_market_open": True, "market_phase": "REGULAR_MARKET_OPEN"}):
             asyncio.run(trader.run_scan_cycle())

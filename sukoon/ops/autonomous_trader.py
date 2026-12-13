@@ -7,9 +7,11 @@ and moves on to new strategies when confidence drops.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import random
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from types import MappingProxyType
@@ -97,12 +99,23 @@ class AutonomousTrader:
         self.bar_pipeline = TimeframeBarPipeline(quality_engine=self.data_quality_engine)
         self.symbol_master = getattr(guardian, "symbol_master", SymbolMaster())
 
-        self.is_running = True
+        # Fail-closed default: PAUSED until restore_monitor_state() or explicit authenticated resume
+        self.is_running = False
+        self.monitor_state = "PAUSED"
+        self.monitor_revision = 0
+        self.monitor_updated_at_utc: Optional[str] = None
+        self.monitor_operator = "SYSTEM"
+        self.monitor_reason = "DEFAULT_FAIL_CLOSED_PAUSED"
+
         self.weekend_replay_mode = False  # Strict real-world US market calendar enforcement by default
         self.total_scans = 0
         self.last_scan_utc: Optional[str] = None
+        self.current_cycle_signal: Optional[Dict[str, Any]] = None
         self.last_signal: Optional[Dict[str, Any]] = None
+        self.last_signal_at_utc: Optional[str] = None
         self.last_trade: Optional[Dict[str, Any]] = None
+        self.last_cycle_summary: Optional[Dict[str, Any]] = None
+        self.scan_history: List[Dict[str, Any]] = []
         self.recent_logs: List[Dict[str, Any]] = []
         self._task: Optional[asyncio.Task] = None
 
@@ -329,8 +342,52 @@ class AutonomousTrader:
         return verified
 
     async def run_scan_cycle(self) -> None:
-        """Executes a single quantitative scanning and multi-strategy execution iteration."""
+        """Executes a single quantitative scanning and multi-strategy execution iteration with durable diagnostics."""
+        cycle_id = f"scan-{uuid.uuid4().hex[:12]}"
+        started_at_utc = datetime.now(timezone.utc).isoformat()
+        build_sha = os.getenv("RENDER_GIT_COMMIT", "local-dev")
+        # Clear stale current-cycle signal at the start of every cycle
+        self.current_cycle_signal = None
+
+        mkt_status = USMarketCalendar.current_status()
+        is_rth = mkt_status.get("is_regular_market_open", False)
+        market_phase = mkt_status.get("market_phase", "WEEKEND_CLOSED")
+        ist_time = mkt_status.get("indian_standard_time", "")
+        us_time = mkt_status.get("us_eastern_time", "")
+        scan_gen = self.execution_control.generation if self.execution_control else None
+        exec_ok = True
+        exec_reason = "READY"
+        if self.execution_control:
+            exec_ok, exec_reason = self.execution_control.can_submit_order(expected_generation=scan_gen)
+        order_submission_allowed = (is_rth or self.weekend_replay_mode) and exec_ok
+
+        outcome_counts: Dict[str, int] = {}
+        outcomes: List[Dict[str, Any]] = []
+        symbols_considered: List[str] = []
+        deployed_strats_count = 0
+
+        def _record_outcome(reason_code: str, **details: Any) -> None:
+            outcome_counts[reason_code] = outcome_counts.get(reason_code, 0) + 1
+            if len(outcomes) < 100:
+                entry = {"reason_code": reason_code}
+                entry.update(details)
+                outcomes.append(entry)
+
         if not self.is_running:
+            _record_outcome("MONITOR_PAUSED", detail="Autonomous monitor is PAUSED")
+            self._persist_scan_cycle_summary(
+                cycle_id=cycle_id,
+                build_sha=build_sha,
+                started_at_utc=started_at_utc,
+                ended_at_utc=datetime.now(timezone.utc).isoformat(),
+                monitor_state=self.monitor_state,
+                market_phase=market_phase,
+                execution_ready=order_submission_allowed,
+                verified_paper_deployments_count=0,
+                symbols_considered=[],
+                outcome_counts=outcome_counts,
+                outcomes=outcomes,
+            )
             return
 
         # Always poll/reconcile active orders even when system is PAUSED (Section 2.3 & 5.4)
@@ -342,7 +399,6 @@ class AutonomousTrader:
         self.total_scans += 1
         now_str = datetime.now(timezone.utc).isoformat()
         self.last_scan_utc = now_str
-        scan_gen = self.execution_control.generation if self.execution_control else None
         quotes = self.fetch_market_quotes()
         open_syms = [
             str(s).upper()
@@ -352,45 +408,52 @@ class AutonomousTrader:
         if open_syms:
             quotes.update(self.fetch_market_quotes(open_syms))
 
-        # Check market calendar status (Section 5: separate research availability from order eligibility)
-        mkt_status = USMarketCalendar.current_status()
-        is_rth = mkt_status.get("is_regular_market_open", False)
-        market_phase = mkt_status.get("market_phase", "WEEKEND_CLOSED")
-        ist_time = mkt_status.get("indian_standard_time", "")
-        us_time = mkt_status.get("us_eastern_time", "")
         research_allowed = market_phase in ("REGULAR_MARKET_OPEN", "PRE_MARKET", "AFTER_HOURS") or self.weekend_replay_mode
-        exec_ok = True
-        if self.execution_control:
-            exec_ok, _ = self.execution_control.can_submit_order(expected_generation=scan_gen)
-        order_submission_allowed = (is_rth or self.weekend_replay_mode) and exec_ok
 
         if not research_allowed:
-            self.last_signal = {
-                "symbol": "MARKET_CLOSED",
-                "action": "WEEKEND_STANDBY",
-                "strategy_id": "WEEKEND_RESEARCH_MODE",
-                "strategy_name": "Weekend Statistical Research & Replay Incubator",
-                "price": 0.0,
-                "quantity": 0,
-                "reason": f"US Markets Closed ({market_phase}). NYSE/NASDAQ reopens Monday 09:30 ET ({mkt_status.get('regular_hours_ist')}). Zero live orders executed when closed.",
-                "rsi": 50.0,
-                "confidence_score": 100.0,
-                "timestamp_utc": now_str
-            }
+            _record_outcome("MARKET_CLOSED", market_phase=market_phase, us_time=us_time)
             self.log(
                 "INFO",
-                f"MARKET STANDBY: US Markets closed ({market_phase}). Zero live orders permitted. Next session: Monday 09:30 ET.",
+                f"MARKET STANDBY: US Markets closed ({market_phase}). Zero live orders permitted.",
                 {"market_phase": market_phase, "us_time": us_time, "ist_time": ist_time}
+            )
+            self._persist_scan_cycle_summary(
+                cycle_id=cycle_id,
+                build_sha=build_sha,
+                started_at_utc=started_at_utc,
+                ended_at_utc=datetime.now(timezone.utc).isoformat(),
+                monitor_state=self.monitor_state,
+                market_phase=market_phase,
+                execution_ready=order_submission_allowed,
+                verified_paper_deployments_count=0,
+                symbols_considered=sorted(quotes.keys()),
+                outcome_counts=outcome_counts,
+                outcomes=outcomes,
             )
             return
 
         # 1. Retrieve runnable strategies: only ledger-backed DeployedStrategy snapshots unless explicit local_simulation_only
         deploy_env = self._get_deploy_env()
         deployed_strats = self._load_verified_deployments()
+        deployed_strats_count = len([d for d in deployed_strats if d.lifecycle == StrategyLifecycle.PAPER_ACTIVE])
         if deploy_env == "DEPLOYED_PAPER" or self.portfolio.execution_mode == "BROKER_CONNECTED_PAPER":
             active_strats: List[Any] = deployed_strats
             if not active_strats:
+                _record_outcome("NO_VERIFIED_PAPER_DEPLOYMENT", deploy_env=deploy_env)
                 self.log("INFO", f"No active ledger deployments in {deploy_env}; skipping scan cycle (zero fallback).")
+                self._persist_scan_cycle_summary(
+                    cycle_id=cycle_id,
+                    build_sha=build_sha,
+                    started_at_utc=started_at_utc,
+                    ended_at_utc=datetime.now(timezone.utc).isoformat(),
+                    monitor_state=self.monitor_state,
+                    market_phase=market_phase,
+                    execution_ready=order_submission_allowed,
+                    verified_paper_deployments_count=0,
+                    symbols_considered=sorted(quotes.keys()),
+                    outcome_counts=outcome_counts,
+                    outcomes=outcomes,
+                )
                 return
         elif deployed_strats:
             active_strats = deployed_strats
@@ -401,7 +464,21 @@ class AutonomousTrader:
                 if s.lifecycle != StrategyLifecycle.PAPER_ACTIVE
             ]
         else:
+            _record_outcome("NO_VERIFIED_PAPER_DEPLOYMENT", deploy_env=deploy_env)
             self.log("INFO", f"No active ledger deployments in {deploy_env} and local_simulation_only=False; skipping scan cycle (zero implicit fallback).")
+            self._persist_scan_cycle_summary(
+                cycle_id=cycle_id,
+                build_sha=build_sha,
+                started_at_utc=started_at_utc,
+                ended_at_utc=datetime.now(timezone.utc).isoformat(),
+                monitor_state=self.monitor_state,
+                market_phase=market_phase,
+                execution_ready=order_submission_allowed,
+                verified_paper_deployments_count=0,
+                symbols_considered=sorted(quotes.keys()),
+                outcome_counts=outcome_counts,
+                outcomes=outcomes,
+            )
             return
 
         self.log(
@@ -433,8 +510,12 @@ class AutonomousTrader:
             stop_loss_pct = float(params["stop_loss_pct"]) / 100.0
             rsi_oversold = float(params["oversold_threshold"])
 
+            strat_ver = getattr(strat, "strategy_version", getattr(strat, "version", "1.0.0"))
             for sym in strat.universe:
+                if sym not in symbols_considered:
+                    symbols_considered.append(sym)
                 if sym not in quotes:
+                    _record_outcome("NO_FRESH_QUOTES", strategy_id=strat.strategy_id, strategy_version=strat_ver, symbol=sym)
                     continue
 
                 q = quotes[sym]
@@ -449,6 +530,14 @@ class AutonomousTrader:
                 highs = [b.get("high", b["close"]) for b in bars]
                 lows = [b.get("low", b["close"]) for b in bars]
                 if len(history) < 15:
+                    _record_outcome(
+                        "INSUFFICIENT_BARS",
+                        strategy_id=strat.strategy_id,
+                        strategy_version=strat_ver,
+                        symbol=sym,
+                        bars_count=len(history),
+                        min_required=15,
+                    )
                     continue
 
                 current_price = q["mid"]
@@ -461,6 +550,7 @@ class AutonomousTrader:
 
                 action: Optional[OrderAction] = None
                 reason = ""
+                rule_diag: Dict[str, Any] = {}
                 trade_pnl = 0.0
                 trade_ret = 0.0
 
@@ -485,7 +575,7 @@ class AutonomousTrader:
                         trade_ret = ((current_price - avg_cost) / avg_cost) if avg_cost > 0 else 0.0
                         trade_pnl = (current_price - avg_cost) * current_pos
                 elif current_pos == 0:
-                    sig = StrategyContract.evaluate_entry(
+                    sig, rule_diag = StrategyContract.evaluate_entry_diagnostics(
                         factor_type=str(factor_type),
                         closes=history,
                         highs=highs,
@@ -501,6 +591,13 @@ class AutonomousTrader:
                         reason = sig.reason
 
                 if action is None:
+                    _record_outcome(
+                        "NO_ENTRY_SIGNAL",
+                        strategy_id=strat.strategy_id,
+                        strategy_version=strat_ver,
+                        symbol=sym,
+                        rule_diagnostics=rule_diag,
+                    )
                     continue
 
                 # Scale capital using shared portfolio-aware sizing (returns 0 if budget < 1 share)
@@ -511,7 +608,7 @@ class AutonomousTrader:
                     avail_cash = max(0.0, self.portfolio.cash - float(pending_exp.get("pending_buy_notional", 0.0)))
                     eq = self.portfolio.get_equity({s: q_item["mid"] for s, q_item in quotes.items()})
                     cur_sym_val = float(current_pos) * current_price
-                    qty = StrategyContract.compute_portfolio_aware_quantity(
+                    qty, sizing_diag = StrategyContract.compute_portfolio_aware_quantity_with_diagnostics(
                         confidence_score=strat.confidence_score,
                         price=current_price,
                         available_cash=avail_cash,
@@ -521,9 +618,16 @@ class AutonomousTrader:
                         max_order_notional=self.guardian.policy.max_order_notional,
                     )
                     if qty <= 0:
+                        _record_outcome(
+                            "SIZE_ROUNDED_TO_ZERO",
+                            strategy_id=strat.strategy_id,
+                            strategy_version=strat_ver,
+                            symbol=sym,
+                            sizing=sizing_diag,
+                        )
                         continue
 
-                self.last_signal = {
+                sig_payload = {
                     "symbol": sym,
                     "action": action.value,
                     "strategy_id": strat.strategy_id,
@@ -533,10 +637,23 @@ class AutonomousTrader:
                     "reason": reason,
                     "rsi": rsi,
                     "confidence_score": strat.confidence_score,
-                    "timestamp_utc": now_str
+                    "timestamp_utc": now_str,
+                    "cycle_id": cycle_id,
                 }
+                self.current_cycle_signal = sig_payload
+                self.last_signal = dict(sig_payload)
+                self.last_signal_at_utc = now_str
 
                 if not order_submission_allowed:
+                    _record_outcome(
+                        "EXECUTION_NOT_READY",
+                        strategy_id=strat.strategy_id,
+                        strategy_version=strat_ver,
+                        symbol=sym,
+                        market_phase=market_phase,
+                        execution_reason=exec_reason,
+                        quantity=qty,
+                    )
                     self.log(
                         "INFO",
                         f"EXTENDED-HOURS RESEARCH SIGNAL: {action.value} {qty} {sym} @ ${current_price:.2f} [{strat.name}] - Order execution deferred to Regular Trading Hours.",
@@ -545,6 +662,7 @@ class AutonomousTrader:
                     continue
 
                 if q.get("bid", 0.0) <= 0 or q.get("ask", 0.0) <= 0:
+                    _record_outcome("NO_FRESH_QUOTES", strategy_id=strat.strategy_id, strategy_version=strat_ver, symbol=sym, detail="NBBO bid/ask unavailable")
                     self.log(
                         "WARNING",
                         f"Skipping order submission for {sym}: NBBO bid/ask unavailable (feed={q.get('feed')}).",
@@ -552,6 +670,7 @@ class AutonomousTrader:
                     continue
 
                 if q.get("feed") == "REPLAY_DEMO" and self.portfolio.execution_mode == "BROKER_CONNECTED_PAPER":
+                    _record_outcome("EXECUTION_NOT_READY", strategy_id=strat.strategy_id, strategy_version=strat_ver, symbol=sym, detail="REPLAY_DEMO blocked in BROKER_CONNECTED_PAPER")
                     self.log(
                         "WARNING",
                         f"Weekend replay isolation: blocked REPLAY_DEMO quote for {sym} from BROKER_CONNECTED_PAPER.",
@@ -559,6 +678,7 @@ class AutonomousTrader:
                     continue
 
                 if self.portfolio.has_active_order(strat.strategy_id, sym, action):
+                    _record_outcome("ORDER_PENDING", strategy_id=strat.strategy_id, strategy_version=strat_ver, symbol=sym)
                     self.log("INFO", f"Duplicate pending intent skipped for ({strat.strategy_id}, {sym}, {action.value}).")
                     continue
 
@@ -641,11 +761,13 @@ class AutonomousTrader:
                     else:
                         auto_out = _atomic_auto_guard_and_submit()
                 except Exception as sub_err:
+                    _record_outcome("BROKER_REJECTED", strategy_id=strat.strategy_id, strategy_version=strat_ver, symbol=sym, error=str(sub_err))
                     self.log("WARNING", f"Order submission blocked or failed for {sym}: {sub_err}")
                     continue
 
                 decision = auto_out["decision"]
                 if auto_out["vetoed"]:
+                    _record_outcome("GUARDIAN_VETO", strategy_id=strat.strategy_id, strategy_version=strat_ver, symbol=sym, veto_reasons=decision.reasons)
                     self.log(
                         "WARNING",
                         f"Order for {sym} ({strat.name}) VETOED by Guardian: {', '.join(decision.reasons)}",
@@ -681,6 +803,26 @@ class AutonomousTrader:
                         )
                     except Exception:
                         pass
+
+                if fill and getattr(fill, "is_complete", False):
+                    _record_outcome(
+                        "TRADE_FILLED",
+                        strategy_id=strat.strategy_id,
+                        strategy_version=strat_ver,
+                        symbol=sym,
+                        order_id=order.order_id,
+                        quantity=fill.filled_qty,
+                        fill_price=fill.fill_price,
+                    )
+                else:
+                    _record_outcome(
+                        "ORDER_UNFILLED",
+                        strategy_id=strat.strategy_id,
+                        strategy_version=strat_ver,
+                        symbol=sym,
+                        order_id=order.order_id,
+                        quantity=qty,
+                    )
 
                 if fill:
                     self.last_trade = {
@@ -739,6 +881,323 @@ class AutonomousTrader:
                     if not self.evolution_mgr.simultaneous_enabled:
                         break
 
+        self._persist_scan_cycle_summary(
+            cycle_id=cycle_id,
+            build_sha=build_sha,
+            started_at_utc=started_at_utc,
+            ended_at_utc=datetime.now(timezone.utc).isoformat(),
+            monitor_state=self.monitor_state,
+            market_phase=market_phase,
+            execution_ready=order_submission_allowed,
+            verified_paper_deployments_count=deployed_strats_count,
+            symbols_considered=symbols_considered,
+            outcome_counts=outcome_counts,
+            outcomes=outcomes,
+        )
+
+    def _ensure_sqlite_monitor_tables(self, conn: Any) -> None:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS autonomous_monitor_state (
+                monitor_key TEXT PRIMARY KEY,
+                state TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                updated_at_utc TEXT NOT NULL,
+                operator TEXT NOT NULL,
+                reason TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS autonomous_monitor_events (
+                event_id TEXT PRIMARY KEY,
+                from_state TEXT NOT NULL,
+                to_state TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                operator TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                occurred_at_utc TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS scan_cycle_diagnostics (
+                cycle_id TEXT PRIMARY KEY,
+                build_sha TEXT NOT NULL,
+                started_at_utc TEXT NOT NULL,
+                ended_at_utc TEXT NOT NULL,
+                monitor_state TEXT NOT NULL,
+                market_phase TEXT NOT NULL,
+                execution_ready INTEGER NOT NULL,
+                verified_paper_deployments_count INTEGER NOT NULL,
+                symbols_considered_json TEXT NOT NULL,
+                outcome_counts_json TEXT NOT NULL,
+                outcomes_json TEXT NOT NULL
+            )
+            """
+        )
+
+    def restore_monitor_state(self) -> Dict[str, Any]:
+        """Restores durable autonomous monitor state; defaults fail-closed to PAUSED if missing/unavailable."""
+        doc: Optional[Dict[str, Any]] = None
+        if self.ledger is not None:
+            if getattr(self.ledger, "backend_type", "sqlite") == "convex":
+                if self.ledger.convex is not None:
+                    try:
+                        res = self.ledger.convex.query("sukoon:getAutonomousMonitorState", {})
+                        if isinstance(res, dict) and res.get("state") in ("PAUSED", "RUNNING"):
+                            doc = res
+                    except Exception:
+                        doc = None
+            else:
+                try:
+                    with self.ledger.begin_immediate() as conn:
+                        self._ensure_sqlite_monitor_tables(conn)
+                        row = conn.execute(
+                            "SELECT state, revision, updated_at_utc, operator, reason FROM autonomous_monitor_state WHERE monitor_key = 'primary'"
+                        ).fetchone()
+                        if row is not None and row[0] in ("PAUSED", "RUNNING"):
+                            doc = {
+                                "state": row[0],
+                                "revision": int(row[1]),
+                                "updated_at_utc": row[2],
+                                "operator": row[3],
+                                "reason": row[4],
+                            }
+                except Exception:
+                    doc = None
+
+        if doc is None:
+            self.is_running = False
+            self.monitor_state = "PAUSED"
+            self.monitor_revision = 0
+            self.monitor_updated_at_utc = None
+            self.monitor_operator = "SYSTEM"
+            self.monitor_reason = "DEFAULT_FAIL_CLOSED_PAUSED"
+        else:
+            self.monitor_state = str(doc["state"])
+            self.is_running = self.monitor_state == "RUNNING"
+            self.monitor_revision = int(doc.get("revision", 0))
+            self.monitor_updated_at_utc = doc.get("updated_at_utc")
+            self.monitor_operator = str(doc.get("operator") or "SYSTEM")
+            self.monitor_reason = str(doc.get("reason") or "")
+        return {
+            "state": self.monitor_state,
+            "is_running": self.is_running,
+            "revision": self.monitor_revision,
+            "updated_at_utc": self.monitor_updated_at_utc,
+            "operator": self.monitor_operator,
+            "reason": self.monitor_reason,
+        }
+
+    def set_monitor_state(self, target_state: str, operator: str, reason: str) -> Dict[str, Any]:
+        """Atomically persists autonomous monitor PAUSED/RUNNING state and applies it."""
+        target = str(target_state or "").strip().upper()
+        if target not in ("PAUSED", "RUNNING"):
+            raise ValueError(f"INVALID_MONITOR_STATE: {target_state}")
+        now_utc = datetime.now(timezone.utc).isoformat()
+        persisted: Dict[str, Any]
+        if self.ledger is not None and getattr(self.ledger, "backend_type", "sqlite") == "convex":
+            if self.ledger.convex is None:
+                raise RuntimeError("CONVEX_UNAVAILABLE: cannot persist autonomous monitor state")
+            persisted = self.ledger.convex.mutation(
+                "sukoon:setAutonomousMonitorState",
+                {
+                    "target_state": target,
+                    "operator": operator,
+                    "reason": reason,
+                    "updated_at_utc": now_utc,
+                    "expected_revision": self.monitor_revision,
+                },
+            )
+        elif self.ledger is not None:
+            with self.ledger.begin_immediate() as conn:
+                self._ensure_sqlite_monitor_tables(conn)
+                row = conn.execute(
+                    "SELECT state, revision FROM autonomous_monitor_state WHERE monitor_key = 'primary'"
+                ).fetchone()
+                from_state = row[0] if row else "PAUSED"
+                cur_rev = int(row[1]) if row else 0
+                next_rev = cur_rev + 1
+                conn.execute(
+                    """
+                    INSERT INTO autonomous_monitor_state (monitor_key, state, revision, updated_at_utc, operator, reason)
+                    VALUES ('primary', ?, ?, ?, ?, ?)
+                    ON CONFLICT(monitor_key) DO UPDATE SET
+                        state=excluded.state, revision=excluded.revision,
+                        updated_at_utc=excluded.updated_at_utc, operator=excluded.operator, reason=excluded.reason
+                    """,
+                    (target, next_rev, now_utc, operator, reason),
+                )
+                conn.execute(
+                    "INSERT INTO autonomous_monitor_events (event_id, from_state, to_state, revision, operator, reason, occurred_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (f"mon-{next_rev}-{now_utc}", from_state, target, next_rev, operator, reason, now_utc),
+                )
+                persisted = {
+                    "ok": True,
+                    "state": target,
+                    "revision": next_rev,
+                    "updated_at_utc": now_utc,
+                    "operator": operator,
+                    "reason": reason,
+                }
+        else:
+            self.monitor_revision += 1
+            persisted = {
+                "ok": True,
+                "state": target,
+                "revision": self.monitor_revision,
+                "updated_at_utc": now_utc,
+                "operator": operator,
+                "reason": reason,
+            }
+
+        self.monitor_state = str(persisted["state"])
+        self.monitor_revision = int(persisted["revision"])
+        self.monitor_updated_at_utc = str(persisted["updated_at_utc"])
+        self.monitor_operator = str(persisted["operator"])
+        self.monitor_reason = str(persisted["reason"])
+        if self.monitor_state == "RUNNING":
+            self.start_background_task()
+        else:
+            self.stop()
+        return {
+            "state": self.monitor_state,
+            "is_running": self.is_running,
+            "revision": self.monitor_revision,
+            "updated_at_utc": self.monitor_updated_at_utc,
+            "operator": self.monitor_operator,
+            "reason": self.monitor_reason,
+        }
+
+    def _persist_scan_cycle_summary(
+        self,
+        *,
+        cycle_id: str,
+        build_sha: str,
+        started_at_utc: str,
+        ended_at_utc: str,
+        monitor_state: str,
+        market_phase: str,
+        execution_ready: bool,
+        verified_paper_deployments_count: int,
+        symbols_considered: List[str],
+        outcome_counts: Dict[str, int],
+        outcomes: List[Dict[str, Any]],
+    ) -> None:
+        summary = {
+            "cycle_id": cycle_id,
+            "build_sha": build_sha,
+            "started_at_utc": started_at_utc,
+            "ended_at_utc": ended_at_utc,
+            "monitor_state": monitor_state,
+            "market_phase": market_phase,
+            "execution_ready": execution_ready,
+            "verified_paper_deployments_count": verified_paper_deployments_count,
+            "symbols_considered": symbols_considered,
+            "outcome_counts": outcome_counts,
+            "outcomes": outcomes,
+        }
+        self.last_cycle_summary = summary
+        self.scan_history.append(summary)
+        if len(self.scan_history) > 50:
+            self.scan_history.pop(0)
+
+        counts_json = json.dumps(outcome_counts, sort_keys=True)
+        outcomes_json = json.dumps(outcomes, default=str)[:60000]
+        if self.ledger is not None:
+            try:
+                if getattr(self.ledger, "backend_type", "sqlite") == "convex" and self.ledger.convex is not None:
+                    self.ledger.convex.mutation(
+                        "sukoon:recordScanCycleDiagnostic",
+                        {
+                            "cycle_id": cycle_id,
+                            "build_sha": build_sha,
+                            "started_at_utc": started_at_utc,
+                            "ended_at_utc": ended_at_utc,
+                            "monitor_state": monitor_state,
+                            "market_phase": market_phase,
+                            "execution_ready": execution_ready,
+                            "verified_paper_deployments_count": verified_paper_deployments_count,
+                            "symbols_considered": symbols_considered,
+                            "outcome_counts_json": counts_json,
+                            "outcomes_json": outcomes_json,
+                        },
+                    )
+                elif getattr(self.ledger, "backend_type", "sqlite") == "sqlite":
+                    with self.ledger.begin_immediate() as conn:
+                        self._ensure_sqlite_monitor_tables(conn)
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO scan_cycle_diagnostics (
+                                cycle_id, build_sha, started_at_utc, ended_at_utc,
+                                monitor_state, market_phase, execution_ready,
+                                verified_paper_deployments_count, symbols_considered_json,
+                                outcome_counts_json, outcomes_json
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                cycle_id,
+                                build_sha,
+                                started_at_utc,
+                                ended_at_utc,
+                                monitor_state,
+                                market_phase,
+                                1 if execution_ready else 0,
+                                verified_paper_deployments_count,
+                                json.dumps(symbols_considered),
+                                counts_json,
+                                outcomes_json,
+                            ),
+                        )
+            except Exception as exc:
+                self.log("WARNING", f"Failed to persist scan diagnostic: {exc}")
+
+    def get_diagnostics(self, limit: int = 20) -> Dict[str, Any]:
+        """Returns persisted scan-cycle diagnostics and monitor transition events."""
+        cycles: List[Dict[str, Any]] = []
+        events: List[Dict[str, Any]] = []
+        if self.ledger is not None:
+            if getattr(self.ledger, "backend_type", "sqlite") == "convex" and self.ledger.convex is not None:
+                try:
+                    cycles = self.ledger.convex.query("sukoon:listScanCycleDiagnostics", {"limit": limit}) or []
+                    events = self.ledger.convex.query("sukoon:listAutonomousMonitorEvents", {"limit": limit}) or []
+                except Exception:
+                    cycles = list(reversed(self.scan_history[-limit:]))
+            elif getattr(self.ledger, "backend_type", "sqlite") == "sqlite":
+                try:
+                    with self.ledger.begin_immediate() as conn:
+                        self._ensure_sqlite_monitor_tables(conn)
+                        c_rows = conn.execute(
+                            "SELECT cycle_id, build_sha, started_at_utc, ended_at_utc, monitor_state, market_phase, execution_ready, verified_paper_deployments_count, symbols_considered_json, outcome_counts_json, outcomes_json FROM scan_cycle_diagnostics ORDER BY ended_at_utc DESC LIMIT ?",
+                            (limit,),
+                        ).fetchall()
+                        for r in c_rows:
+                            cycles.append({
+                                "cycle_id": r[0], "build_sha": r[1], "started_at_utc": r[2], "ended_at_utc": r[3],
+                                "monitor_state": r[4], "market_phase": r[5], "execution_ready": bool(r[6]),
+                                "verified_paper_deployments_count": int(r[7]),
+                                "symbols_considered": json.loads(r[8]),
+                                "outcome_counts": json.loads(r[9]),
+                                "outcomes": json.loads(r[10]),
+                            })
+                        e_rows = conn.execute(
+                            "SELECT event_id, from_state, to_state, revision, operator, reason, occurred_at_utc FROM autonomous_monitor_events ORDER BY occurred_at_utc DESC LIMIT ?",
+                            (limit,),
+                        ).fetchall()
+                        for r in e_rows:
+                            events.append({
+                                "event_id": r[0], "from_state": r[1], "to_state": r[2],
+                                "revision": int(r[3]), "operator": r[4], "reason": r[5], "occurred_at_utc": r[6],
+                            })
+                except Exception:
+                    cycles = list(reversed(self.scan_history[-limit:]))
+        else:
+            cycles = list(reversed(self.scan_history[-limit:]))
+        return {"cycles": cycles, "monitor_events": events, "last_cycle_summary": self.last_cycle_summary}
+
     async def _loop(self) -> None:
         """Continuous background execution loop."""
         self.log("INFO", "Autonomous Trader background loop started.")
@@ -750,14 +1209,21 @@ class AutonomousTrader:
             await asyncio.sleep(self.scan_interval_seconds)
 
     def start_background_task(self) -> None:
-        """Starts the async background loop."""
-        if self._task is None or self._task.done():
-            self.is_running = True
-            self._task = asyncio.create_task(self._loop())
+        """Starts the async background loop if an event loop is running."""
+        self.is_running = True
+        self.monitor_state = "RUNNING"
+        try:
+            asyncio.get_running_loop()
+            if self._task is None or self._task.done():
+                self._task = asyncio.create_task(self._loop())
+        except RuntimeError:
+            # No running event loop (e.g., synchronous unit test)
+            pass
 
     def stop(self) -> None:
         """Stops the autonomous loop."""
         self.is_running = False
+        self.monitor_state = "PAUSED"
         if self._task:
             self._task.cancel()
             self._task = None
@@ -769,20 +1235,70 @@ class AutonomousTrader:
         return self.weekend_replay_mode
 
     def get_status(self) -> Dict[str, Any]:
-        """Telemetry status payload for frontend dashboard."""
-        runnable = self.evolution_mgr.get_runnable_strategies()
+        """Truthful telemetry status payload separating research candidates from verified paper deployments."""
+        deployed_strats = self._load_verified_deployments()
+        verified_active = [d for d in deployed_strats if d.lifecycle == StrategyLifecycle.PAPER_ACTIVE]
+        qualified_strats = [
+            s for s in self.evolution_mgr.strategies.values()
+            if getattr(s, "qualified", False) or s.lifecycle in (StrategyLifecycle.CONFIDENT_ACTIVE, StrategyLifecycle.PAPER_ACTIVE)
+        ]
         mkt_status = USMarketCalendar.current_status()
+        is_rth = bool(mkt_status.get("is_regular_market_open", False))
+        market_phase = mkt_status.get("market_phase", "WEEKEND_CLOSED")
+
+        exec_ready = False
+        blocking_reasons: List[str] = []
+        global_paused = False
+        safe_mode = False
+        if self.execution_control is not None:
+            exec_ready, exec_reason = self.execution_control.can_submit_order()
+            if not exec_ready and exec_reason:
+                blocking_reasons.append(exec_reason)
+            global_paused = self.execution_control.is_paused()
+            if hasattr(self.execution_control, "state_mgr"):
+                safe_mode = bool(self.execution_control.state_mgr.safe_mode)
+        if len(verified_active) == 0:
+            blocking_reasons.append("NO_VERIFIED_PAPER_DEPLOYMENT")
+        if not (is_rth or self.weekend_replay_mode):
+            blocking_reasons.append(f"MARKET_CLOSED ({market_phase})")
+
+        order_exec_allowed = bool(self.is_running and exec_ready and (is_rth or self.weekend_replay_mode) and len(verified_active) > 0)
         return {
             "is_running": self.is_running,
+            "monitor_state": self.monitor_state,
+            "monitor_revision": self.monitor_revision,
+            "monitor_updated_at_utc": self.monitor_updated_at_utc,
+            "monitor_operator": self.monitor_operator,
+            "monitor_reason": self.monitor_reason,
+            "execution_ready": exec_ready,
+            "order_execution_allowed": order_exec_allowed,
+            "blocking_reasons": blocking_reasons,
+            "global_paused": global_paused,
+            "safe_mode": safe_mode,
+            "kill_switch_active": bool(self.guardian.kill_switch.is_active),
+            "loop_vs_execution_note": (
+                "Monitor loop running in research-only scan mode; order execution blocked."
+                if (self.is_running and not order_exec_allowed)
+                else ("Monitor loop paused." if not self.is_running else "Monitor running and execution gates satisfied.")
+            ),
             "total_scans": self.total_scans,
             "scan_interval_seconds": self.scan_interval_seconds,
             "last_scan_utc": self.last_scan_utc,
+            "current_cycle_signal": self.current_cycle_signal,
             "last_signal": self.last_signal,
+            "last_signal_at_utc": self.last_signal_at_utc,
             "last_trade": self.last_trade,
+            "last_cycle_summary": self.last_cycle_summary,
             "weekend_replay_mode": self.weekend_replay_mode,
             "market_calendar": mkt_status,
+            "market_phase": market_phase,
             "simultaneous_enabled": self.evolution_mgr.simultaneous_enabled,
-            "active_strategies_count": len(runnable),
+            "research_candidates_count": len(self.evolution_mgr.strategies),
+            "qualified_strategies_count": len(qualified_strats),
+            "verified_active_paper_deployments_count": len(verified_active),
+            "active_paper_deployments_count": len(verified_active),
+            "active_strategies_count": len(verified_active),
+            "no_deployment_reason": "NO_VERIFIED_PAPER_DEPLOYMENT" if len(verified_active) == 0 else None,
             "total_strategies_discovered": len(self.evolution_mgr.strategies),
-            "recent_logs": self.recent_logs[-15:]
+            "recent_logs": self.recent_logs[-15:],
         }

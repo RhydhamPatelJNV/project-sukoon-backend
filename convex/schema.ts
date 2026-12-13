@@ -405,4 +405,41 @@ export default defineSchema({
     revision: v.number(),
     updated_at_utc: v.string(),
   }).index("by_state_key", ["state_key"]),
+
+  autonomous_monitor_state: defineTable({
+    monitor_key: v.string(),
+    state: v.string(), // "PAUSED" | "RUNNING"
+    revision: v.number(),
+    updated_at_utc: v.string(),
+    operator: v.string(),
+    reason: v.string(),
+  }).index("by_monitor_key", ["monitor_key"]),
+
+  autonomous_monitor_events: defineTable({
+    event_id: v.string(),
+    from_state: v.string(),
+    to_state: v.string(),
+    revision: v.number(),
+    operator: v.string(),
+    reason: v.string(),
+    occurred_at_utc: v.string(),
+  })
+    .index("by_event_id", ["event_id"])
+    .index("by_occurred_at_utc", ["occurred_at_utc"]),
+
+  scan_cycle_diagnostics: defineTable({
+    cycle_id: v.string(),
+    build_sha: v.string(),
+    started_at_utc: v.string(),
+    ended_at_utc: v.string(),
+    monitor_state: v.string(),
+    market_phase: v.string(),
+    execution_ready: v.boolean(),
+    verified_paper_deployments_count: v.number(),
+    symbols_considered: v.array(v.string()),
+    outcome_counts_json: v.string(),
+    outcomes_json: v.string(),
+  })
+    .index("by_cycle_id", ["cycle_id"])
+    .index("by_ended_at_utc", ["ended_at_utc"]),
 });

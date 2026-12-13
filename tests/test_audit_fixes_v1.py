@@ -222,6 +222,7 @@ class TestAuditFixesV1(unittest.TestCase):
             portfolio=port, guardian=guardian, ledger=self.ledger, evolution_mgr=mgr,
             execution_control=ctrl, deploy_classifier=lambda: "DEPLOYED_PAPER",
         )
+        trader.set_monitor_state("RUNNING", "tester", "Enable monitor for scan test")
         trader.weekend_replay_mode = True
         scan_bars = _make_bars(60, start_price=100.0, step=0.45)
         trader.bar_pipeline.get_completed_bars = MagicMock(return_value=scan_bars)

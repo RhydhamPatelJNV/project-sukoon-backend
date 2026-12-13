@@ -2135,6 +2135,237 @@ class TestAuditedFixesComplete(unittest.TestCase):
             rec = port.reconcile_with_broker()
         self.assertFalse(rec.is_synchronized)
 
+    def test_autonomous_monitor_persists_pause_resume_and_status_truth(self):
+        from sukoon.evolution.strategy_manager import StrategyEvolutionManager
+        from sukoon.guardian.engine import SukoonGuardianEngine
+        from sukoon.ops.autonomous_trader import AutonomousTrader
+        from sukoon.orders.paper_adapter import PaperPortfolio
+
+        store = {"state": None, "events": []}
+
+        class _MonitorConvex:
+            def query(self, path, args=None):
+                if path == "sukoon:getAutonomousMonitorState":
+                    return store["state"]
+                if path == "sukoon:listAutonomousMonitorEvents":
+                    return list(reversed(store["events"]))
+                if path == "sukoon:listScanCycleDiagnostics":
+                    return []
+                if path == "governance:listStrategyDeployments":
+                    return []
+                if path == "sukoon:getAccountRevision":
+                    return {"state_revision": 0}
+                if path == "sukoon:getPortfolioSnapshot":
+                    return None
+                return {"items": [], "is_done": True, "continue_cursor": None}
+
+            def mutation(self, path, args=None):
+                if path == "sukoon:setAutonomousMonitorState":
+                    cur_rev = store["state"]["revision"] if store["state"] else 0
+                    from_st = store["state"]["state"] if store["state"] else "PAUSED"
+                    if args.get("expected_revision") is not None and args["expected_revision"] != cur_rev:
+                        raise RuntimeError("MONITOR_REVISION_CONFLICT")
+                    next_rev = cur_rev + 1
+                    doc = {
+                        "monitor_key": "primary",
+                        "state": args["target_state"],
+                        "revision": next_rev,
+                        "updated_at_utc": args["updated_at_utc"],
+                        "operator": args["operator"],
+                        "reason": args["reason"],
+                    }
+                    store["state"] = doc
+                    store["events"].append({"from_state": from_st, "to_state": args["target_state"], "revision": next_rev})
+                    return {"ok": True, **doc}
+                return {"ok": True}
+
+        ledger = MagicMock()
+        ledger.backend_type = "convex"
+        ledger.convex = _MonitorConvex()
+
+        port = PaperPortfolio(initial_cash=100_000.0, persistence_path=None, ledger=ledger, offline_mode=True)
+        guard = SukoonGuardianEngine()
+        evo = StrategyEvolutionManager(persistence_path=None)
+
+        # 1. Fresh boot with no persisted state defaults to PAUSED
+        t1 = AutonomousTrader(port, guard, ledger, evo, deploy_classifier=lambda: "DEPLOYED_PAPER")
+        restored1 = t1.restore_monitor_state()
+        self.assertEqual(restored1["state"], "PAUSED")
+        self.assertFalse(t1.is_running)
+
+        # 2. Status truth separates research candidates from 0 verified paper deployments
+        st1 = t1.get_status()
+        self.assertGreater(st1["research_candidates_count"], 0)
+        self.assertEqual(st1["verified_active_paper_deployments_count"], 0)
+        self.assertEqual(st1["active_strategies_count"], 0)
+        self.assertEqual(st1["no_deployment_reason"], "NO_VERIFIED_PAPER_DEPLOYMENT")
+        self.assertFalse(st1["order_execution_allowed"])
+
+        # 3. Deliberate resume persists RUNNING with revision 1, then pause persists PAUSED with revision 2
+        res_run = t1.set_monitor_state("RUNNING", "op-1", "Start research monitor")
+        self.assertEqual(res_run["state"], "RUNNING")
+        self.assertEqual(res_run["revision"], 1)
+        res_pause = t1.set_monitor_state("PAUSED", "op-1", "Pause before restart")
+        self.assertEqual(res_pause["state"], "PAUSED")
+        self.assertEqual(res_pause["revision"], 2)
+
+        # 4. Simulated Render restart restores PAUSED (cannot turn deliberately paused monitor back on!)
+        t2 = AutonomousTrader(port, guard, ledger, evo, deploy_classifier=lambda: "DEPLOYED_PAPER")
+        restored2 = t2.restore_monitor_state()
+        self.assertEqual(restored2["state"], "PAUSED")
+        self.assertFalse(t2.is_running)
+        self.assertEqual(restored2["revision"], 2)
+        self.assertEqual(len(store["events"]), 2)
+
+    def test_scan_cycle_no_trade_reasons_and_stale_signal_cleared(self):
+        import asyncio
+        import tempfile
+        from sukoon.core.ledger import EventLedger
+        from sukoon.evolution.strategy_manager import StrategyEvolutionManager, StrategyLifecycle
+        from sukoon.guardian.engine import SukoonGuardianEngine
+        from sukoon.ops.autonomous_trader import AutonomousTrader, DeployedStrategy
+        from sukoon.orders.paper_adapter import PaperPortfolio
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = EventLedger(db_path=os.path.join(tmp, "diag.db"))
+            port = PaperPortfolio(initial_cash=100_000.0, persistence_path=None, ledger=ledger, offline_mode=True)
+            guard = SukoonGuardianEngine()
+            evo = StrategyEvolutionManager(persistence_path=None, ledger=ledger)
+            trader = AutonomousTrader(port, guard, ledger, evo, deploy_classifier=lambda: "DEPLOYED_PAPER")
+
+            # Seed stale prior signal -> must be cleared as current_cycle_signal at cycle start
+            trader.current_cycle_signal = {"symbol": "OLD", "timestamp_utc": "2026-01-01T00:00:00Z"}
+
+            # 1. MONITOR_PAUSED
+            asyncio.run(trader.run_scan_cycle())
+            self.assertIsNone(trader.current_cycle_signal)
+            self.assertEqual(trader.last_cycle_summary["outcome_counts"].get("MONITOR_PAUSED"), 1)
+
+            # 2. MARKET_CLOSED
+            trader.set_monitor_state("RUNNING", "op-1", "Test scan")
+            with patch("sukoon.ops.autonomous_trader.USMarketCalendar.current_status", return_value={"is_regular_market_open": False, "market_phase": "WEEKEND_CLOSED"}):
+                asyncio.run(trader.run_scan_cycle())
+            self.assertEqual(trader.last_cycle_summary["outcome_counts"].get("MARKET_CLOSED"), 1)
+
+            # 3. NO_VERIFIED_PAPER_DEPLOYMENT
+            with patch("sukoon.ops.autonomous_trader.USMarketCalendar.current_status", return_value={"is_regular_market_open": True, "market_phase": "REGULAR_MARKET_OPEN"}):
+                asyncio.run(trader.run_scan_cycle())
+            self.assertEqual(trader.last_cycle_summary["outcome_counts"].get("NO_VERIFIED_PAPER_DEPLOYMENT"), 1)
+
+            # 4. With a verified deployment: NO_FRESH_QUOTES, INSUFFICIENT_BARS, NO_ENTRY_SIGNAL, SIZE_ROUNDED_TO_ZERO
+            dep = DeployedStrategy(
+                deployment_id="dep-1", strategy_id="STRAT_TEST", strategy_version="1.0.0",
+                parameter_hash="ph1", qualification_id="q1", experiment_id="exp-1",
+                parameters={"fast_period": 5, "slow_period": 15, "rsi_period": 14, "oversold_threshold": 30.0},
+                factor_type="MEAN_REVERSION", universe=("AAPL",), timeframe="1Day",
+                confidence_score=80.0, name="Test Strat", lifecycle=StrategyLifecycle.PAPER_ACTIVE,
+            )
+            trader._load_verified_deployments = lambda: [dep]  # type: ignore[method-assign]
+            with patch("sukoon.ops.autonomous_trader.USMarketCalendar.current_status", return_value={"is_regular_market_open": True, "market_phase": "REGULAR_MARKET_OPEN"}):
+                # 4a. NO_FRESH_QUOTES
+                trader.fetch_market_quotes = lambda syms=None: {}  # type: ignore[method-assign]
+                asyncio.run(trader.run_scan_cycle())
+                self.assertEqual(trader.last_cycle_summary["outcome_counts"].get("NO_FRESH_QUOTES"), 1)
+
+                # 4b. INSUFFICIENT_BARS
+                fresh_q = {"AAPL": {"symbol": "AAPL", "bid": 99.9, "ask": 100.1, "mid": 100.0, "timestamp_epoch": datetime.now(timezone.utc).timestamp(), "feed": "iex", "source_adapter": "alpaca_market_data"}}
+                trader.fetch_market_quotes = lambda syms=None: fresh_q  # type: ignore[method-assign]
+                trader.bar_pipeline.get_completed_bars = lambda **kw: [{"close": 100.0}] * 5  # type: ignore[method-assign]
+                asyncio.run(trader.run_scan_cycle())
+                self.assertEqual(trader.last_cycle_summary["outcome_counts"].get("INSUFFICIENT_BARS"), 1)
+
+                # 4c. NO_ENTRY_SIGNAL (rising closes -> RSI high > 30)
+                rising_bars = [{"close": 100.0 + i, "high": 101.0 + i, "low": 99.0 + i} for i in range(25)]
+                trader.bar_pipeline.get_completed_bars = lambda **kw: rising_bars  # type: ignore[method-assign]
+                asyncio.run(trader.run_scan_cycle())
+                self.assertEqual(trader.last_cycle_summary["outcome_counts"].get("NO_ENTRY_SIGNAL"), 1)
+
+                # 4d. SIZE_ROUNDED_TO_ZERO (falling closes -> RSI < 30, but price=$100,000 > budget)
+                falling_bars = [{"close": 200.0 - i * 3.0, "high": 201.0 - i * 3.0, "low": 199.0 - i * 3.0} for i in range(25)]
+                trader.bar_pipeline.get_completed_bars = lambda **kw: falling_bars  # type: ignore[method-assign]
+                high_q = {"AAPL": {"symbol": "AAPL", "bid": 99999.0, "ask": 100001.0, "mid": 100000.0, "timestamp_epoch": datetime.now(timezone.utc).timestamp(), "feed": "iex", "source_adapter": "alpaca_market_data"}}
+                trader.fetch_market_quotes = lambda syms=None: high_q  # type: ignore[method-assign]
+                asyncio.run(trader.run_scan_cycle())
+                self.assertEqual(trader.last_cycle_summary["outcome_counts"].get("SIZE_ROUNDED_TO_ZERO"), 1)
+
+                # 4e. EXECUTION_NOT_READY (signal fires, affordable price, but execution_control blocks)
+                mock_ec = MagicMock()
+                mock_ec.generation = 1
+                mock_ec.can_submit_order.return_value = (False, "Kill-switch active")
+                trader.execution_control = mock_ec
+                trader.fetch_market_quotes = lambda syms=None: fresh_q  # type: ignore[method-assign]
+                asyncio.run(trader.run_scan_cycle())
+                self.assertEqual(trader.last_cycle_summary["outcome_counts"].get("EXECUTION_NOT_READY"), 1)
+
+            diag = trader.get_diagnostics(limit=10)
+            self.assertGreaterEqual(len(diag["cycles"]), 5)
+
+    def test_strategy_contract_predicates_boundaries_and_sizing_rounding(self):
+        from sukoon.research.strategy_interface import StrategyContract
+
+        # 1. MOMENTUM: EMA_fast > EMA_slow AND rsi_min < RSI < rsi_max
+        s_mom, d_mom = StrategyContract.evaluate_entry_diagnostics(
+            "MOMENTUM", [100.0, 101.0], [101.0, 102.0], [99.0, 100.0], 1,
+            {"rsi_min": 45.0, "rsi_max": 70.0}, fast_ema=101.0, slow_ema=100.0, rsi=45.0,  # boundary RSI==rsi_min -> HOLD
+        )
+        self.assertEqual(s_mom.action, "HOLD")
+        self.assertFalse(d_mom["conditions"]["rsi_in_bounds"])
+        s_mom_ok, _ = StrategyContract.evaluate_entry_diagnostics(
+            "MOMENTUM", [100.0, 101.0], [101.0, 102.0], [99.0, 100.0], 1,
+            {"rsi_min": 45.0, "rsi_max": 70.0}, fast_ema=101.0, slow_ema=100.0, rsi=50.0,
+        )
+        self.assertEqual(s_mom_ok.action, "BUY")
+
+        # 2. MEAN_REVERSION: RSI < oversold_threshold
+        s_mr_at, _ = StrategyContract.evaluate_entry_diagnostics(
+            "MEAN_REVERSION", [100.0, 99.0], [101.0, 100.0], [99.0, 98.0], 1,
+            {"oversold_threshold": 35.0}, fast_ema=99.0, slow_ema=100.0, rsi=35.0,  # boundary -> HOLD
+        )
+        self.assertEqual(s_mr_at.action, "HOLD")
+        s_mr_below, _ = StrategyContract.evaluate_entry_diagnostics(
+            "MEAN_REVERSION", [100.0, 99.0], [101.0, 100.0], [99.0, 98.0], 1,
+            {"oversold_threshold": 35.0}, fast_ema=99.0, slow_ema=100.0, rsi=34.99,
+        )
+        self.assertEqual(s_mr_below.action, "BUY")
+
+        # 3. VOLATILITY_BREAKOUT: TR_t > expansion_mult * ATR_prev AND close_t > high_prev
+        s_vb_ok, d_vb = StrategyContract.evaluate_entry_diagnostics(
+            "VOLATILITY_BREAKOUT", [100.0, 100.5, 105.0], [101.0, 101.0, 106.0], [99.0, 99.5, 99.0], 2,
+            {"atr_period": 2, "expansion_mult": 1.5}, fast_ema=102.0, slow_ema=100.0, rsi=55.0,
+        )
+        self.assertEqual(s_vb_ok.action, "BUY")
+        self.assertTrue(d_vb["conditions"]["tr_expansion_ok"])
+        self.assertTrue(d_vb["conditions"]["close_gt_prev_high"])
+
+        # 4. REGIME_ALPHA: close_t > EMA_slow AND EMA_fast > EMA_slow AND RSI < overbought_threshold
+        s_ra_at, _ = StrategyContract.evaluate_entry_diagnostics(
+            "REGIME_ALPHA", [100.0, 102.0], [101.0, 103.0], [99.0, 101.0], 1,
+            {"overbought_threshold": 70.0}, fast_ema=101.0, slow_ema=100.0, rsi=70.0,  # boundary -> HOLD
+        )
+        self.assertEqual(s_ra_at.action, "HOLD")
+        s_ra_ok, _ = StrategyContract.evaluate_entry_diagnostics(
+            "REGIME_ALPHA", [100.0, 102.0], [101.0, 103.0], [99.0, 101.0], 1,
+            {"overbought_threshold": 70.0}, fast_ema=101.0, slow_ema=100.0, rsi=69.9,
+        )
+        self.assertEqual(s_ra_ok.action, "BUY")
+
+        # 5. Sizing rounding at prices below, equal to, and above available notional budget ($3500)
+        q_below, _ = StrategyContract.compute_portfolio_aware_quantity_with_diagnostics(
+            confidence_score=100.0, price=3499.0, available_cash=50_000.0, portfolio_equity=50_000.0, max_position_pct=0.20,
+        )
+        self.assertEqual(q_below, 1)
+        q_equal, _ = StrategyContract.compute_portfolio_aware_quantity_with_diagnostics(
+            confidence_score=100.0, price=3500.0, available_cash=50_000.0, portfolio_equity=50_000.0, max_position_pct=0.20,
+        )
+        self.assertEqual(q_equal, 1)
+        q_above, diag_zero = StrategyContract.compute_portfolio_aware_quantity_with_diagnostics(
+            confidence_score=100.0, price=3500.01, available_cash=50_000.0, portfolio_equity=50_000.0, max_position_pct=0.20,
+        )
+        self.assertEqual(q_above, 0)
+        self.assertEqual(diag_zero["reason_code"], "SIZE_ROUNDED_TO_ZERO")
+        self.assertEqual(diag_zero["share_mode"], "WHOLE_SHARES")
+        self.assertEqual(diag_zero["min_quantity_needed"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

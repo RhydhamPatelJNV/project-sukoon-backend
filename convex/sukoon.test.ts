@@ -2319,5 +2319,67 @@ describe("Convex Sukoon core & governance invariants", () => {
     expect(allItems.some((r) => r.broker_order_id === "ord-bulk-105" && r.resolution_status === "ACTIVE_OPEN_BLOCKED")).toBe(true);
     const revState = await t.query(internal.sukoon.getOrphanReconciliationRevision, {});
     expect(revState.revision).toBe(111);
+
+    // 10. Durable autonomous monitor state, revision conflict, append-only events, and scan diagnostics
+    expect(await t.query(internal.sukoon.getAutonomousMonitorState, {})).toBeNull();
+    const monRun = await t.mutation(internal.sukoon.setAutonomousMonitorState, {
+      target_state: "RUNNING",
+      operator: "op-1",
+      reason: "Operator resumed research/paper monitor",
+      updated_at_utc: "2026-01-05T14:25:00Z",
+    });
+    expect(monRun.state).toBe("RUNNING");
+    expect(monRun.revision).toBe(1);
+    await expect(
+      t.mutation(internal.sukoon.setAutonomousMonitorState, {
+        target_state: "PAUSED",
+        operator: "op-1",
+        reason: "Stale rev",
+        updated_at_utc: "2026-01-05T14:26:00Z",
+        expected_revision: 0,
+      })
+    ).rejects.toThrow(/MONITOR_REVISION_CONFLICT/);
+    const monPaused = await t.mutation(internal.sukoon.setAutonomousMonitorState, {
+      target_state: "PAUSED",
+      operator: "op-1",
+      reason: "Operator paused monitor",
+      updated_at_utc: "2026-01-05T14:26:00Z",
+      expected_revision: 1,
+    });
+    expect(monPaused.state).toBe("PAUSED");
+    expect(monPaused.revision).toBe(2);
+    const monEvents = await t.query(internal.sukoon.listAutonomousMonitorEvents, { limit: 10 });
+    expect(monEvents).toHaveLength(2);
+
+    const diagRes = await t.mutation(internal.sukoon.recordScanCycleDiagnostic, {
+      cycle_id: "scan-test-1",
+      build_sha: "c9175f4",
+      started_at_utc: "2026-01-05T14:30:00Z",
+      ended_at_utc: "2026-01-05T14:30:01Z",
+      monitor_state: "RUNNING",
+      market_phase: "REGULAR_MARKET_OPEN",
+      execution_ready: false,
+      verified_paper_deployments_count: 0,
+      symbols_considered: ["AAPL", "SPY"],
+      outcome_counts_json: JSON.stringify({ NO_VERIFIED_PAPER_DEPLOYMENT: 1 }),
+      outcomes_json: JSON.stringify([{ reason_code: "NO_VERIFIED_PAPER_DEPLOYMENT" }]),
+    });
+    expect(diagRes.duplicate).toBe(false);
+    const diagDup = await t.mutation(internal.sukoon.recordScanCycleDiagnostic, {
+      cycle_id: "scan-test-1",
+      build_sha: "c9175f4",
+      started_at_utc: "2026-01-05T14:30:00Z",
+      ended_at_utc: "2026-01-05T14:30:01Z",
+      monitor_state: "RUNNING",
+      market_phase: "REGULAR_MARKET_OPEN",
+      execution_ready: false,
+      verified_paper_deployments_count: 0,
+      symbols_considered: ["AAPL", "SPY"],
+      outcome_counts_json: JSON.stringify({ NO_VERIFIED_PAPER_DEPLOYMENT: 1 }),
+      outcomes_json: JSON.stringify([{ reason_code: "NO_VERIFIED_PAPER_DEPLOYMENT" }]),
+    });
+    expect(diagDup.duplicate).toBe(true);
+    const diagList = await t.query(internal.sukoon.listScanCycleDiagnostics, { limit: 5 });
+    expect(diagList).toHaveLength(1);
   });
 });

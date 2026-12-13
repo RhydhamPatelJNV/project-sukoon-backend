@@ -146,7 +146,7 @@ class StrategyContract:
     """Single canonical entry/exit evaluation shared by backtesting and AutonomousTrader."""
 
     @staticmethod
-    def evaluate_entry(
+    def evaluate_entry_diagnostics(
         factor_type: str,
         closes: List[float],
         highs: List[float],
@@ -156,7 +156,7 @@ class StrategyContract:
         fast_ema: float,
         slow_ema: float,
         rsi: float,
-    ) -> StrategySignal:
+    ) -> Tuple[StrategySignal, Dict[str, Any]]:
         fam = (factor_type or "MOMENTUM").upper()
         norm = normalize_parameters(params)
         rsi_oversold = float(norm["oversold_threshold"])
@@ -168,13 +168,26 @@ class StrategyContract:
 
         buy_signal = False
         reason = "HOLD"
+        diag: Dict[str, Any] = {
+            "factor_type": fam,
+            "inputs": {"fast_ema": fast_ema, "slow_ema": slow_ema, "rsi": rsi, "close": closes[idx] if 0 <= idx < len(closes) else None},
+            "thresholds": {},
+            "conditions": {},
+        }
 
         if fam == "MOMENTUM":
-            buy_signal = fast_ema > slow_ema and rsi_min < rsi < rsi_max
+            ema_ok = fast_ema > slow_ema
+            rsi_ok = rsi_min < rsi < rsi_max
+            buy_signal = ema_ok and rsi_ok
+            diag["thresholds"] = {"rsi_min": rsi_min, "rsi_max": rsi_max}
+            diag["conditions"] = {"ema_fast_gt_slow": ema_ok, "rsi_in_bounds": rsi_ok}
             if buy_signal:
                 reason = f"Momentum Golden Cross (EMA {fast_ema:.2f} > {slow_ema:.2f}, RSI={rsi:.1f})"
         elif fam == "MEAN_REVERSION":
-            buy_signal = rsi < rsi_oversold
+            oversold_ok = rsi < rsi_oversold
+            buy_signal = oversold_ok
+            diag["thresholds"] = {"oversold_threshold": rsi_oversold}
+            diag["conditions"] = {"rsi_lt_oversold": oversold_ok}
             if buy_signal:
                 reason = f"Mean Reversion Oversold (RSI={rsi:.1f} < {rsi_oversold:.1f})"
         elif fam == "VOLATILITY_BREAKOUT":
@@ -188,21 +201,59 @@ class StrategyContract:
                     abs(highs[idx] - closes[idx - 1]),
                     abs(lows[idx] - closes[idx - 1]),
                 )
-                buy_signal = prev_atr > 0 and curr_tr > (expansion_mult * prev_atr) and closes[idx] > highs[idx - 1]
+                tr_ok = prev_atr > 0 and curr_tr > (expansion_mult * prev_atr)
+                high_ok = closes[idx] > highs[idx - 1]
+                buy_signal = tr_ok and high_ok
+                diag["inputs"].update({"curr_tr": curr_tr, "prev_atr": prev_atr, "prev_high": highs[idx - 1]})
+                diag["thresholds"] = {"atr_period": atr_period, "expansion_mult": expansion_mult}
+                diag["conditions"] = {"tr_expansion_ok": tr_ok, "close_gt_prev_high": high_ok}
                 if buy_signal:
                     reason = f"Volatility Breakout (TR {curr_tr:.2f} > {expansion_mult}x ATR {prev_atr:.2f})"
+            else:
+                diag["conditions"] = {"sufficient_history_for_atr": False}
         elif fam == "REGIME_ALPHA":
-            buy_signal = closes[idx] > slow_ema and fast_ema > slow_ema and rsi < overbought
+            close_gt_slow = closes[idx] > slow_ema
+            ema_ok = fast_ema > slow_ema
+            rsi_ok = rsi < overbought
+            buy_signal = close_gt_slow and ema_ok and rsi_ok
+            diag["thresholds"] = {"overbought_threshold": overbought}
+            diag["conditions"] = {"close_gt_slow_ema": close_gt_slow, "ema_fast_gt_slow": ema_ok, "rsi_lt_overbought": rsi_ok}
             if buy_signal:
                 reason = f"Regime Alpha Uptrend (Close > Slow EMA {slow_ema:.2f}, RSI={rsi:.1f})"
 
-        return StrategySignal(
+        sig = StrategySignal(
             action="BUY" if buy_signal else "HOLD",
             reason=reason,
             rsi=rsi,
             fast_ema=fast_ema,
             slow_ema=slow_ema,
         )
+        return sig, diag
+
+    @staticmethod
+    def evaluate_entry(
+        factor_type: str,
+        closes: List[float],
+        highs: List[float],
+        lows: List[float],
+        idx: int,
+        params: Dict[str, Any],
+        fast_ema: float,
+        slow_ema: float,
+        rsi: float,
+    ) -> StrategySignal:
+        sig, _ = StrategyContract.evaluate_entry_diagnostics(
+            factor_type=factor_type,
+            closes=closes,
+            highs=highs,
+            lows=lows,
+            idx=idx,
+            params=params,
+            fast_ema=fast_ema,
+            slow_ema=slow_ema,
+            rsi=rsi,
+        )
+        return sig
 
     @staticmethod
     def evaluate_exit(
@@ -260,6 +311,66 @@ class StrategyContract:
         return int(target_notional / price)
 
     @staticmethod
+    def compute_portfolio_aware_quantity_with_diagnostics(
+        confidence_score: float,
+        price: float,
+        available_cash: float,
+        portfolio_equity: float,
+        current_symbol_value: float = 0.0,
+        max_position_pct: float = 0.10,
+        max_order_notional: float = 10000.0,
+        risk_budget_notional: float = 3500.0,
+        allow_fractional: bool = False,
+        fee_buffer_pct: float = 0.002,
+    ) -> Tuple[Any, Dict[str, Any]]:
+        """
+        Deterministic portfolio-aware sizing shared by backtest and paper execution,
+        returning (quantity, diagnostics) so zero-quantity outcomes are observable.
+        """
+        import math
+        share_mode = "FRACTIONAL" if allow_fractional else "WHOLE_SHARES"
+        min_qty = 0.0001 if allow_fractional else 1
+        if not math.isfinite(price) or price <= 0 or portfolio_equity <= 0 or available_cash <= 0:
+            return 0, {
+                "reason_code": "SIZE_ROUNDED_TO_ZERO",
+                "share_mode": share_mode,
+                "min_quantity_needed": min_qty,
+                "price": price,
+                "notional_cap": 0.0,
+                "strategy_budget": 0.0,
+                "cash_budget": 0.0,
+                "symbol_room": 0.0,
+                "max_order_notional": max_order_notional,
+                "quantity": 0,
+            }
+        conf = max(0.3, min(1.0, float(confidence_score) / 100.0))
+        strategy_budget = risk_budget_notional * conf
+        cash_budget = available_cash / (1.0 + max(0.0, fee_buffer_pct))
+        symbol_room = max(0.0, (portfolio_equity * max_position_pct) - max(0.0, current_symbol_value))
+        notional_cap = min(strategy_budget, cash_budget, symbol_room, max_order_notional)
+        if notional_cap <= 0:
+            qty = 0
+        elif allow_fractional:
+            raw_qty = round(notional_cap / price, 6)
+            qty = raw_qty if raw_qty >= 0.0001 else 0
+        else:
+            qty = int(notional_cap // price)
+        diag: Dict[str, Any] = {
+            "share_mode": share_mode,
+            "min_quantity_needed": min_qty,
+            "price": price,
+            "strategy_budget": round(strategy_budget, 4),
+            "cash_budget": round(cash_budget, 4),
+            "symbol_room": round(symbol_room, 4),
+            "max_order_notional": max_order_notional,
+            "notional_cap": round(notional_cap, 4),
+            "quantity": qty,
+        }
+        if qty <= 0:
+            diag["reason_code"] = "SIZE_ROUNDED_TO_ZERO"
+        return qty, diag
+
+    @staticmethod
     def compute_portfolio_aware_quantity(
         confidence_score: float,
         price: float,
@@ -272,21 +383,16 @@ class StrategyContract:
         allow_fractional: bool = False,
         fee_buffer_pct: float = 0.002,
     ) -> Any:
-        """
-        Deterministic portfolio-aware sizing shared by backtest and paper execution.
-        Returns 0 (no-trade) when 1 share (or minimum lot) exceeds the permitted budget.
-        """
-        import math
-        if not math.isfinite(price) or price <= 0 or portfolio_equity <= 0 or available_cash <= 0:
-            return 0
-        conf = max(0.3, min(1.0, float(confidence_score) / 100.0))
-        strategy_budget = risk_budget_notional * conf
-        cash_budget = available_cash / (1.0 + max(0.0, fee_buffer_pct))
-        symbol_room = max(0.0, (portfolio_equity * max_position_pct) - max(0.0, current_symbol_value))
-        notional_cap = min(strategy_budget, cash_budget, symbol_room, max_order_notional)
-        if notional_cap <= 0:
-            return 0
-        if allow_fractional:
-            qty = round(notional_cap / price, 6)
-            return qty if qty >= 0.0001 else 0
-        return int(notional_cap // price)
+        qty, _ = StrategyContract.compute_portfolio_aware_quantity_with_diagnostics(
+            confidence_score=confidence_score,
+            price=price,
+            available_cash=available_cash,
+            portfolio_equity=portfolio_equity,
+            current_symbol_value=current_symbol_value,
+            max_position_pct=max_position_pct,
+            max_order_notional=max_order_notional,
+            risk_budget_notional=risk_budget_notional,
+            allow_fractional=allow_fractional,
+            fee_buffer_pct=fee_buffer_pct,
+        )
+        return qty

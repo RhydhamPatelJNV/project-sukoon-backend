@@ -239,6 +239,21 @@ const rpcHandler = httpAction(async (ctx, request) => {
       case "sukoon:resetLoginThrottle":
         value = await ctx.runMutation(internal.sukoon.resetLoginThrottle, args as any);
         break;
+      case "sukoon:getAutonomousMonitorState":
+        value = await ctx.runQuery(internal.sukoon.getAutonomousMonitorState, {});
+        break;
+      case "sukoon:setAutonomousMonitorState":
+        value = await ctx.runMutation(internal.sukoon.setAutonomousMonitorState, args as any);
+        break;
+      case "sukoon:listAutonomousMonitorEvents":
+        value = await ctx.runQuery(internal.sukoon.listAutonomousMonitorEvents, args as any);
+        break;
+      case "sukoon:recordScanCycleDiagnostic":
+        value = await ctx.runMutation(internal.sukoon.recordScanCycleDiagnostic, args as any);
+        break;
+      case "sukoon:listScanCycleDiagnostics":
+        value = await ctx.runQuery(internal.sukoon.listScanCycleDiagnostics, args as any);
+        break;
 
       // Governance / Strategy / Qualification / Integrity (internal.governance.*)
       case "governance:upsertStrategyLifecycle":

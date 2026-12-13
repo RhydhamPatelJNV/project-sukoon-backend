@@ -190,12 +190,16 @@ async def on_startup() -> None:
     if recovery_res.final_state != "EXECUTION_ENABLED":
         print(f"[StartupRecovery] Execution remains DISABLED at {recovery_res.stage_reached}: {recovery_res.errors}")
 
-    autonomous_trader.start_background_task()
+    mon_state = autonomous_trader.restore_monitor_state()
+    if mon_state.get("state") == "RUNNING":
+        autonomous_trader.start_background_task()
 
 @app.on_event("shutdown")
 async def on_shutdown() -> None:
-    """Gracefully halts the autonomous trader loop, Telegram retry worker, and persists critical state."""
-    autonomous_trader.stop()
+    """Gracefully halts the autonomous trader task, Telegram retry worker, and persists critical state."""
+    if autonomous_trader._task:
+        autonomous_trader._task.cancel()
+        autonomous_trader._task = None
     if hasattr(telegram_dispatcher, "stop_retry_worker"):
         telegram_dispatcher.stop_retry_worker()
     paper_portfolio._save_to_disk()
@@ -1029,12 +1033,50 @@ def get_autonomous_status(_auth: str = Depends(require_operator_auth)) -> Dict[s
 
 @app.post("/api/v1/autonomous/toggle")
 def toggle_autonomous(_auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
-    """Toggles the autonomous trader loop ON/OFF."""
-    if autonomous_trader.is_running:
-        autonomous_trader.stop()
-    else:
-        autonomous_trader.start_background_task()
-    return {"status": "SUCCESS", "is_running": autonomous_trader.is_running}
+    """Toggles and durably persists the autonomous monitor RUNNING/PAUSED state."""
+    target = "PAUSED" if autonomous_trader.is_running else "RUNNING"
+    persisted = autonomous_trader.set_monitor_state(
+        target_state=target,
+        operator=_auth,
+        reason=f"Operator toggled autonomous monitor to {target}",
+    )
+    return {"status": "SUCCESS", **persisted}
+
+@app.post("/api/v1/autonomous/pause")
+def pause_autonomous(
+    payload: Optional[Dict[str, Any]] = None,
+    _auth: str = Depends(require_operator_auth),
+) -> Dict[str, Any]:
+    """Durably pauses the autonomous monitor loop."""
+    reason = str((payload or {}).get("reason") or "Operator paused autonomous monitor")
+    persisted = autonomous_trader.set_monitor_state(
+        target_state="PAUSED",
+        operator=_auth,
+        reason=reason,
+    )
+    return {"status": "SUCCESS", **persisted}
+
+@app.post("/api/v1/autonomous/resume")
+def resume_autonomous(
+    payload: Optional[Dict[str, Any]] = None,
+    _auth: str = Depends(require_operator_auth),
+) -> Dict[str, Any]:
+    """Durably resumes the autonomous monitor loop (note: order execution still requires all readiness gates)."""
+    reason = str((payload or {}).get("reason") or "Operator resumed autonomous monitor")
+    persisted = autonomous_trader.set_monitor_state(
+        target_state="RUNNING",
+        operator=_auth,
+        reason=reason,
+    )
+    return {"status": "SUCCESS", **persisted}
+
+@app.get("/api/v1/autonomous/diagnostics")
+def get_autonomous_diagnostics(
+    limit: int = Query(default=20, ge=1, le=50),
+    _auth: str = Depends(require_operator_auth),
+) -> Dict[str, Any]:
+    """Returns persisted scan-cycle diagnostics and monitor transition events."""
+    return autonomous_trader.get_diagnostics(limit=limit)
 
 @app.post("/api/v1/autonomous/scan")
 async def trigger_manual_scan(_auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:

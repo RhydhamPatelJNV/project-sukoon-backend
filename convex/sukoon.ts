@@ -1744,3 +1744,114 @@ export const resetLoginThrottle = internalMutation({
     return { ok: true };
   },
 });
+
+export const getAutonomousMonitorState = internalQuery({
+  args: {},
+  handler: async (ctx) => {
+    return await ctx.db
+      .query("autonomous_monitor_state")
+      .withIndex("by_monitor_key", (q) => q.eq("monitor_key", "primary"))
+      .first();
+  },
+});
+
+export const setAutonomousMonitorState = internalMutation({
+  args: {
+    target_state: v.string(),
+    operator: v.string(),
+    reason: v.string(),
+    updated_at_utc: v.string(),
+    expected_revision: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
+    const target = args.target_state.trim().toUpperCase();
+    if (target !== "PAUSED" && target !== "RUNNING") {
+      throw new Error(`INVALID_MONITOR_STATE: ${args.target_state}`);
+    }
+    if (!args.operator.trim() || !args.reason.trim()) {
+      throw new Error("INVALID_MONITOR_AUDIT_METADATA");
+    }
+    if (!Number.isFinite(Date.parse(args.updated_at_utc))) {
+      throw new Error(`INVALID_MONITOR_TIMESTAMP: ${args.updated_at_utc}`);
+    }
+    const existing = await ctx.db
+      .query("autonomous_monitor_state")
+      .withIndex("by_monitor_key", (q) => q.eq("monitor_key", "primary"))
+      .first();
+    const fromState = existing?.state ?? "PAUSED";
+    const curRev = existing?.revision ?? 0;
+    if (args.expected_revision !== undefined && args.expected_revision !== curRev) {
+      throw new Error(`MONITOR_REVISION_CONFLICT: expected=${args.expected_revision} actual=${curRev}`);
+    }
+    const nextRev = curRev + 1;
+    const doc = {
+      monitor_key: "primary",
+      state: target,
+      revision: nextRev,
+      updated_at_utc: args.updated_at_utc,
+      operator: args.operator.trim(),
+      reason: args.reason.trim(),
+    };
+    if (existing) {
+      await ctx.db.patch(existing._id, doc);
+    } else {
+      await ctx.db.insert("autonomous_monitor_state", doc);
+    }
+    await ctx.db.insert("autonomous_monitor_events", {
+      event_id: `mon-${nextRev}-${args.updated_at_utc}`,
+      from_state: fromState,
+      to_state: target,
+      revision: nextRev,
+      operator: args.operator.trim(),
+      reason: args.reason.trim(),
+      occurred_at_utc: args.updated_at_utc,
+    });
+    return { ok: true, ...doc };
+  },
+});
+
+export const listAutonomousMonitorEvents = internalQuery({
+  args: { limit: v.optional(v.number()) },
+  handler: async (ctx, args) => {
+    const cap = Math.max(1, Math.min(100, Math.trunc(args.limit ?? 50)));
+    return await ctx.db.query("autonomous_monitor_events").order("desc").take(cap);
+  },
+});
+
+export const recordScanCycleDiagnostic = internalMutation({
+  args: {
+    cycle_id: v.string(),
+    build_sha: v.string(),
+    started_at_utc: v.string(),
+    ended_at_utc: v.string(),
+    monitor_state: v.string(),
+    market_phase: v.string(),
+    execution_ready: v.boolean(),
+    verified_paper_deployments_count: v.number(),
+    symbols_considered: v.array(v.string()),
+    outcome_counts_json: v.string(),
+    outcomes_json: v.string(),
+  },
+  handler: async (ctx, args) => {
+    if (args.outcomes_json.length > 65536 || args.outcome_counts_json.length > 8192) {
+      throw new Error("SCAN_DIAGNOSTIC_PAYLOAD_TOO_LARGE");
+    }
+    const existing = await ctx.db
+      .query("scan_cycle_diagnostics")
+      .withIndex("by_cycle_id", (q) => q.eq("cycle_id", args.cycle_id))
+      .first();
+    if (existing) {
+      return { ok: true, duplicate: true, cycle_id: args.cycle_id };
+    }
+    await ctx.db.insert("scan_cycle_diagnostics", args);
+    return { ok: true, duplicate: false, cycle_id: args.cycle_id };
+  },
+});
+
+export const listScanCycleDiagnostics = internalQuery({
+  args: { limit: v.optional(v.number()) },
+  handler: async (ctx, args) => {
+    const cap = Math.max(1, Math.min(50, Math.trunc(args.limit ?? 20)));
+    return await ctx.db.query("scan_cycle_diagnostics").order("desc").take(cap);
+  },
+});
