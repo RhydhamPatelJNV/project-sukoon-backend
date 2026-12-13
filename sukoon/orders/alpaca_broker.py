@@ -351,7 +351,8 @@ class AlpacaPaperBroker:
                     "timestamp_utc": ts_str,
                     "timestamp_epoch": epoch,
                     "feed": "iex",
-                    "provider": "alpaca"
+                    "provider": "alpaca",
+                    "source_adapter": "alpaca_market_data",
                 }
         except Exception as e:
             print(f"[AlpacaBroker] get_latest_quote error for {symbol}: {e}")

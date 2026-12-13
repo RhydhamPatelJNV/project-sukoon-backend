@@ -215,6 +215,12 @@ const rpcHandler = httpAction(async (ctx, request) => {
       case "sukoon:listBrokerOrphanReconciliations":
         value = await ctx.runQuery(internal.sukoon.listBrokerOrphanReconciliations, args as any);
         break;
+      case "sukoon:listBrokerOrphanReconciliationsPage":
+        value = await ctx.runQuery(internal.sukoon.listBrokerOrphanReconciliationsPage, args as any);
+        break;
+      case "sukoon:syncTradingCalendarSessions":
+        value = await ctx.runMutation(internal.sukoon.syncTradingCalendarSessions, args as any);
+        break;
       case "sukoon:revokeSession":
         value = await ctx.runMutation(internal.sukoon.revokeSession, args as any);
         break;

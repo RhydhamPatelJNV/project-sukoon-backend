@@ -1347,8 +1347,38 @@ class PaperPortfolio:
             self._last_reconcile_epoch = time.time()
             return report
 
-    TRUSTED_MARK_FEEDS = frozenset({"iex", "sip", "alpaca_iex", "alpaca_sip"})
+    TRUSTED_MARK_FEEDS = frozenset({"iex", "sip", "alpaca_iex", "alpaca_sip", "finnhub", "finnhub_last_only"})
+    TRUSTED_SOURCE_ADAPTERS = frozenset({"alpaca_market_data", "finnhub_quote_api"})
     HARD_MAX_MARK_AGE_SECONDS = 300
+
+    @classmethod
+    def build_trusted_marks_from_quotes(cls, quotes: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+        """
+        Builds server-side trusted marks strictly from market-data adapter quote dicts.
+        Caller/UI payloads without a verified source_adapter are excluded/rejected downstream.
+        """
+        marks: Dict[str, Dict[str, Any]] = {}
+        for s_k, q_item in (quotes or {}).items():
+            if not isinstance(q_item, dict):
+                continue
+            sym = str(s_k or q_item.get("symbol") or "").strip().upper()
+            if not sym:
+                continue
+            q_bid = float(q_item.get("bid", 0.0) or 0.0)
+            q_ask = float(q_item.get("ask", 0.0) or 0.0)
+            q_mid = float(q_item.get("mid", 0.0) or 0.0)
+            if q_mid <= 0 and q_bid > 0 and q_ask > 0:
+                q_mid = (q_bid + q_ask) / 2.0
+            q_ts = q_item.get("timestamp_utc")
+            if not q_ts and float(q_item.get("timestamp_epoch", 0.0) or 0.0) > 0:
+                q_ts = datetime.fromtimestamp(float(q_item["timestamp_epoch"]), tz=timezone.utc).isoformat()
+            marks[sym] = {
+                "price": q_mid,
+                "quoted_at_utc": q_ts,
+                "feed": str(q_item.get("feed") or "").strip().lower(),
+                "source_adapter": str(q_item.get("source_adapter") or "").strip().lower(),
+            }
+        return marks
 
     def _validate_trusted_marks(
         self,
@@ -1379,6 +1409,13 @@ class PaperPortfolio:
             if feed not in self.TRUSTED_MARK_FEEDS:
                 raise ValueError(f"UNTRUSTED_MARK_FEED: symbol={sym} feed={feed}")
 
+            raw_adapter = meta.get("source_adapter")
+            if not isinstance(raw_adapter, str) or not raw_adapter.strip():
+                raise ValueError(f"MISSING_MARK_SOURCE_ADAPTER: symbol={sym} trusted market-data adapter required")
+            adapter = raw_adapter.strip().lower()
+            if adapter not in self.TRUSTED_SOURCE_ADAPTERS:
+                raise ValueError(f"UNTRUSTED_MARK_SOURCE_ADAPTER: symbol={sym} source_adapter={adapter}")
+
             raw_price = meta.get("price")
             try:
                 px_float = float(raw_price)  # type: ignore[arg-type]
@@ -1406,6 +1443,8 @@ class PaperPortfolio:
                 "symbol": sym,
                 "price": str(px_dec),
                 "quoted_at_utc": q_dt.astimezone(timezone.utc).isoformat(),
+                "feed": feed,
+                "source_adapter": adapter,
             }
 
         for sym, qty in self.positions.items():
@@ -1491,11 +1530,13 @@ class PaperPortfolio:
         now_dt = clock_obj.now() if clock_obj is not None else datetime.now(timezone.utc)
         ny_dt = now_dt.astimezone(USMarketCalendar.get_eastern_tz(now_dt))
         ny_date = ny_dt.date()
-        if USMarketCalendar.get_session_bounds_et(ny_date) is None:
+        bounds = USMarketCalendar.get_session_bounds_et(ny_date)
+        if bounds is None:
             raise RuntimeError(f"DAILY_RESET_NON_TRADING_DAY: {ny_date.isoformat()}")
         et_minutes = ny_dt.hour * 60 + ny_dt.minute
-        if et_minutes < 565 or et_minutes > 585:
-            raise RuntimeError(f"DAILY_RESET_OUTSIDE_SESSION_WINDOW: et_minutes={et_minutes} (allowed 565..585)")
+        # Strictly pre-open window only: 09:25:00 to 09:29:59 America/New_York
+        if et_minutes < 565 or et_minutes > 569:
+            raise RuntimeError(f"DAILY_RESET_OUTSIDE_SESSION_WINDOW: et_minutes={et_minutes} (allowed 565..569)")
 
         trading_date_et = ny_date.isoformat()
         if getattr(self, "_last_daily_reset_date_et", None) and trading_date_et <= self._last_daily_reset_date_et:
@@ -1519,6 +1560,26 @@ class PaperPortfolio:
         if self.ledger is not None and getattr(self.ledger, "backend_type", "sqlite") == "convex":
             if self.ledger.convex is None:
                 raise PersistenceError("CONVEX_UNAVAILABLE: cannot reset daily baseline")
+            cal_source = (
+                "alpaca_v2_calendar"
+                if trading_date_et in getattr(USMarketCalendar, "_official_calendar_cache", {})
+                else "us_market_calendar_authoritative"
+            )
+            self.ledger.convex.mutation(
+                "sukoon:syncTradingCalendarSessions",
+                {
+                    "sessions": [
+                        {
+                            "date_et": trading_date_et,
+                            "is_open": True,
+                            "open_et": bounds[0].strftime("%H:%M"),
+                            "close_et": bounds[1].strftime("%H:%M"),
+                            "source": cal_source,
+                            "verified_at_utc": now_dt.astimezone(timezone.utc).isoformat(),
+                        }
+                    ]
+                },
+            )
             res = self.ledger.convex.mutation(
                 "sukoon:resetDailyEquityBaseline",
                 {
@@ -1619,8 +1680,8 @@ class PaperPortfolio:
             "realized_pnl": str(self.realized_pnl),
             "total_fees": str(self.total_fees),
             "net_realized_pnl": str(self.net_realized_pnl),
-            "intraday_loss_pct": float(intraday_loss_dec),
-            "trailing_drawdown_pct": float(trailing_dd_dec),
+            "intraday_loss_pct": intraday_loss_dec,
+            "trailing_drawdown_pct": trailing_dd_dec,
             "intraday_loss_pct_exact": str(intraday_loss_dec),
             "trailing_drawdown_pct_exact": str(trailing_dd_dec),
             "intraday_loss_pct_display": round(float(intraday_loss_dec), 4),
@@ -1983,14 +2044,36 @@ class PaperPortfolio:
     ALLOWED_TERMINAL_ZERO_FILL_STATUSES = frozenset({"CANCELED", "CANCELLED", "EXPIRED", "REJECTED"})
 
     def has_unresolved_orphan_reconciliations(self) -> bool:
-        """Returns True if any audited broker orphan remains unresolved (ACTIVE_OPEN_BLOCKED or REQUIRES_FILL_IMPORT)."""
+        """
+        Returns True (fail-closed) if any audited broker orphan's latest reconciliation state
+        is unresolved, or if ledger/Convex pagination is unavailable or incomplete.
+        """
         if self.ledger is None:
-            return False
+            return True
         rows: List[Dict[str, Any]] = []
         if getattr(self.ledger, "backend_type", "sqlite") == "convex":
             if self.ledger.convex is None:
                 return True
-            rows = self.ledger.convex.query("sukoon:listBrokerOrphanReconciliations", {}) or []
+            cursor: Optional[str] = None
+            seen_cursors: set[str] = set()
+            try:
+                while True:
+                    page = self.ledger.convex.query(
+                        "sukoon:listBrokerOrphanReconciliationsPage",
+                        {"cursor": cursor, "num_items": 100},
+                    )
+                    if not isinstance(page, dict) or not isinstance(page.get("items"), list) or not isinstance(page.get("is_done"), bool):
+                        return True
+                    rows.extend(page["items"])
+                    if page["is_done"]:
+                        break
+                    next_cursor = page.get("continue_cursor")
+                    if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor or next_cursor in seen_cursors:
+                        return True
+                    seen_cursors.add(next_cursor)
+                    cursor = next_cursor
+            except Exception:
+                return True
         else:
             conn = self.ledger._get_connection()
             try:
@@ -2005,7 +2088,7 @@ class PaperPortfolio:
                 if self.ledger._shared_conn is None:
                     conn.close()
         latest_by_order: Dict[str, str] = {}
-        for r in sorted(rows, key=lambda x: str(x.get("reconciled_at_utc") or "")):
+        for r in sorted(rows, key=lambda x: (str(x.get("reconciled_at_utc") or ""), float(x.get("_creationTime") or 0.0))):
             oid = str(r.get("broker_order_id") or "")
             if oid:
                 latest_by_order[oid] = str(r.get("resolution_status") or "")

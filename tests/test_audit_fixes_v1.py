@@ -227,7 +227,7 @@ class TestAuditFixesV1(unittest.TestCase):
         trader.bar_pipeline.get_completed_bars = MagicMock(return_value=scan_bars)
         px = scan_bars[-1]["close"]
         trader.fetch_market_quotes = MagicMock(return_value={
-            "SPY": {"symbol": "SPY", "bid": px - 0.05, "ask": px + 0.05, "mid": px, "timestamp_epoch": datetime.now(timezone.utc).timestamp(), "feed": "iex"}
+            "SPY": {"symbol": "SPY", "bid": px - 0.05, "ask": px + 0.05, "mid": px, "timestamp_epoch": datetime.now(timezone.utc).timestamp(), "feed": "iex", "source_adapter": "alpaca_market_data"}
         })
         with patch(
             "sukoon.ops.autonomous_trader.USMarketCalendar.current_status",

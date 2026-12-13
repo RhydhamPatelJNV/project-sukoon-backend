@@ -1324,14 +1324,16 @@ class TestAuditedFixesComplete(unittest.TestCase):
         stale_ts = (now_utc - timedelta(seconds=301)).isoformat()
         future_ts = (now_utc + timedelta(seconds=30)).isoformat()
 
-        # Stale, future, missing open position, nonpositive, untrusted feed, and max_age > 300 all fail closed without changing peak_equity
+        # Stale, future, missing open position, nonpositive, untrusted feed, missing/untrusted adapter, and max_age > 300 all fail closed without changing peak_equity
         bad_marks = [
-            ({"AAPL": {"price": 115.0, "quoted_at_utc": stale_ts, "feed": "iex"}}, 300),
-            ({"AAPL": {"price": 115.0, "quoted_at_utc": future_ts, "feed": "iex"}}, 300),
+            ({"AAPL": {"price": 115.0, "quoted_at_utc": stale_ts, "feed": "iex", "source_adapter": "alpaca_market_data"}}, 300),
+            ({"AAPL": {"price": 115.0, "quoted_at_utc": future_ts, "feed": "iex", "source_adapter": "alpaca_market_data"}}, 300),
             ({}, 300),
-            ({"AAPL": {"price": 0.0, "quoted_at_utc": fresh_ts, "feed": "iex"}}, 300),
-            ({"AAPL": {"price": 115.0, "quoted_at_utc": fresh_ts, "feed": "untrusted_feed"}}, 300),
-            ({"AAPL": {"price": 115.0, "quoted_at_utc": fresh_ts, "feed": "iex"}}, 301),
+            ({"AAPL": {"price": 0.0, "quoted_at_utc": fresh_ts, "feed": "iex", "source_adapter": "alpaca_market_data"}}, 300),
+            ({"AAPL": {"price": 115.0, "quoted_at_utc": fresh_ts, "feed": "untrusted_feed", "source_adapter": "alpaca_market_data"}}, 300),
+            ({"AAPL": {"price": 115.0, "quoted_at_utc": fresh_ts, "feed": "iex"}}, 300),
+            ({"AAPL": {"price": 115.0, "quoted_at_utc": fresh_ts, "feed": "iex", "source_adapter": "ui_caller"}}, 300),
+            ({"AAPL": {"price": 115.0, "quoted_at_utc": fresh_ts, "feed": "iex", "source_adapter": "alpaca_market_data"}}, 301),
         ]
         for bm, max_age in bad_marks:
             with self.assertRaises(ValueError):
@@ -1342,26 +1344,26 @@ class TestAuditedFixesComplete(unittest.TestCase):
         from sukoon.core.convex_store import ConvexStorageError
         fail_next_mtm["flag"] = True
         with self.assertRaises((PersistenceError, ConvexStorageError)):
-            port.sync_peak_equity_mtm({"AAPL": {"price": 115.0, "quoted_at_utc": fresh_ts, "feed": "iex"}})
+            port.sync_peak_equity_mtm({"AAPL": {"price": 115.0, "quoted_at_utc": fresh_ts, "feed": "iex", "source_adapter": "alpaca_market_data"}})
         self.assertEqual(port.peak_equity, 10_000.0)
         fail_next_mtm["flag"] = False
 
         # Valid MTM via Convex HTTP gateway updates peak_equity and state_revision
-        rm = port.get_risk_metrics(trusted_marks={"AAPL": {"price": 115.0, "quoted_at_utc": fresh_ts, "feed": "iex"}})
+        rm = port.get_risk_metrics(trusted_marks={"AAPL": {"price": 115.0, "quoted_at_utc": fresh_ts, "feed": "iex", "source_adapter": "alpaca_market_data"}})
         self.assertEqual(rm["peak_equity"], 10150.0)
         self.assertEqual(port.state_revision, 4)
 
         # Non-trading day (weekend/holiday) fails closed for reset_daily_baseline
         from sukoon.core.clock import SukoonClock
         session_ts = "2026-01-05T14:29:50+00:00"
-        port.clock = SukoonClock(datetime(2026, 1, 3, 14, 30, 0, tzinfo=timezone.utc))  # Saturday
+        port.clock = SukoonClock(datetime(2026, 1, 3, 14, 28, 0, tzinfo=timezone.utc))  # Saturday
         with self.assertRaises(RuntimeError):
-            port.reset_daily_baseline({"AAPL": {"price": 115.0, "quoted_at_utc": "2026-01-03T14:29:50+00:00", "feed": "iex"}})
+            port.reset_daily_baseline({"AAPL": {"price": 115.0, "quoted_at_utc": "2026-01-03T14:27:50+00:00", "feed": "iex", "source_adapter": "alpaca_market_data"}})
         self.assertEqual(port.start_of_day_equity, 10_000.0)
 
-        # Valid trading day in session-open window (Monday 2026-01-05 09:30 EST) calls sukoon:resetDailyEquityBaseline
-        port.clock = SukoonClock(datetime(2026, 1, 5, 14, 30, 0, tzinfo=timezone.utc))
-        rst = port.reset_daily_baseline({"AAPL": {"price": 115.0, "quoted_at_utc": session_ts, "feed": "iex"}}, operator="op-1")
+        # Valid trading day in pre-open window (Monday 2026-01-05 09:29:59 EST) syncs calendar and calls sukoon:resetDailyEquityBaseline
+        port.clock = SukoonClock(datetime(2026, 1, 5, 14, 29, 59, tzinfo=timezone.utc))
+        rst = port.reset_daily_baseline({"AAPL": {"price": 115.0, "quoted_at_utc": session_ts, "feed": "iex", "source_adapter": "alpaca_market_data"}}, operator="op-1")
         self.assertTrue(rst["ok"])
         self.assertEqual(port.start_of_day_equity, 10150.0)
         self.assertEqual(port.state_revision, 5)
@@ -1456,14 +1458,14 @@ class TestAuditedFixesComplete(unittest.TestCase):
         with self.assertRaises((PersistenceError, ConvexStorageError)):
             port.get_risk_metrics(
                 trusted_marks={
-                    "AAPL": {"price": 115.0, "quoted_at_utc": fresh_ts, "feed": "iex"},
-                    "MSFT": {"price": 200.0, "quoted_at_utc": fresh_ts, "feed": "iex"},
+                    "AAPL": {"price": 115.0, "quoted_at_utc": fresh_ts, "feed": "iex", "source_adapter": "alpaca_market_data"},
+                    "MSFT": {"price": 200.0, "quoted_at_utc": fresh_ts, "feed": "iex", "source_adapter": "alpaca_market_data"},
                 },
                 require_complete_marks=True,
             )
         mtm_fail["flag"] = False
 
-        # 5. AutonomousTrader path: missing MSFT mark or missing feed blocks before submit_order
+        # 5. AutonomousTrader path: missing MSFT mark or forged feed/adapter blocks before submit_order
         guard = SukoonGuardianEngine(policy=GuardianPolicy())
         evo = StrategyEvolutionManager(persistence_path=None)
         trader = AutonomousTrader(portfolio=port, guardian=guard, evolution_mgr=evo, ledger=ledger)
@@ -1472,7 +1474,16 @@ class TestAuditedFixesComplete(unittest.TestCase):
                 # Missing MSFT mark -> get_risk_metrics raises ValueError, never calls submit_order
                 port.get_risk_metrics(
                     {"AAPL": 115.0},
-                    trusted_marks={"AAPL": {"price": 115.0, "quoted_at_utc": fresh_ts, "feed": "iex"}},
+                    trusted_marks={"AAPL": {"price": 115.0, "quoted_at_utc": fresh_ts, "feed": "iex", "source_adapter": "alpaca_market_data"}},
+                    require_complete_marks=True,
+                )
+            with self.assertRaises(ValueError):
+                # Forged feed / untrusted source_adapter -> rejected, never calls submit_order
+                port.get_risk_metrics(
+                    trusted_marks={
+                        "AAPL": {"price": 115.0, "quoted_at_utc": fresh_ts, "feed": "iex", "source_adapter": "request_body"},
+                        "MSFT": {"price": 200.0, "quoted_at_utc": fresh_ts, "feed": "iex", "source_adapter": "alpaca_market_data"},
+                    },
                     require_complete_marks=True,
                 )
             mock_sub.assert_not_called()
@@ -1554,10 +1565,10 @@ class TestAuditedFixesComplete(unittest.TestCase):
         port.cash = 10_500.0
         port.peak_equity = 12_000.0
 
-        # Outside window: 09:24 ET and 09:46 ET and midday 12:00 ET rejected
+        # Outside window: 09:24:59 ET, 09:30:00 ET (post-open boundary), and midday 12:00 ET rejected
         for dt_utc in [
-            datetime(2026, 1, 5, 14, 24, 0, tzinfo=timezone.utc),
-            datetime(2026, 1, 5, 14, 46, 0, tzinfo=timezone.utc),
+            datetime(2026, 1, 5, 14, 24, 59, tzinfo=timezone.utc),
+            datetime(2026, 1, 5, 14, 30, 0, tzinfo=timezone.utc),
             datetime(2026, 1, 5, 17, 0, 0, tzinfo=timezone.utc),
         ]:
             port.clock = SukoonClock(dt_utc)
@@ -1566,15 +1577,15 @@ class TestAuditedFixesComplete(unittest.TestCase):
 
         # Holiday (2026-01-01 New Year's Day) and Weekend (2026-01-03 Sat) rejected
         for dt_utc in [
-            datetime(2026, 1, 1, 14, 30, 0, tzinfo=timezone.utc),
-            datetime(2026, 1, 3, 14, 30, 0, tzinfo=timezone.utc),
+            datetime(2026, 1, 1, 14, 28, 0, tzinfo=timezone.utc),
+            datetime(2026, 1, 3, 14, 28, 0, tzinfo=timezone.utc),
         ]:
             port.clock = SukoonClock(dt_utc)
             with self.assertRaises(RuntimeError):
                 port.reset_daily_baseline({}, operator="cron")
 
         # Order already recorded today -> rejected
-        port.clock = SukoonClock(datetime(2026, 1, 5, 14, 30, 0, tzinfo=timezone.utc))
+        port.clock = SukoonClock(datetime(2026, 1, 5, 14, 29, 59, tzinfo=timezone.utc))
         o = Order.create("S1", "1.0.0", "AAPL", OrderAction.BUY, 1, OrderType.LIMIT, 100.0, environment="PAPER")
         o.created_at_utc = "2026-01-05T14:26:00+00:00"
         port.orders[o.order_id] = o
@@ -1589,21 +1600,32 @@ class TestAuditedFixesComplete(unittest.TestCase):
         self.assertEqual(port.start_of_day_equity, 10_000.0)
         convex_fail["flag"] = False
 
-        # Valid session-open succeeds, keeps peak monotonic (12000 >= 10500)
+        # Valid pre-open 09:29:59 ET succeeds, keeps peak monotonic (12000 >= 10500)
         rst = port.reset_daily_baseline({}, operator="cron")
         self.assertTrue(rst["ok"])
         self.assertEqual(port.start_of_day_equity, 10_500.0)
         self.assertEqual(port.peak_equity, 12_000.0)
 
         # Duplicate reset same ET day rejected
-        port.clock = SukoonClock(datetime(2026, 1, 5, 14, 35, 0, tzinfo=timezone.utc))
+        port.clock = SukoonClock(datetime(2026, 1, 5, 14, 29, 59, tzinfo=timezone.utc))
         with self.assertRaises(RuntimeError):
             port.reset_daily_baseline({}, operator="cron")
 
-        # DST transition (2026-03-09 09:30 EDT = 13:30 UTC) succeeds
-        port.clock = SukoonClock(datetime(2026, 3, 9, 13, 30, 0, tzinfo=timezone.utc))
+        # DST transition pre-open (2026-03-09 09:29:59 EDT = 13:29:59 UTC) succeeds
+        port.clock = SukoonClock(datetime(2026, 3, 9, 13, 29, 59, tzinfo=timezone.utc))
         rst_dst = port.reset_daily_baseline({}, operator="cron")
         self.assertTrue(rst_dst["ok"])
+
+        # Post-open unrealized loss with ZERO orders/fills after 09:30:00 ET cannot reset
+        port.clock = SukoonClock(datetime(2026, 3, 10, 14, 0, 0, tzinfo=timezone.utc))
+        port.positions = {"AAPL": 10.0}
+        port.cash = 9_000.0
+        with self.assertRaises(RuntimeError):
+            port.reset_daily_baseline(
+                {"AAPL": {"price": 50.0, "quoted_at_utc": "2026-03-10T13:59:50+00:00", "feed": "iex", "source_adapter": "alpaca_market_data"}},
+                operator="cron",
+            )
+        self.assertEqual(port.start_of_day_equity, 10_500.0)
 
     def test_decimal_precision_risk_limit_boundaries(self):
         from sukoon.guardian.engine import SukoonGuardianEngine
@@ -1766,6 +1788,166 @@ class TestAuditedFixesComplete(unittest.TestCase):
                 expected_account_id="paper-acct-1",
                 idempotency_key="idem-orphan-key-1",
             )
+
+    def test_orphan_recovery_complete_pagination_and_fail_closed(self):
+        from sukoon.core.convex_store import ConvexStorageError
+        from sukoon.orders.paper_adapter import PaperPortfolio
+
+        # 1. No ledger -> fail closed (True)
+        port_no_ledger = PaperPortfolio(initial_cash=100_000.0, persistence_path=None, ledger=None, offline_mode=True)
+        self.assertTrue(port_no_ledger.has_unresolved_orphan_reconciliations())
+
+        # 2. >100 records where page 1 (100 rows) are all TERMINAL_ZERO_FILL_RESOLVED and page 2 has an unresolved orphan
+        all_rows = [
+            {
+                "broker_order_id": f"ord-{i}",
+                "resolution_status": "ACTIVE_OPEN_BLOCKED" if i == 112 else "TERMINAL_ZERO_FILL_RESOLVED",
+                "reconciled_at_utc": f"2026-01-04T00:{i // 60:02d}:{i % 60:02d}+00:00",
+            }
+            for i in range(125)
+        ]
+
+        class _PagedConvex:
+            def __init__(self, mode="normal"):
+                self.mode = mode
+
+            def query(self, path, args=None):
+                if path != "sukoon:listBrokerOrphanReconciliationsPage":
+                    if path == "sukoon:getAccountRevision":
+                        return {"state_revision": 0}
+                    if path == "sukoon:getPortfolioSnapshot":
+                        return None
+                    return {"items": [], "is_done": True, "continue_cursor": None}
+                if self.mode == "error":
+                    raise ConvexStorageError("query failed")
+                if self.mode == "stalled":
+                    return {"items": all_rows[:50], "is_done": False, "continue_cursor": (args or {}).get("cursor") or "c1"}
+                if self.mode == "missing_cursor":
+                    return {"items": all_rows[:50], "is_done": False, "continue_cursor": None}
+                cursor = (args or {}).get("cursor")
+                start = int(cursor) if cursor is not None else 0
+                end = min(start + 100, len(all_rows))
+                return {
+                    "items": all_rows[start:end],
+                    "is_done": end >= len(all_rows),
+                    "continue_cursor": str(end) if end < len(all_rows) else None,
+                }
+
+        ledger = MagicMock()
+        ledger.backend_type = "convex"
+        ledger.convex = _PagedConvex("normal")
+        port = PaperPortfolio(initial_cash=100_000.0, persistence_path=None, ledger=ledger, offline_mode=True)
+        self.assertTrue(port.has_unresolved_orphan_reconciliations())
+
+        # 3. Resolved order followed chronologically by a new unresolved observation -> unresolved (True)
+        all_rows[112]["resolution_status"] = "TERMINAL_ZERO_FILL_RESOLVED"
+        self.assertFalse(port.has_unresolved_orphan_reconciliations())
+        all_rows.append({
+            "broker_order_id": "ord-5",
+            "resolution_status": "ACTIVE_OPEN_BLOCKED",
+            "reconciled_at_utc": "2026-01-05T00:00:00+00:00",
+        })
+        self.assertTrue(port.has_unresolved_orphan_reconciliations())
+
+        # 4. Incomplete/stalled cursor, missing cursor, and query failure -> all fail closed (True)
+        for bad_mode in ("stalled", "missing_cursor", "error"):
+            ledger.convex = _PagedConvex(bad_mode)
+            self.assertTrue(port.has_unresolved_orphan_reconciliations())
+
+    def test_authoritative_calendar_observed_dec31_2032_and_all_holidays(self):
+        from datetime import date
+        from sukoon.core.clock import USMarketCalendar
+
+        USMarketCalendar.clear_exchange_calendar_cache()
+        # Jan 1, 2033 is Saturday -> New Year's Day 2033 observed on Friday Dec 31, 2032!
+        self.assertTrue(USMarketCalendar.is_us_market_holiday(date(2032, 12, 31)))
+        self.assertIsNone(USMarketCalendar.get_session_bounds_et(date(2032, 12, 31)))
+
+        # All supported 2026 US equity holidays + weekends closed; normal weekdays open
+        holidays_2026 = [
+            date(2026, 1, 1),   # New Year's Day
+            date(2026, 1, 19),  # MLK Jr Day
+            date(2026, 2, 16),  # Presidents' Day
+            date(2026, 4, 3),   # Good Friday
+            date(2026, 5, 25),  # Memorial Day
+            date(2026, 6, 19),  # Juneteenth
+            date(2026, 7, 3),   # July 4 observed (Jul 4 is Sat)
+            date(2026, 9, 7),   # Labor Day
+            date(2026, 11, 26), # Thanksgiving
+            date(2026, 12, 25), # Christmas
+            date(2026, 1, 3),   # Saturday
+            date(2026, 1, 4),   # Sunday
+        ]
+        for h in holidays_2026:
+            self.assertTrue(USMarketCalendar.is_us_market_holiday(h), msg=f"Expected holiday/weekend: {h}")
+            self.assertIsNone(USMarketCalendar.get_session_bounds_et(h), msg=f"Expected closed bounds: {h}")
+
+        self.assertFalse(USMarketCalendar.is_us_market_holiday(date(2026, 1, 5)))
+        self.assertIsNotNone(USMarketCalendar.get_session_bounds_et(date(2026, 1, 5)))
+        # DST spring forward (2026-03-08) & fall back (2026-11-01)
+        self.assertFalse(USMarketCalendar.is_us_dst(datetime(2026, 3, 8, 6, 59, tzinfo=timezone.utc)))
+        self.assertTrue(USMarketCalendar.is_us_dst(datetime(2026, 3, 8, 7, 0, tzinfo=timezone.utc)))
+        self.assertTrue(USMarketCalendar.is_us_dst(datetime(2026, 11, 1, 5, 59, tzinfo=timezone.utc)))
+        self.assertFalse(USMarketCalendar.is_us_dst(datetime(2026, 11, 1, 6, 0, tzinfo=timezone.utc)))
+
+    def test_end_to_end_decimal_precision_without_float_roundtrip(self):
+        from decimal import Decimal
+        from sukoon.guardian.engine import SukoonGuardianEngine
+        from sukoon.guardian.models import GuardianPolicy
+        from sukoon.orders.models import Order, OrderAction, OrderType
+        from sukoon.orders.paper_adapter import PaperPortfolio
+
+        port = PaperPortfolio(initial_cash=100_000.0, persistence_path=None, offline_mode=True)
+        port.start_of_day_equity = 100_000.0
+        port.peak_equity = 100_000.0
+        port.cash = 97_999.0
+        rm = port.get_risk_metrics(trusted_marks={})
+        # Exact Decimal preserved without float conversion
+        self.assertIsInstance(rm["intraday_loss_pct"], Decimal)
+        self.assertIsInstance(rm["trailing_drawdown_pct"], Decimal)
+
+        guard = SukoonGuardianEngine(policy=GuardianPolicy(daily_loss_limit_pct=0.02, max_drawdown_pct=0.05))
+        order = Order.create("S1", "1.0.0", "AAPL", OrderAction.BUY, 1, OrderType.LIMIT, 100.0, environment="PAPER")
+
+        # High-precision boundaries directly below, at, and above daily_loss_limit_pct=0.02 and max_drawdown_pct=0.05
+        d_below = guard.evaluate_order(
+            order=order, current_cash=98_000.0, portfolio_equity=98_000.0, current_position_qty=0,
+            latest_quote_age_seconds=1.0, is_reconciled=True,
+            intraday_loss_pct=Decimal("0.0199999999999"),
+            trailing_drawdown_pct=Decimal("0.0499999999999"),
+            active_feed="iex", quote_spread_pct=0.001, current_mark_price=100.0,
+        )
+        self.assertTrue(d_below.approved)
+
+        d_at = guard.evaluate_order(
+            order=order, current_cash=98_000.0, portfolio_equity=98_000.0, current_position_qty=0,
+            latest_quote_age_seconds=1.0, is_reconciled=True,
+            intraday_loss_pct=Decimal("0.0200000000000"),
+            trailing_drawdown_pct=Decimal("0.0"),
+            active_feed="iex", quote_spread_pct=0.001, current_mark_price=100.0,
+        )
+        self.assertFalse(d_at.approved)
+        self.assertFalse(d_at.check_results["daily_loss_ok"])
+
+        d_above_daily = guard.evaluate_order(
+            order=order, current_cash=98_000.0, portfolio_equity=98_000.0, current_position_qty=0,
+            latest_quote_age_seconds=1.0, is_reconciled=True,
+            intraday_loss_pct=Decimal("0.0200000000001"),
+            trailing_drawdown_pct=Decimal("0.0"),
+            active_feed="iex", quote_spread_pct=0.001, current_mark_price=100.0,
+        )
+        self.assertFalse(d_above_daily.approved)
+        self.assertFalse(d_above_daily.check_results["daily_loss_ok"])
+
+        d_above_dd = guard.evaluate_order(
+            order=order, current_cash=95_000.0, portfolio_equity=95_000.0, current_position_qty=0,
+            latest_quote_age_seconds=1.0, is_reconciled=True,
+            intraday_loss_pct=Decimal("0.0"),
+            trailing_drawdown_pct=Decimal("0.0500000000001"),
+            active_feed="iex", quote_spread_pct=0.001, current_mark_price=100.0,
+        )
+        self.assertFalse(d_above_dd.approved)
+        self.assertFalse(d_above_dd.check_results["trailing_drawdown_ok"])
 
 
 if __name__ == "__main__":

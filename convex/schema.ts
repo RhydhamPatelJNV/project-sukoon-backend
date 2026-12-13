@@ -390,4 +390,13 @@ export default defineSchema({
     locked_until_epoch: v.number(),
     updated_at_epoch: v.number(),
   }).index("by_client_key", ["client_key"]),
+
+  trading_calendar_sessions: defineTable({
+    date_et: v.string(),
+    is_open: v.boolean(),
+    open_et: v.optional(v.string()),
+    close_et: v.optional(v.string()),
+    source: v.string(),
+    verified_at_utc: v.string(),
+  }).index("by_date_et", ["date_et"]),
 });

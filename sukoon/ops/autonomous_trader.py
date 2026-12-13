@@ -154,6 +154,7 @@ class AutonomousTrader:
                 )
                 q["quality_status"] = dq_status.value
                 q["quality_reasons"] = dq_reasons
+                q.setdefault("source_adapter", "alpaca_market_data")
                 if dq_status == DataQualityStatus.VALIDATED:
                     quotes[sym] = q
                     self._price_state[sym] = q["mid"]
@@ -182,6 +183,7 @@ class AutonomousTrader:
                                     "timestamp_epoch": t_epoch,
                                     "feed": "finnhub_last_only",
                                     "provider": "finnhub",
+                                    "source_adapter": "finnhub_quote_api",
                                     "quality_status": DataQualityStatus.VALIDATED.value,
                                 }
                                 quotes[sym] = q
@@ -591,18 +593,7 @@ class AutonomousTrader:
                 spread_pct = (q["ask"] - q["bid"]) / q["mid"] if q["mid"] > 0 else 1.0
 
                 def _atomic_auto_guard_and_submit(_ctx=None):
-                    trusted_marks = {
-                        s.upper(): {
-                            "price": q_item["mid"],
-                            "quoted_at_utc": (
-                                q_item.get("timestamp_utc")
-                                or datetime.fromtimestamp(float(q_item["timestamp_epoch"]), tz=timezone.utc).isoformat()
-                            ),
-                            "feed": str(q_item.get("feed") or "").strip().lower(),
-                        }
-                        for s, q_item in quotes.items()
-                        if float(q_item.get("timestamp_epoch", 0.0)) > 0 and float(q_item.get("mid", 0.0)) > 0
-                    }
+                    trusted_marks = self.portfolio.build_trusted_marks_from_quotes(quotes)
                     risk_metrics = self.portfolio.get_risk_metrics(
                         {s: q_item["mid"] for s, q_item in quotes.items()},
                         trusted_marks=trusted_marks,

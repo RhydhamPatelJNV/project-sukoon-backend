@@ -1039,6 +1039,30 @@ export const getPortfolioSnapshot = internalQuery({
   },
 });
 
+const TRUSTED_MARK_FEEDS_CONVEX = new Set([
+  "iex",
+  "sip",
+  "alpaca_iex",
+  "alpaca_sip",
+  "finnhub",
+  "finnhub_last_only",
+]);
+const TRUSTED_MARK_ADAPTERS_CONVEX = new Set([
+  "alpaca_market_data",
+  "finnhub_quote_api",
+]);
+
+function validateMarkSource(m: { symbol: string; feed: string; source_adapter: string }): void {
+  const feed = (m.feed ?? "").trim().toLowerCase();
+  if (!feed || !TRUSTED_MARK_FEEDS_CONVEX.has(feed)) {
+    throw new Error(`UNTRUSTED_MARK_FEED: symbol=${m.symbol} feed=${m.feed}`);
+  }
+  const adapter = (m.source_adapter ?? "").trim().toLowerCase();
+  if (!adapter || !TRUSTED_MARK_ADAPTERS_CONVEX.has(adapter)) {
+    throw new Error(`UNTRUSTED_MARK_SOURCE_ADAPTER: symbol=${m.symbol} source_adapter=${m.source_adapter}`);
+  }
+}
+
 export const updatePeakEquityFromMarkToMarket = internalMutation({
   args: {
     marks: v.array(
@@ -1046,6 +1070,8 @@ export const updatePeakEquityFromMarkToMarket = internalMutation({
         symbol: v.string(),
         price: v.string(),
         quoted_at_utc: v.string(),
+        feed: v.string(),
+        source_adapter: v.string(),
       })
     ),
     evaluated_at_utc: v.string(),
@@ -1079,6 +1105,7 @@ export const updatePeakEquityFromMarkToMarket = internalMutation({
       if (markMap.has(sym)) {
         throw new Error(`DUPLICATE_MARK_SYMBOL: ${sym}`);
       }
+      validateMarkSource({ symbol: sym, feed: m.feed, source_adapter: m.source_adapter });
       const quotedMs = Date.parse(m.quoted_at_utc);
       if (!Number.isFinite(quotedMs) || evalMs - quotedMs > maxAgeMs || quotedMs - evalMs > 5_000) {
         throw new Error(`STALE_OR_FUTURE_MARK: symbol=${sym} quoted_at_utc=${m.quoted_at_utc}`);
@@ -1238,6 +1265,80 @@ export const listBrokerOrphanReconciliations = internalQuery({
   },
 });
 
+export const listBrokerOrphanReconciliationsPage = internalQuery({
+  args: {
+    cursor: v.optional(v.union(v.string(), v.null())),
+    num_items: v.optional(v.number()),
+    broker_order_id: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    const requested = args.num_items ?? 100;
+    const numItems = Math.max(1, Math.min(200, Math.trunc(requested)));
+    const q = args.broker_order_id
+      ? ctx.db
+          .query("broker_orphan_reconciliations")
+          .withIndex("by_broker_order_id", (qb) => qb.eq("broker_order_id", args.broker_order_id!))
+          .order("asc")
+      : ctx.db.query("broker_orphan_reconciliations").order("asc");
+    const page = await q.paginate({ numItems, cursor: args.cursor ?? null });
+    return {
+      items: page.page,
+      is_done: page.isDone,
+      continue_cursor: page.isDone ? null : page.continueCursor,
+    };
+  },
+});
+
+export const syncTradingCalendarSessions = internalMutation({
+  args: {
+    sessions: v.array(
+      v.object({
+        date_et: v.string(),
+        is_open: v.boolean(),
+        open_et: v.optional(v.string()),
+        close_et: v.optional(v.string()),
+        source: v.string(),
+        verified_at_utc: v.string(),
+      })
+    ),
+  },
+  handler: async (ctx, args) => {
+    const allowedSources = new Set(["alpaca_v2_calendar", "us_market_calendar_authoritative"]);
+    let upserted = 0;
+    for (const s of args.sessions) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(s.date_et)) {
+        throw new Error(`INVALID_CALENDAR_DATE_ET: ${s.date_et}`);
+      }
+      if (!allowedSources.has(s.source)) {
+        throw new Error(`UNTRUSTED_CALENDAR_SOURCE: ${s.source}`);
+      }
+      const vMs = Date.parse(s.verified_at_utc);
+      if (!Number.isFinite(vMs)) {
+        throw new Error(`INVALID_CALENDAR_VERIFIED_AT: ${s.verified_at_utc}`);
+      }
+      const existing = await ctx.db
+        .query("trading_calendar_sessions")
+        .withIndex("by_date_et", (q) => q.eq("date_et", s.date_et))
+        .first();
+      const doc = {
+        date_et: s.date_et,
+        is_open: s.is_open,
+        open_et: s.open_et,
+        close_et: s.close_et,
+        source: s.source,
+        verified_at_utc: s.verified_at_utc,
+      };
+      if (existing) {
+        await ctx.db.patch(existing._id, doc);
+      } else {
+        await ctx.db.insert("trading_calendar_sessions", doc);
+      }
+      upserted += 1;
+    }
+    return { ok: true, upserted };
+  },
+});
+
 function getNewYorkDateAndMinutes(utcMs: number): { dateEt: string; weekday: string; minutesEt: number } {
   const d = new Date(utcMs);
   const parts = new Intl.DateTimeFormat("en-US", {
@@ -1261,63 +1362,10 @@ function getNewYorkDateAndMinutes(utcMs: number): { dateEt: string; weekday: str
   };
 }
 
-function isUsEquityHolidayEt(dateEt: string): boolean {
-  const [yStr, mStr, dStr] = dateEt.split("-");
-  const y = Number(yStr);
-  const m = Number(mStr);
-  const d = Number(dStr);
-  const dt = new Date(Date.UTC(y, m - 1, d));
-  const dow = dt.getUTCDay(); // 0=Sun..6=Sat
-  const nthDow = (targetMonth: number, targetDow: number, n: number): number => {
-    const firstDow = new Date(Date.UTC(y, targetMonth - 1, 1)).getUTCDay();
-    return 1 + ((targetDow - firstDow + 7) % 7) + (n - 1) * 7;
-  };
-  const lastDow = (targetMonth: number, targetDow: number): number => {
-    const lastDate = new Date(Date.UTC(y, targetMonth, 0));
-    const ldow = lastDate.getUTCDay();
-    return lastDate.getUTCDate() - ((ldow - targetDow + 7) % 7);
-  };
-  const observed = (targetMonth: number, targetDay: number): string => {
-    const base = new Date(Date.UTC(y, targetMonth - 1, targetDay));
-    const bdow = base.getUTCDay();
-    if (bdow === 6) base.setUTCDate(base.getUTCDate() - 1);
-    else if (bdow === 0) base.setUTCDate(base.getUTCDate() + 1);
-    return base.toISOString().slice(0, 10);
-  };
-  // Good Friday (2 days before Gregorian Easter)
-  const a = y % 19;
-  const b = Math.floor(y / 100);
-  const c = y % 100;
-  const dE = Math.floor(b / 4);
-  const e = b % 4;
-  const f = Math.floor((b + 8) / 25);
-  const g = Math.floor((b - f + 1) / 3);
-  const h = (19 * a + b - dE - g + 15) % 30;
-  const i = Math.floor(c / 4);
-  const k = c % 4;
-  const l = (32 + 2 * e + 2 * i - h - k) % 7;
-  const mE = Math.floor((a + 11 * h + 22 * l) / 451);
-  const eMonth = Math.floor((h + l - 7 * mE + 114) / 31);
-  const eDay = ((h + l - 7 * mE + 114) % 31) + 1;
-  const goodFriday = new Date(Date.UTC(y, eMonth - 1, eDay - 2)).toISOString().slice(0, 10);
-
-  if (dateEt === observed(1, 1) || dateEt === observed(6, 19) || dateEt === observed(7, 4) || dateEt === observed(12, 25)) {
-    return true;
-  }
-  if (dateEt === goodFriday) return true;
-  if (m === 1 && d === nthDow(1, 1, 3)) return true; // MLK
-  if (m === 2 && d === nthDow(2, 1, 3)) return true; // Presidents
-  if (m === 5 && d === lastDow(5, 1)) return true; // Memorial
-  if (m === 9 && d === nthDow(9, 1, 1)) return true; // Labor
-  if (m === 11 && d === nthDow(11, 4, 4)) return true; // Thanksgiving
-  void dow;
-  return false;
-}
-
 export async function executeResetDailyEquityBaseline(
   ctx: any,
   args: {
-    marks: Array<{ symbol: string; price: string; quoted_at_utc: string }>;
+    marks: Array<{ symbol: string; price: string; quoted_at_utc: string; feed: string; source_adapter: string }>;
     max_mark_age_seconds?: number;
     operator: string;
   },
@@ -1325,13 +1373,31 @@ export async function executeResetDailyEquityBaseline(
 ) {
     const resetUtc = new Date(resetMs).toISOString();
     const { dateEt, weekday, minutesEt } = getNewYorkDateAndMinutes(resetMs);
-    if (weekday === "Sat" || weekday === "Sun" || isUsEquityHolidayEt(dateEt)) {
+    if (weekday === "Sat" || weekday === "Sun") {
       throw new Error(`DAILY_RESET_NON_TRADING_DAY: ${dateEt} (${weekday})`);
     }
-    // Session-open window only: 09:25 to 09:45 America/New_York
-    if (minutesEt < 565 || minutesEt > 585) {
+    const calSession = await ctx.db
+      .query("trading_calendar_sessions")
+      .withIndex("by_date_et", (q: any) => q.eq("date_et", dateEt))
+      .first();
+    if (!calSession) {
+      throw new Error(`DAILY_RESET_CALENDAR_UNAVAILABLE: missing session status for ${dateEt}`);
+    }
+    const calVerifiedMs = Date.parse(calSession.verified_at_utc ?? "");
+    if (
+      !Number.isFinite(calVerifiedMs) ||
+      resetMs - calVerifiedMs > 7 * 86_400_000 ||
+      calVerifiedMs - resetMs > 5_000
+    ) {
+      throw new Error(`DAILY_RESET_CALENDAR_STALE: ${dateEt}`);
+    }
+    if (calSession.is_open !== true) {
+      throw new Error(`DAILY_RESET_NON_TRADING_DAY: ${dateEt} (${weekday}, source=${calSession.source})`);
+    }
+    // Strictly pre-open window only: 09:25:00 to 09:29:59 America/New_York (565..569 inclusive; 09:30:00 is 570 -> rejected)
+    if (minutesEt < 565 || minutesEt > 569) {
       throw new Error(
-        `DAILY_RESET_OUTSIDE_SESSION_WINDOW: et_minutes=${minutesEt} (allowed 565..585 for 09:25-09:45 ET)`
+        `DAILY_RESET_OUTSIDE_SESSION_WINDOW: et_minutes=${minutesEt} (allowed 565..569 for 09:25:00-09:29:59 ET)`
       );
     }
 
@@ -1354,20 +1420,30 @@ export async function executeResetDailyEquityBaseline(
       );
     }
 
-    // Reject if any fill or order intent already exists for today's ET trading date
-    const recentFills = await ctx.db.query("fill_events").order("desc").take(20);
-    for (const f of recentFills) {
-      const fTs = Date.parse(f.processed_at_utc ?? f.timestamp_utc ?? "");
-      if (Number.isFinite(fTs) && getNewYorkDateAndMinutes(fTs).dateEt === dateEt) {
-        throw new Error(`DAILY_RESET_REJECTED_ACTIVITY_EXISTS_TODAY: fill_uid=${f.fill_uid} date=${dateEt}`);
+    // Reject if any fill or order intent already exists for today's ET trading date (full pagination)
+    let fillCursor: string | null = null;
+    while (true) {
+      const fillPage: any = await ctx.db.query("fill_events").order("asc").paginate({ numItems: 200, cursor: fillCursor });
+      for (const f of fillPage.page) {
+        const fTs = Date.parse(f.processed_at_utc ?? f.timestamp_utc ?? "");
+        if (Number.isFinite(fTs) && getNewYorkDateAndMinutes(fTs).dateEt === dateEt) {
+          throw new Error(`DAILY_RESET_REJECTED_ACTIVITY_EXISTS_TODAY: fill_uid=${f.fill_uid} date=${dateEt}`);
+        }
       }
+      if (fillPage.isDone) break;
+      fillCursor = fillPage.continueCursor;
     }
-    const recentOrders = await ctx.db.query("order_intents").order("desc").take(20);
-    for (const o of recentOrders) {
-      const oTs = Date.parse(o.created_at_utc);
-      if (Number.isFinite(oTs) && getNewYorkDateAndMinutes(oTs).dateEt === dateEt) {
-        throw new Error(`DAILY_RESET_REJECTED_ACTIVITY_EXISTS_TODAY: order=${o.intent_id} date=${dateEt}`);
+    let ordCursor: string | null = null;
+    while (true) {
+      const ordPage: any = await ctx.db.query("order_intents").order("asc").paginate({ numItems: 200, cursor: ordCursor });
+      for (const o of ordPage.page) {
+        const oTs = Date.parse(o.created_at_utc);
+        if (Number.isFinite(oTs) && getNewYorkDateAndMinutes(oTs).dateEt === dateEt) {
+          throw new Error(`DAILY_RESET_REJECTED_ACTIVITY_EXISTS_TODAY: order=${o.intent_id} date=${dateEt}`);
+        }
       }
+      if (ordPage.isDone) break;
+      ordCursor = ordPage.continueCursor;
     }
 
     const markMap = new Map<string, bigint>();
@@ -1375,6 +1451,7 @@ export async function executeResetDailyEquityBaseline(
       const sym = m.symbol.trim().toUpperCase();
       if (!sym) throw new Error("INVALID_MARK_SYMBOL");
       if (markMap.has(sym)) throw new Error(`DUPLICATE_MARK_SYMBOL: ${sym}`);
+      validateMarkSource({ symbol: sym, feed: m.feed, source_adapter: m.source_adapter });
       const quotedMs = Date.parse(m.quoted_at_utc);
       if (!Number.isFinite(quotedMs) || resetMs - quotedMs > maxAgeMs || quotedMs - resetMs > 5_000) {
         throw new Error(`STALE_OR_FUTURE_MARK: symbol=${sym} quoted_at_utc=${m.quoted_at_utc}`);
@@ -1454,6 +1531,8 @@ export const resetDailyEquityBaseline = internalMutation({
         symbol: v.string(),
         price: v.string(),
         quoted_at_utc: v.string(),
+        feed: v.string(),
+        source_adapter: v.string(),
       })
     ),
     max_mark_age_seconds: v.optional(v.number()),

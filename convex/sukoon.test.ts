@@ -2066,24 +2066,38 @@ describe("Convex Sukoon core & governance invariants", () => {
 
     // 6b. Separate MTM mutation derives peak_equity from authoritative cash + open positions + fresh marks
     const mtmRes = await t.mutation(internal.sukoon.updatePeakEquityFromMarkToMarket, {
-      marks: [{ symbol: "AAPL", price: "112", quoted_at_utc: "2026-01-02T00:01:30Z" }],
+      marks: [{ symbol: "AAPL", price: "112", quoted_at_utc: "2026-01-02T00:01:30Z", feed: "iex", source_adapter: "alpaca_market_data" }],
       evaluated_at_utc: "2026-01-02T00:02:00Z",
       max_mark_age_seconds: 300,
     });
     expect(mtmRes.derived_equity).toBe("10035.5");
     expect(mtmRes.peak_equity).toBe("10035.5");
 
-    // Stale mark, >300s max age, and duplicate symbol rejected
+    // Forged feed / untrusted source_adapter, stale mark, >300s max age, and duplicate symbol rejected
     await expect(
       t.mutation(internal.sukoon.updatePeakEquityFromMarkToMarket, {
-        marks: [{ symbol: "AAPL", price: "120", quoted_at_utc: "2026-01-01T00:00:00Z" }],
+        marks: [{ symbol: "AAPL", price: "120", quoted_at_utc: "2026-01-02T00:01:30Z", feed: "forged_feed", source_adapter: "alpaca_market_data" }],
+        evaluated_at_utc: "2026-01-02T00:02:00Z",
+        max_mark_age_seconds: 300,
+      })
+    ).rejects.toThrow(/UNTRUSTED_MARK_FEED/);
+    await expect(
+      t.mutation(internal.sukoon.updatePeakEquityFromMarkToMarket, {
+        marks: [{ symbol: "AAPL", price: "120", quoted_at_utc: "2026-01-02T00:01:30Z", feed: "iex", source_adapter: "ui_request_body" }],
+        evaluated_at_utc: "2026-01-02T00:02:00Z",
+        max_mark_age_seconds: 300,
+      })
+    ).rejects.toThrow(/UNTRUSTED_MARK_SOURCE_ADAPTER/);
+    await expect(
+      t.mutation(internal.sukoon.updatePeakEquityFromMarkToMarket, {
+        marks: [{ symbol: "AAPL", price: "120", quoted_at_utc: "2026-01-01T00:00:00Z", feed: "iex", source_adapter: "alpaca_market_data" }],
         evaluated_at_utc: "2026-01-02T00:02:00Z",
         max_mark_age_seconds: 300,
       })
     ).rejects.toThrow(/STALE_OR_FUTURE_MARK/);
     await expect(
       t.mutation(internal.sukoon.updatePeakEquityFromMarkToMarket, {
-        marks: [{ symbol: "AAPL", price: "120", quoted_at_utc: "2026-01-02T00:01:00Z" }],
+        marks: [{ symbol: "AAPL", price: "120", quoted_at_utc: "2026-01-02T00:01:00Z", feed: "iex", source_adapter: "alpaca_market_data" }],
         evaluated_at_utc: "2026-01-02T00:02:00Z",
         max_mark_age_seconds: 301,
       })
@@ -2091,39 +2105,67 @@ describe("Convex Sukoon core & governance invariants", () => {
     await expect(
       t.mutation(internal.sukoon.updatePeakEquityFromMarkToMarket, {
         marks: [
-          { symbol: "AAPL", price: "112", quoted_at_utc: "2026-01-02T00:01:30Z" },
-          { symbol: "aapl", price: "113", quoted_at_utc: "2026-01-02T00:01:30Z" },
+          { symbol: "AAPL", price: "112", quoted_at_utc: "2026-01-02T00:01:30Z", feed: "iex", source_adapter: "alpaca_market_data" },
+          { symbol: "aapl", price: "113", quoted_at_utc: "2026-01-02T00:01:30Z", feed: "iex", source_adapter: "alpaca_market_data" },
         ],
         evaluated_at_utc: "2026-01-02T00:02:00Z",
         max_mark_age_seconds: 300,
       })
     ).rejects.toThrow(/DUPLICATE_MARK_SYMBOL/);
 
-    // 7. Authoritative daily reset: server-derived time/date/equity, session-open window, holiday/weekend, DST, audit
-    // Weekend (Saturday 2026-01-03 09:30 EST) rejected
+    // 7. Authoritative daily reset: server-verified calendar sessions, strictly pre-open 09:25:00-09:29:59 ET, DST, audit
+    // Missing calendar entry fails closed
     await expect(
       t.run((ctx) =>
-        executeResetDailyEquityBaseline(ctx, { marks: [], operator: "cron" }, Date.parse("2026-01-03T14:30:00Z"))
+        executeResetDailyEquityBaseline(ctx, { marks: [], operator: "cron" }, Date.parse("2026-01-05T14:29:00Z"))
+      )
+    ).rejects.toThrow(/DAILY_RESET_CALENDAR_UNAVAILABLE/);
+
+    // Sync authoritative calendar sessions (including closed holiday, exceptional closure, stale entry, and open days)
+    await t.mutation(internal.sukoon.syncTradingCalendarSessions, {
+      sessions: [
+        { date_et: "2026-01-01", is_open: false, source: "alpaca_v2_calendar", verified_at_utc: "2026-01-01T12:00:00Z" },
+        { date_et: "2026-01-02", is_open: false, source: "alpaca_v2_calendar", verified_at_utc: "2026-01-02T12:00:00Z" }, // exceptional closure
+        { date_et: "2026-01-05", is_open: true, open_et: "09:30", close_et: "16:00", source: "alpaca_v2_calendar", verified_at_utc: "2026-01-05T12:00:00Z" },
+        { date_et: "2026-01-06", is_open: true, open_et: "09:30", close_et: "16:00", source: "alpaca_v2_calendar", verified_at_utc: "2025-12-20T12:00:00Z" }, // stale (>7d)
+        { date_et: "2026-03-09", is_open: true, open_et: "09:30", close_et: "16:00", source: "alpaca_v2_calendar", verified_at_utc: "2026-03-09T12:00:00Z" },
+      ],
+    });
+
+    // Weekend (Saturday 2026-01-03 09:28 EST), holiday (2026-01-01), and exceptional closure (2026-01-02) rejected
+    await expect(
+      t.run((ctx) =>
+        executeResetDailyEquityBaseline(ctx, { marks: [], operator: "cron" }, Date.parse("2026-01-03T14:28:00Z"))
+      )
+    ).rejects.toThrow(/DAILY_RESET_NON_TRADING_DAY/);
+    await expect(
+      t.run((ctx) =>
+        executeResetDailyEquityBaseline(ctx, { marks: [], operator: "cron" }, Date.parse("2026-01-01T14:28:00Z"))
+      )
+    ).rejects.toThrow(/DAILY_RESET_NON_TRADING_DAY/);
+    await expect(
+      t.run((ctx) =>
+        executeResetDailyEquityBaseline(ctx, { marks: [], operator: "cron" }, Date.parse("2026-01-02T14:28:00Z"))
       )
     ).rejects.toThrow(/DAILY_RESET_NON_TRADING_DAY/);
 
-    // Holiday (Thursday 2026-01-01 09:30 EST, New Year's Day) rejected
+    // Stale calendar verification rejected
     await expect(
       t.run((ctx) =>
-        executeResetDailyEquityBaseline(ctx, { marks: [], operator: "cron" }, Date.parse("2026-01-01T14:30:00Z"))
+        executeResetDailyEquityBaseline(ctx, { marks: [], operator: "cron" }, Date.parse("2026-01-06T14:28:00Z"))
       )
-    ).rejects.toThrow(/DAILY_RESET_NON_TRADING_DAY/);
+    ).rejects.toThrow(/DAILY_RESET_CALENDAR_STALE/);
 
-    // Outside session-open window on valid trading day (Monday 2026-01-05 09:24 EST / 09:46 EST / 12:00 EST) rejected
-    for (const iso of ["2026-01-05T14:24:00Z", "2026-01-05T14:46:00Z", "2026-01-05T17:00:00Z"]) {
+    // Outside pre-open window: 09:24:59 EST and 09:30:00 EST (post-open) and 12:00 EST rejected
+    for (const iso of ["2026-01-05T14:24:59Z", "2026-01-05T14:30:00Z", "2026-01-05T17:00:00Z"]) {
       await expect(
         t.run((ctx) => executeResetDailyEquityBaseline(ctx, { marks: [], operator: "cron" }, Date.parse(iso)))
       ).rejects.toThrow(/DAILY_RESET_OUTSIDE_SESSION_WINDOW/);
     }
 
-    // Valid session-open window (Monday 2026-01-05 09:30 EST = 14:30 UTC) succeeds & records audit
+    // Valid pre-open boundary (Monday 2026-01-05 09:29:59 EST = 14:29:59 UTC) succeeds & records audit
     const rst = await t.run((ctx) =>
-      executeResetDailyEquityBaseline(ctx, { marks: [], operator: "cron" }, Date.parse("2026-01-05T14:30:00Z"))
+      executeResetDailyEquityBaseline(ctx, { marks: [], operator: "cron" }, Date.parse("2026-01-05T14:29:59Z"))
     );
     expect(rst.trading_date_et).toBe("2026-01-05");
     expect(rst.start_of_day_equity).toBe("10035.5");
@@ -2132,13 +2174,13 @@ describe("Convex Sukoon core & governance invariants", () => {
     // Duplicate same-day reset rejected
     await expect(
       t.run((ctx) =>
-        executeResetDailyEquityBaseline(ctx, { marks: [], operator: "cron" }, Date.parse("2026-01-05T14:35:00Z"))
+        executeResetDailyEquityBaseline(ctx, { marks: [], operator: "cron" }, Date.parse("2026-01-05T14:29:59Z"))
       )
     ).rejects.toThrow(/DAILY_RESET_ALREADY_APPLIED_OR_BACKWARD/);
 
-    // DST spring-forward boundary (Monday 2026-03-09 09:30 EDT = 13:30 UTC) succeeds
+    // DST spring-forward pre-open boundary (Monday 2026-03-09 09:29:59 EDT = 13:29:59 UTC) succeeds
     const rstDst = await t.run((ctx) =>
-      executeResetDailyEquityBaseline(ctx, { marks: [], operator: "cron" }, Date.parse("2026-03-09T13:30:00Z"))
+      executeResetDailyEquityBaseline(ctx, { marks: [], operator: "cron" }, Date.parse("2026-03-09T13:29:59Z"))
     );
     expect(rstDst.trading_date_et).toBe("2026-03-09");
     expect(rstDst.start_of_day_equity).toBe("10035.5");
@@ -2221,5 +2263,36 @@ describe("Convex Sukoon core & governance invariants", () => {
       broker_order_id: "c275680c-b70a-4077-bf06-92cad3164d65",
     });
     expect(orpList).toHaveLength(1);
+
+    // 9. Paginated orphan list covers >100 rows cleanly
+    for (let i = 0; i < 110; i++) {
+      await t.mutation(internal.sukoon.recordBrokerOrphanReconciliation, {
+        reconciliation_id: `orphan-bulk-${i}`,
+        broker_order_id: `ord-bulk-${i}`,
+        symbol: "AAPL",
+        side: "BUY",
+        requested_qty: "1",
+        filled_qty: "0",
+        broker_status: i === 105 ? "NEW" : "CANCELED",
+        account_id: "paper-acct-1",
+        source_response_hash: `h-${i}`,
+        resolution_status: i === 105 ? "ACTIVE_OPEN_BLOCKED" : "TERMINAL_ZERO_FILL_RESOLVED",
+        operator: "AUTHENTICATED_OPERATOR",
+        reconciled_at_utc: `2026-01-04T00:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}Z`,
+      });
+    }
+    const allItems: any[] = [];
+    let pCursor: string | null = null;
+    while (true) {
+      const p: any = await t.query(internal.sukoon.listBrokerOrphanReconciliationsPage, {
+        cursor: pCursor,
+        num_items: 50,
+      });
+      allItems.push(...p.items);
+      if (p.is_done) break;
+      pCursor = p.continue_cursor;
+    }
+    expect(allItems.length).toBe(111);
+    expect(allItems.some((r) => r.broker_order_id === "ord-bulk-105" && r.resolution_status === "ACTIVE_OPEN_BLOCKED")).toBe(true);
   });
 });

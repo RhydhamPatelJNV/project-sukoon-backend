@@ -821,25 +821,9 @@ def submit_paper_order(req: PaperOrderRequest, _auth: str = Depends(require_oper
     def _atomic_guard_and_dispatch(_ctx):
         mark_p = (market_bid + market_ask) / 2.0
         feed_src = str((q or {}).get("feed") or "").strip().lower()
-        t_marks: Optional[Dict[str, Dict[str, Any]]] = None
-        if live_quotes:
-            t_marks = {}
-            for s_k, q_item in live_quotes.items():
-                s_u = str(s_k).upper()
-                q_bid = float(q_item.get("bid", 0.0) or 0.0)
-                q_ask = float(q_item.get("ask", 0.0) or 0.0)
-                q_mid = float(q_item.get("mid", 0.0) or 0.0)
-                if q_mid <= 0 and q_bid > 0 and q_ask > 0:
-                    q_mid = (q_bid + q_ask) / 2.0
-                q_ts_item = q_item.get("timestamp_utc")
-                if not q_ts_item and float(q_item.get("timestamp_epoch", 0.0) or 0.0) > 0:
-                    q_ts_item = datetime.fromtimestamp(float(q_item["timestamp_epoch"]), tz=timezone.utc).isoformat()
-                q_feed = str(q_item.get("feed") or "").strip().lower()
-                t_marks[s_u] = {
-                    "price": q_mid,
-                    "quoted_at_utc": q_ts_item,
-                    "feed": q_feed,
-                }
+        t_marks: Optional[Dict[str, Dict[str, Any]]] = (
+            paper_portfolio.build_trusted_marks_from_quotes(live_quotes) if live_quotes else None
+        )
         require_marks = getattr(paper_portfolio, "execution_mode", "") == "BROKER_CONNECTED_PAPER"
         risk_metrics = paper_portfolio.get_risk_metrics(
             {sym_upper: mark_p},

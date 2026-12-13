@@ -14,8 +14,8 @@ import math
 import os
 from dataclasses import asdict
 from datetime import datetime, timezone
-from decimal import Decimal
-from typing import Deque, Dict, List, Optional, Tuple
+from decimal import Decimal, InvalidOperation
+from typing import Deque, Dict, List, Optional, Tuple, Union
 
 from sukoon.data.symbols import SymbolMaster
 from sukoon.guardian.kill_switch import KillSwitchController
@@ -99,8 +99,8 @@ class SukoonGuardianEngine:
         current_position_qty: float,
         latest_quote_age_seconds: float,
         is_reconciled: bool,
-        intraday_loss_pct: float,
-        trailing_drawdown_pct: float,
+        intraday_loss_pct: Union[float, int, Decimal, str],
+        trailing_drawdown_pct: Union[float, int, Decimal, str],
         active_feed: str = "unknown",
         quote_spread_pct: Optional[float] = None,
         is_paused: bool = False,
@@ -127,6 +127,18 @@ class SukoonGuardianEngine:
         if not checks["valid_order_params"]:
             veto_reasons.append("VETO: Invalid order quantity or non-positive/non-finite limit price.")
 
+        def _to_exact_decimal(val: Union[float, int, Decimal, str]) -> Optional[Decimal]:
+            if isinstance(val, bool):
+                return None
+            try:
+                d = val if isinstance(val, Decimal) else Decimal(str(val))
+            except (InvalidOperation, ValueError, TypeError):
+                return None
+            return d if d.is_finite() else None
+
+        intraday_loss_dec = _to_exact_decimal(intraday_loss_pct)
+        trailing_dd_dec = _to_exact_decimal(trailing_drawdown_pct)
+
         mark_valid = current_mark_price is None or (math.isfinite(float(current_mark_price)) and float(current_mark_price) > 0.0)
         spread_valid = quote_spread_pct is None or (math.isfinite(float(quote_spread_pct)) and float(quote_spread_pct) >= 0.0)
         risk_inputs_finite = (
@@ -134,8 +146,8 @@ class SukoonGuardianEngine:
             and math.isfinite(float(portfolio_equity))
             and math.isfinite(float(current_position_qty))
             and math.isfinite(float(latest_quote_age_seconds))
-            and math.isfinite(float(intraday_loss_pct))
-            and math.isfinite(float(trailing_drawdown_pct))
+            and intraday_loss_dec is not None
+            and trailing_dd_dec is not None
             and math.isfinite(float(pending_buy_qty))
             and math.isfinite(float(pending_buy_notional))
             and math.isfinite(float(slippage_buffer_pct))
@@ -150,8 +162,10 @@ class SukoonGuardianEngine:
             and float(latest_quote_age_seconds) >= 0.0
             and float(pending_buy_qty) >= 0.0
             and float(pending_buy_notional) >= 0.0
-            and float(intraday_loss_pct) >= 0.0
-            and float(trailing_drawdown_pct) >= 0.0
+            and intraday_loss_dec is not None
+            and intraday_loss_dec >= Decimal("0")
+            and trailing_dd_dec is not None
+            and trailing_dd_dec >= Decimal("0")
             and float(slippage_buffer_pct) >= 0.0
         )
         if not checks["valid_account_inputs"]:
@@ -168,22 +182,24 @@ class SukoonGuardianEngine:
             veto_reasons.append("VETO: Unreconciled broker state detected. Safe mode active.")
 
         # Interlock 3: Drawdown Floor & Daily Loss Limit (exact unrounded Decimal comparison)
-        trailing_ok = math.isfinite(trailing_drawdown_pct) and (
-            Decimal(str(trailing_drawdown_pct)) < Decimal(str(self.policy.max_drawdown_pct))
+        trailing_ok = trailing_dd_dec is not None and (
+            trailing_dd_dec < Decimal(str(self.policy.max_drawdown_pct))
         )
         checks["trailing_drawdown_ok"] = trailing_ok
         if not checks["trailing_drawdown_ok"]:
+            dd_disp = f"{float(trailing_dd_dec):.2%}" if trailing_dd_dec is not None else "INVALID"
             self.kill_switch.engage(
-                f"Trailing drawdown {trailing_drawdown_pct:.2%} breached {self.policy.max_drawdown_pct:.2%}"
+                f"Trailing drawdown {dd_disp} breached {self.policy.max_drawdown_pct:.2%}"
             )
-            veto_reasons.append(f"VETO: Max drawdown limit breached ({trailing_drawdown_pct:.2%}).")
+            veto_reasons.append(f"VETO: Max drawdown limit breached ({dd_disp}).")
 
-        daily_ok = math.isfinite(intraday_loss_pct) and (
-            Decimal(str(intraday_loss_pct)) < Decimal(str(self.policy.daily_loss_limit_pct))
+        daily_ok = intraday_loss_dec is not None and (
+            intraday_loss_dec < Decimal(str(self.policy.daily_loss_limit_pct))
         )
         checks["daily_loss_ok"] = daily_ok
         if not checks["daily_loss_ok"]:
-            veto_reasons.append(f"VETO: Daily loss limit breached ({intraday_loss_pct:.2%}). Trading halted for day.")
+            loss_disp = f"{float(intraday_loss_dec):.2%}" if intraday_loss_dec is not None else "INVALID"
+            veto_reasons.append(f"VETO: Daily loss limit breached ({loss_disp}). Trading halted for day.")
 
         # Compute conservative worst-case notional for BUY orders
         if order.order_type == OrderType.LIMIT and order.limit_price is not None and math.isfinite(float(order.limit_price)) and float(order.limit_price) > 0.0:
