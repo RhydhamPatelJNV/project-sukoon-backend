@@ -190,16 +190,19 @@ async def on_startup() -> None:
     if recovery_res.final_state != "EXECUTION_ENABLED":
         print(f"[StartupRecovery] Execution remains DISABLED at {recovery_res.stage_reached}: {recovery_res.errors}")
 
+    import asyncio
+    autonomous_trader.bind_event_loop(asyncio.get_running_loop())
     mon_state = autonomous_trader.restore_monitor_state()
     if mon_state.get("state") == "RUNNING":
         autonomous_trader.start_background_task()
 
 @app.on_event("shutdown")
 async def on_shutdown() -> None:
-    """Gracefully halts the autonomous trader task, Telegram retry worker, and persists critical state."""
-    if autonomous_trader._task:
-        autonomous_trader._task.cancel()
-        autonomous_trader._task = None
+    """Gracefully halts the autonomous trader task without overwriting persisted monitor preference."""
+    task = autonomous_trader._task
+    autonomous_trader._task = None
+    if task is not None and not task.done():
+        task.cancel()
     if hasattr(telegram_dispatcher, "stop_retry_worker"):
         telegram_dispatcher.stop_retry_worker()
     paper_portfolio._save_to_disk()
@@ -1032,22 +1035,35 @@ def get_autonomous_status(_auth: str = Depends(require_operator_auth)) -> Dict[s
     return autonomous_trader.get_status()
 
 @app.post("/api/v1/autonomous/toggle")
-def toggle_autonomous(_auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
-    """Toggles and durably persists the autonomous monitor RUNNING/PAUSED state."""
+async def toggle_autonomous(_auth: str = Depends(require_operator_auth)) -> Dict[str, Any]:
+    """Toggles and durably persists the autonomous monitor RUNNING/PAUSED state on FastAPI's event loop."""
+    import asyncio
+    autonomous_trader.bind_event_loop(asyncio.get_running_loop())
     target = "PAUSED" if autonomous_trader.is_running else "RUNNING"
     persisted = autonomous_trader.set_monitor_state(
         target_state=target,
         operator=_auth,
         reason=f"Operator toggled autonomous monitor to {target}",
     )
+    if target == "RUNNING" and not persisted.get("actual_loop_health", {}).get("task_alive"):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "message": "Failed to start autonomous monitor background task.",
+                "start_failure_reason": persisted.get("actual_loop_health", {}).get("start_failure_reason"),
+                "monitor": persisted,
+            },
+        )
     return {"status": "SUCCESS", **persisted}
 
 @app.post("/api/v1/autonomous/pause")
-def pause_autonomous(
+async def pause_autonomous(
     payload: Optional[Dict[str, Any]] = None,
     _auth: str = Depends(require_operator_auth),
 ) -> Dict[str, Any]:
-    """Durably pauses the autonomous monitor loop."""
+    """Durably pauses the autonomous monitor loop on FastAPI's event loop."""
+    import asyncio
+    autonomous_trader.bind_event_loop(asyncio.get_running_loop())
     reason = str((payload or {}).get("reason") or "Operator paused autonomous monitor")
     persisted = autonomous_trader.set_monitor_state(
         target_state="PAUSED",
@@ -1057,17 +1073,28 @@ def pause_autonomous(
     return {"status": "SUCCESS", **persisted}
 
 @app.post("/api/v1/autonomous/resume")
-def resume_autonomous(
+async def resume_autonomous(
     payload: Optional[Dict[str, Any]] = None,
     _auth: str = Depends(require_operator_auth),
 ) -> Dict[str, Any]:
-    """Durably resumes the autonomous monitor loop (note: order execution still requires all readiness gates)."""
+    """Durably resumes the autonomous monitor loop on FastAPI's event loop."""
+    import asyncio
+    autonomous_trader.bind_event_loop(asyncio.get_running_loop())
     reason = str((payload or {}).get("reason") or "Operator resumed autonomous monitor")
     persisted = autonomous_trader.set_monitor_state(
         target_state="RUNNING",
         operator=_auth,
         reason=reason,
     )
+    if not persisted.get("actual_loop_health", {}).get("task_alive"):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "message": "Failed to start autonomous monitor background task.",
+                "start_failure_reason": persisted.get("actual_loop_health", {}).get("start_failure_reason"),
+                "monitor": persisted,
+            },
+        )
     return {"status": "SUCCESS", **persisted}
 
 @app.get("/api/v1/autonomous/diagnostics")

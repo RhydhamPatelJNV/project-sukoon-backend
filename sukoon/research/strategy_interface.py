@@ -80,7 +80,7 @@ class StrategySignal:
 
 
 def compute_rsi_series(closes: List[float], period: int = 14) -> List[float]:
-    """Canonical Wilder's smoothed RSI series (100% parity between backtest and live execution)."""
+    """Canonical Wilder's smoothed RSI series (full precision; 100% parity between backtest and live)."""
     rsis = [50.0] * len(closes)
     if period < 2 or len(closes) < period + 1:
         return rsis
@@ -92,14 +92,24 @@ def compute_rsi_series(closes: List[float], period: int = 14) -> List[float]:
         losses.append(abs(diff) if diff < 0 else 0.0)
     avg_g = sum(gains) / period
     avg_l = sum(losses) / period
-    rsis[period] = 100.0 if avg_l == 0 else round(100.0 - (100.0 / (1.0 + (avg_g / avg_l))), 2)
+
+    def _rsi_from_avgs(ag: float, al: float) -> float:
+        if ag == 0.0 and al == 0.0:
+            return 50.0
+        if al == 0.0:
+            return 100.0
+        if ag == 0.0:
+            return 0.0
+        return 100.0 - (100.0 / (1.0 + (ag / al)))
+
+    rsis[period] = _rsi_from_avgs(avg_g, avg_l)
     for idx in range(period + 1, len(closes)):
         diff = closes[idx] - closes[idx - 1]
         g = diff if diff > 0 else 0.0
         l = abs(diff) if diff < 0 else 0.0
         avg_g = ((avg_g * (period - 1)) + g) / period
         avg_l = ((avg_l * (period - 1)) + l) / period
-        rsis[idx] = 100.0 if avg_l == 0 else round(100.0 - (100.0 / (1.0 + (avg_g / avg_l))), 2)
+        rsis[idx] = _rsi_from_avgs(avg_g, avg_l)
     return rsis
 
 
@@ -109,10 +119,10 @@ def compute_atr_series(
     closes: List[float],
     period: int = 14,
 ) -> List[float]:
-    """Canonical True Range & Wilder's smoothed ATR series."""
+    """Canonical True Range & Wilder's smoothed ATR series (0.0 where insufficient history)."""
     n = len(closes)
     atrs = [0.0] * n
-    if n == 0 or len(highs) != n or len(lows) != n:
+    if period < 1 or n == 0 or len(highs) != n or len(lows) != n or n <= period:
         return atrs
     trs = [highs[0] - lows[0]]
     for i in range(1, n):
@@ -122,8 +132,6 @@ def compute_atr_series(
             abs(lows[i] - closes[i - 1]),
         )
         trs.append(tr)
-    if n <= period:
-        return trs
     atr = sum(trs[1 : period + 1]) / period
     atrs[period] = atr
     for i in range(period + 1, n):
@@ -191,26 +199,29 @@ class StrategyContract:
             if buy_signal:
                 reason = f"Mean Reversion Oversold (RSI={rsi:.1f} < {rsi_oversold:.1f})"
         elif fam == "VOLATILITY_BREAKOUT":
-            if idx >= 1 and len(highs) > idx and len(lows) > idx:
+            if idx >= atr_period + 1 and len(highs) > idx and len(lows) > idx and len(closes) > idx:
                 atrs = compute_atr_series(highs[: idx + 1], lows[: idx + 1], closes[: idx + 1], period=atr_period)
-                prev_atr = atrs[idx - 1] if idx - 1 < len(atrs) and atrs[idx - 1] > 0 else (
-                    sum(highs[k] - lows[k] for k in range(max(0, idx - atr_period), idx)) / max(1, min(idx, atr_period))
-                )
-                curr_tr = max(
-                    highs[idx] - lows[idx],
-                    abs(highs[idx] - closes[idx - 1]),
-                    abs(lows[idx] - closes[idx - 1]),
-                )
-                tr_ok = prev_atr > 0 and curr_tr > (expansion_mult * prev_atr)
-                high_ok = closes[idx] > highs[idx - 1]
-                buy_signal = tr_ok and high_ok
-                diag["inputs"].update({"curr_tr": curr_tr, "prev_atr": prev_atr, "prev_high": highs[idx - 1]})
-                diag["thresholds"] = {"atr_period": atr_period, "expansion_mult": expansion_mult}
-                diag["conditions"] = {"tr_expansion_ok": tr_ok, "close_gt_prev_high": high_ok}
-                if buy_signal:
-                    reason = f"Volatility Breakout (TR {curr_tr:.2f} > {expansion_mult}x ATR {prev_atr:.2f})"
+                prev_atr = atrs[idx - 1]
+                if prev_atr <= 0.0:
+                    reason = "INSUFFICIENT_ATR_HISTORY"
+                    diag["conditions"] = {"sufficient_atr_history": False}
+                else:
+                    curr_tr = max(
+                        highs[idx] - lows[idx],
+                        abs(highs[idx] - closes[idx - 1]),
+                        abs(lows[idx] - closes[idx - 1]),
+                    )
+                    tr_ok = curr_tr > (expansion_mult * prev_atr)
+                    high_ok = closes[idx] > highs[idx - 1]
+                    buy_signal = tr_ok and high_ok
+                    diag["inputs"].update({"curr_tr": curr_tr, "prev_atr": prev_atr, "prev_high": highs[idx - 1]})
+                    diag["thresholds"] = {"atr_period": atr_period, "expansion_mult": expansion_mult}
+                    diag["conditions"] = {"sufficient_atr_history": True, "tr_expansion_ok": tr_ok, "close_gt_prev_high": high_ok}
+                    if buy_signal:
+                        reason = f"Volatility Breakout (TR {curr_tr:.2f} > {expansion_mult}x ATR {prev_atr:.2f})"
             else:
-                diag["conditions"] = {"sufficient_history_for_atr": False}
+                reason = "INSUFFICIENT_ATR_HISTORY"
+                diag["conditions"] = {"sufficient_atr_history": False}
         elif fam == "REGIME_ALPHA":
             close_gt_slow = closes[idx] > slow_ema
             ema_ok = fast_ema > slow_ema
@@ -307,8 +318,15 @@ class StrategyContract:
         confidence_ratio = max(0.3, min(1.0, float(confidence_score) / 100.0))
         target_notional = base_notional * confidence_ratio
         if allow_fractional:
-            return round(target_notional / price, 6)
-        return int(target_notional / price)
+            from decimal import Decimal, ROUND_DOWN
+            step = Decimal("0.000001")
+            cap_dec = Decimal(str(target_notional))
+            px_dec = Decimal(str(price))
+            qty_dec = (cap_dec / px_dec).quantize(step, rounding=ROUND_DOWN)
+            while qty_dec > Decimal("0") and (qty_dec * px_dec) > cap_dec:
+                qty_dec = max(Decimal("0"), qty_dec - step)
+            return float(qty_dec)
+        return int(target_notional // price)
 
     @staticmethod
     def compute_portfolio_aware_quantity_with_diagnostics(
@@ -351,10 +369,18 @@ class StrategyContract:
         if notional_cap <= 0:
             qty = 0
         elif allow_fractional:
-            raw_qty = round(notional_cap / price, 6)
-            qty = raw_qty if raw_qty >= 0.0001 else 0
+            from decimal import Decimal, ROUND_DOWN
+            step = Decimal("0.000001")
+            cap_dec = Decimal(str(notional_cap))
+            px_dec = Decimal(str(price))
+            qty_dec = (cap_dec / px_dec).quantize(step, rounding=ROUND_DOWN)
+            while qty_dec > Decimal("0") and (qty_dec * px_dec) > cap_dec:
+                qty_dec = max(Decimal("0"), qty_dec - step)
+            qty = float(qty_dec) if qty_dec >= Decimal("0.0001") else 0
         else:
             qty = int(notional_cap // price)
+            while qty > 0 and (qty * price) > notional_cap:
+                qty -= 1
         diag: Dict[str, Any] = {
             "share_mode": share_mode,
             "min_quantity_needed": min_qty,

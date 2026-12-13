@@ -2348,28 +2348,43 @@ describe("Convex Sukoon core & governance invariants", () => {
     });
     expect(monPaused.state).toBe("PAUSED");
     expect(monPaused.revision).toBe(2);
+    // Idempotent PAUSED -> PAUSED does not bump revision or append duplicate event
+    const monPausedIdem = await t.mutation(internal.sukoon.setAutonomousMonitorState, {
+      target_state: "PAUSED",
+      operator: "op-1",
+      reason: "Duplicate pause",
+      updated_at_utc: "2026-01-05T14:26:30Z",
+    });
+    expect(monPausedIdem.revision).toBe(2);
     const monEvents = await t.query(internal.sukoon.listAutonomousMonitorEvents, { limit: 10 });
     expect(monEvents).toHaveLength(2);
 
-    const diagRes = await t.mutation(internal.sukoon.recordScanCycleDiagnostic, {
-      cycle_id: "scan-test-1",
-      build_sha: "c9175f4",
-      started_at_utc: "2026-01-05T14:30:00Z",
-      ended_at_utc: "2026-01-05T14:30:01Z",
-      monitor_state: "RUNNING",
-      market_phase: "REGULAR_MARKET_OPEN",
-      execution_ready: false,
-      verified_paper_deployments_count: 0,
-      symbols_considered: ["AAPL", "SPY"],
-      outcome_counts_json: JSON.stringify({ NO_VERIFIED_PAPER_DEPLOYMENT: 1 }),
-      outcomes_json: JSON.stringify([{ reason_code: "NO_VERIFIED_PAPER_DEPLOYMENT" }]),
-    });
-    expect(diagRes.duplicate).toBe(false);
+    // Bounded retention cleanup: keep_recent=2 keeps newest 2 and prunes older 1
+    for (const [cid, ended] of [
+      ["scan-test-1", "2026-01-05T14:30:01Z"],
+      ["scan-test-2", "2026-01-05T14:31:01Z"],
+      ["scan-test-3", "2026-01-05T14:32:01Z"],
+    ]) {
+      await t.mutation(internal.sukoon.recordScanCycleDiagnostic, {
+        cycle_id: cid,
+        build_sha: "9d3face",
+        started_at_utc: ended,
+        ended_at_utc: ended,
+        monitor_state: "RUNNING",
+        market_phase: "REGULAR_MARKET_OPEN",
+        execution_ready: false,
+        verified_paper_deployments_count: 0,
+        symbols_considered: ["AAPL", "SPY"],
+        outcome_counts_json: JSON.stringify({ NO_VERIFIED_PAPER_DEPLOYMENT: 1 }),
+        outcomes_json: JSON.stringify([{ reason_code: "NO_VERIFIED_PAPER_DEPLOYMENT" }]),
+        keep_recent: 2,
+      });
+    }
     const diagDup = await t.mutation(internal.sukoon.recordScanCycleDiagnostic, {
-      cycle_id: "scan-test-1",
-      build_sha: "c9175f4",
-      started_at_utc: "2026-01-05T14:30:00Z",
-      ended_at_utc: "2026-01-05T14:30:01Z",
+      cycle_id: "scan-test-3",
+      build_sha: "9d3face",
+      started_at_utc: "2026-01-05T14:32:01Z",
+      ended_at_utc: "2026-01-05T14:32:01Z",
       monitor_state: "RUNNING",
       market_phase: "REGULAR_MARKET_OPEN",
       execution_ready: false,
@@ -2377,9 +2392,11 @@ describe("Convex Sukoon core & governance invariants", () => {
       symbols_considered: ["AAPL", "SPY"],
       outcome_counts_json: JSON.stringify({ NO_VERIFIED_PAPER_DEPLOYMENT: 1 }),
       outcomes_json: JSON.stringify([{ reason_code: "NO_VERIFIED_PAPER_DEPLOYMENT" }]),
+      keep_recent: 2,
     });
     expect(diagDup.duplicate).toBe(true);
     const diagList = await t.query(internal.sukoon.listScanCycleDiagnostics, { limit: 5 });
-    expect(diagList).toHaveLength(1);
+    expect(diagList).toHaveLength(2);
+    expect(diagList.map((d: any) => d.cycle_id)).toEqual(["scan-test-3", "scan-test-2"]);
   });
 });

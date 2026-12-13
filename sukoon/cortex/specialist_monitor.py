@@ -25,18 +25,24 @@ class SpecialistMonitor:
         """Initializes all 100 specialist roles in registered STANDBY state with zero fabricated metrics."""
         for role_id, role in SPECIALIST_CATALOGUE.items():
             self._specialist_states[role_id] = {
+                "specialist_id": role_id,
                 "role_id": role_id,
                 "group_id": role.group_id,
+                "responsibility": role.primary_task,
                 "primary_task": role.primary_task,
                 "role_type": role.role_type,
                 "hard_boundary": role.hard_boundary,
                 "inputs": role.inputs,
                 "required_output": role.required_output,
                 "prompt": role.prompt,
+                "status": "REGISTERED_IDLE",
                 "cognitive_state": "STANDBY",  # Honest initial state: registered and waiting for task
                 "assigned_task": None,
                 "last_execution_id": None,
-                "current_thought": f"Registered in catalog. Standby for {role.primary_task}.",
+                "heartbeat_at_utc": None,
+                "latest_event_summary": None,
+                "evidence_source": None,
+                "current_thought": None,
                 "thought_history": [],
                 "tokens_processed": 0,
                 "execution_count": 0,
@@ -50,10 +56,15 @@ class SpecialistMonitor:
         role_clean = role_id.upper()
         if role_clean in self._specialist_states:
             spec = self._specialist_states[role_clean]
+            now_str = datetime.now(timezone.utc).isoformat()
+            spec["status"] = "QUEUED"
             spec["cognitive_state"] = "QUEUED"
             spec["assigned_task"] = task_description
             spec["last_execution_id"] = task_id
-            spec["current_thought"] = f"Queued for execution: {task_description}"
+            spec["heartbeat_at_utc"] = now_str
+            spec["latest_event_summary"] = f"Queued: {task_description}"
+            spec["evidence_source"] = f"specialist_monitor:{task_id}"
+            spec["current_thought"] = spec["latest_event_summary"]
 
     def record_task_started(self, role_id: str, task_id: str) -> None:
         """Records genuine task execution start."""
@@ -61,9 +72,13 @@ class SpecialistMonitor:
         if role_clean in self._specialist_states:
             spec = self._specialist_states[role_clean]
             now_str = datetime.now(timezone.utc).isoformat()
+            spec["status"] = "RUNNING"
             spec["cognitive_state"] = "RUNNING"
             spec["last_active_utc"] = now_str
-            spec["current_thought"] = f"Analyzing market inputs for task {task_id}..."
+            spec["heartbeat_at_utc"] = now_str
+            spec["latest_event_summary"] = f"Running task {task_id}"
+            spec["evidence_source"] = f"specialist_monitor:{task_id}"
+            spec["current_thought"] = spec["latest_event_summary"]
 
     def record_task_completed(
         self,
@@ -78,7 +93,11 @@ class SpecialistMonitor:
         if role_clean in self._specialist_states:
             spec = self._specialist_states[role_clean]
             now_str = datetime.now(timezone.utc).isoformat()
+            spec["status"] = "COMPLETED"
             spec["cognitive_state"] = "COMPLETED"
+            spec["latest_event_summary"] = output_summary
+            spec["evidence_source"] = f"specialist_monitor:{task_id}"
+            spec["heartbeat_at_utc"] = now_str
             spec["current_thought"] = output_summary
             spec["tokens_processed"] += max(0, tokens_used)
             spec["execution_count"] += 1

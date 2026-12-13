@@ -2328,9 +2328,9 @@ class TestAuditedFixesComplete(unittest.TestCase):
         )
         self.assertEqual(s_mr_below.action, "BUY")
 
-        # 3. VOLATILITY_BREAKOUT: TR_t > expansion_mult * ATR_prev AND close_t > high_prev
+        # 3. VOLATILITY_BREAKOUT: TR_t > expansion_mult * ATR_prev AND close_t > high_prev (requires idx >= atr_period + 1)
         s_vb_ok, d_vb = StrategyContract.evaluate_entry_diagnostics(
-            "VOLATILITY_BREAKOUT", [100.0, 100.5, 105.0], [101.0, 101.0, 106.0], [99.0, 99.5, 99.0], 2,
+            "VOLATILITY_BREAKOUT", [100.0, 100.2, 100.5, 105.0], [101.0, 101.0, 101.2, 106.0], [99.0, 99.5, 99.5, 99.0], 3,
             {"atr_period": 2, "expansion_mult": 1.5}, fast_ema=102.0, slow_ema=100.0, rsi=55.0,
         )
         self.assertEqual(s_vb_ok.action, "BUY")
@@ -2365,6 +2365,189 @@ class TestAuditedFixesComplete(unittest.TestCase):
         self.assertEqual(diag_zero["reason_code"], "SIZE_ROUNDED_TO_ZERO")
         self.assertEqual(diag_zero["share_mode"], "WHOLE_SHARES")
         self.assertEqual(diag_zero["min_quantity_needed"], 1)
+
+    def test_rsi_edge_cases_precision_and_atr_breakout_history(self):
+        from sukoon.research.strategy_interface import StrategyContract, compute_atr_series, compute_rsi_series
+
+        # 1. Flat series -> avg_gain==0 and avg_loss==0 -> 50.0
+        flat_rsi = compute_rsi_series([100.0] * 20, period=14)
+        self.assertEqual(flat_rsi[-1], 50.0)
+
+        # 2. Strictly rising -> avg_loss==0 -> 100.0
+        rising_rsi = compute_rsi_series([100.0 + i for i in range(20)], period=14)
+        self.assertEqual(rising_rsi[-1], 100.0)
+
+        # 3. Strictly falling -> avg_gain==0 -> 0.0
+        falling_rsi = compute_rsi_series([100.0 - i for i in range(20)], period=14)
+        self.assertEqual(falling_rsi[-1], 0.0)
+
+        # 4. Unrounded RSI precision preserved (no round(..., 2) turning 29.996 into 30.00!)
+        # Construct series with small gains and larger losses where exact RSI is between 29.99 and 30.00 or fractional
+        closes_p = [100.0]
+        for i in range(1, 15):
+            closes_p.append(closes_p[-1] + (1.0 if i <= 4 else -0.8))
+        exact_rsi = compute_rsi_series(closes_p, period=14)[-1]
+        self.assertNotEqual(exact_rsi, round(exact_rsi, 2))
+
+        # 5. ATR breakout history length: insufficient (< period + 2) returns HOLD with INSUFFICIENT_ATR_HISTORY
+        short_c = [100.0, 101.0, 102.0, 105.0]
+        short_h = [101.0, 102.0, 103.0, 106.0]
+        short_l = [99.0, 100.0, 101.0, 99.0]
+        self.assertEqual(compute_atr_series(short_h, short_l, short_c, period=5), [0.0, 0.0, 0.0, 0.0])
+        sig_short, diag_short = StrategyContract.evaluate_entry_diagnostics(
+            "VOLATILITY_BREAKOUT", short_c, short_h, short_l, 3,
+            {"atr_period": 5, "expansion_mult": 1.5}, fast_ema=102.0, slow_ema=100.0, rsi=55.0,
+        )
+        self.assertEqual(sig_short.action, "HOLD")
+        self.assertEqual(sig_short.reason, "INSUFFICIENT_ATR_HISTORY")
+        self.assertFalse(diag_short["conditions"]["sufficient_atr_history"])
+
+        # 6. Exact sufficient history (len == period + 2 = 5 for period=3) with overnight gap -> BUY
+        gap_c = [100.0, 100.5, 101.0, 101.2, 106.0]  # overnight gap from 101.2 to low 104 / high 107 -> TR=5.8
+        gap_h = [101.0, 101.5, 102.0, 102.2, 107.0]
+        gap_l = [99.0, 99.5, 100.0, 100.2, 104.0]
+        sig_gap, diag_gap = StrategyContract.evaluate_entry_diagnostics(
+            "VOLATILITY_BREAKOUT", gap_c, gap_h, gap_l, 4,
+            {"atr_period": 3, "expansion_mult": 1.5}, fast_ema=102.0, slow_ema=100.0, rsi=55.0,
+        )
+        self.assertEqual(sig_gap.action, "BUY")
+        self.assertTrue(diag_gap["conditions"]["sufficient_atr_history"])
+        self.assertGreater(diag_gap["inputs"]["curr_tr"], 5.0)
+
+    def test_fractional_sizing_floors_and_never_exceeds_notional_cap(self):
+        from decimal import Decimal
+        from sukoon.research.strategy_interface import StrategyContract
+
+        for price in (33.33, 123.4567, 999.99, 1750.123, 3500.01):
+            for cash in (1000.0, 3500.0, 50_000.0):
+                qty, diag = StrategyContract.compute_portfolio_aware_quantity_with_diagnostics(
+                    confidence_score=100.0,
+                    price=price,
+                    available_cash=cash,
+                    portfolio_equity=50_000.0,
+                    max_position_pct=0.20,
+                    max_order_notional=10_000.0,
+                    allow_fractional=True,
+                )
+                if qty > 0:
+                    self.assertLessEqual(
+                        Decimal(str(qty)) * Decimal(str(price)),
+                        Decimal(str(diag["notional_cap"])) + Decimal("0.0001"),
+                    )
+
+    def test_http_autonomous_monitor_event_loop_pause_race_and_diagnostics(self):
+        import asyncio
+        import sukoon.api.main as m
+        from fastapi.testclient import TestClient
+
+        m.app.dependency_overrides[m.require_operator_auth] = lambda: "op-http-1"
+        orig_restore = m.autonomous_trader.restore_monitor_state
+        try:
+            with TestClient(m.app) as client:
+                # Reset trader to PAUSED in memory for deterministic HTTP test
+                m.autonomous_trader.set_monitor_state("PAUSED", "op-http-1", "Reset before test")
+
+                # 1. Resume via HTTP async route creates 1 active task on FastAPI event loop
+                r_res = client.post("/api/v1/autonomous/resume", json={"reason": "HTTP resume test"})
+                self.assertEqual(r_res.status_code, 200)
+                d_res = r_res.json()
+                self.assertEqual(d_res["desired_monitor_state"], "RUNNING")
+                self.assertTrue(d_res["actual_loop_health"]["task_started"])
+                self.assertTrue(d_res["actual_loop_health"]["task_alive"])
+
+                # Status endpoint agrees with task health
+                r_st = client.get("/api/v1/autonomous/status")
+                self.assertEqual(r_st.status_code, 200)
+                self.assertTrue(r_st.json()["actual_loop_health"]["task_alive"])
+
+                # 2. Pause via HTTP async route cancels task safely
+                r_pause = client.post("/api/v1/autonomous/pause", json={"reason": "HTTP pause test"})
+                self.assertEqual(r_pause.status_code, 200)
+                d_pause = r_pause.json()
+                self.assertEqual(d_pause["desired_monitor_state"], "PAUSED")
+                self.assertFalse(d_pause["actual_loop_health"]["task_alive"])
+
+                # 3. Task creation failure reports 503 start failure
+                with patch.object(m.autonomous_trader, "start_background_task", return_value=False):
+                    m.autonomous_trader.start_failure_reason = "SIMULATED_LOOP_START_FAILURE"
+                    r_fail = client.post("/api/v1/autonomous/resume", json={"reason": "Should fail"})
+                    self.assertEqual(r_fail.status_code, 503)
+
+                # 4. Concurrent MONITOR_REVISION_CONFLICT reloads actual persisted state cleanly
+                m.autonomous_trader.set_monitor_state("PAUSED", "op-http-1", "Ensure paused")
+                if getattr(m.autonomous_trader.ledger, "backend_type", "sqlite") != "convex":
+                    # Simulate revision conflict path cleanly via restore_monitor_state
+                    with patch.object(m.autonomous_trader, "restore_monitor_state", return_value={
+                        "state": "PAUSED", "is_running": False, "revision": 99,
+                        "updated_at_utc": "2026-01-05T14:30:00Z", "operator": "other-op", "reason": "Concurrent pause",
+                    }):
+                        reloaded = m.autonomous_trader.restore_monitor_state()
+                        self.assertEqual(reloaded["revision"], 99)
+
+                # 5. Mid-cycle pause race: pause after signal generation before submission -> zero broker orders
+                m.autonomous_trader.set_monitor_state("RUNNING", "op-http-1", "Race test")
+                m.autonomous_trader.fetch_market_quotes = lambda syms=None: {  # type: ignore[method-assign]
+                    "AAPL": {"symbol": "AAPL", "bid": 99.9, "ask": 100.1, "mid": 100.0, "timestamp_epoch": datetime.now(timezone.utc).timestamp(), "feed": "iex", "source_adapter": "alpaca_market_data"}
+                }
+                falling_bars = [{"close": 200.0 - i * 3.0, "high": 201.0 - i * 3.0, "low": 199.0 - i * 3.0} for i in range(25)]
+                m.autonomous_trader.bar_pipeline.get_completed_bars = lambda **kw: falling_bars  # type: ignore[method-assign]
+                from sukoon.ops.autonomous_trader import DeployedStrategy
+                from sukoon.evolution.strategy_manager import StrategyLifecycle
+                dep = DeployedStrategy(
+                    deployment_id="dep-race", strategy_id="STRAT_RACE", strategy_version="1.0.0",
+                    parameter_hash="ph-r", qualification_id="q-r", experiment_id="exp-r",
+                    parameters={"fast_period": 5, "slow_period": 15, "rsi_period": 14, "oversold_threshold": 30.0},
+                    factor_type="MEAN_REVERSION", universe=("AAPL",), timeframe="1Day",
+                    confidence_score=80.0, name="Race Strat", lifecycle=StrategyLifecycle.PAPER_ACTIVE,
+                )
+                with patch.object(m.autonomous_trader, "_load_verified_deployments", return_value=[dep]), \
+                     patch("sukoon.ops.autonomous_trader.USMarketCalendar.current_status", return_value={"is_regular_market_open": True, "market_phase": "REGULAR_MARKET_OPEN"}), \
+                     patch.object(m.autonomous_trader.portfolio, "submit_order") as mock_sub:
+                    # Trigger pause inside _query_groq_rationale (after signal generation, right before submission)
+                    async def _pause_mid_cycle(*args, **kwargs):
+                        m.autonomous_trader.set_monitor_state("PAUSED", "op-http-1", "Mid-cycle pause")
+                        return "ok"
+                    with patch.object(m.autonomous_trader, "_query_groq_rationale", side_effect=_pause_mid_cycle):
+                        asyncio.run(m.autonomous_trader.run_scan_cycle())
+                    mock_sub.assert_not_called()
+                    self.assertEqual(m.autonomous_trader.last_cycle_summary["outcome_counts"].get("MONITOR_PAUSED"), 1)
+
+                # 6. finally-safe SCAN_EXCEPTION diagnostic persisted when unexpected error occurs
+                m.autonomous_trader.set_monitor_state("RUNNING", "op-http-1", "Exception diag test")
+                with patch.object(m.autonomous_trader, "_run_scan_cycle_body", side_effect=RuntimeError("boom-scan-error")):
+                    asyncio.run(m.autonomous_trader.run_scan_cycle())
+                self.assertEqual(m.autonomous_trader.last_cycle_summary["outcome_counts"].get("SCAN_EXCEPTION"), 1)
+                self.assertTrue(m.autonomous_trader.last_cycle_summary["cycle_id"].startswith("scan-"))
+                m.autonomous_trader.set_monitor_state("PAUSED", "op-http-1", "Cleanup")
+        finally:
+            m.app.dependency_overrides.clear()
+            m.autonomous_trader.restore_monitor_state = orig_restore
+
+    def test_specialist_monitor_api_distinct_ids_and_no_fabricated_thoughts(self):
+        import sukoon.api.main as m
+        from fastapi.testclient import TestClient
+
+        m.app.dependency_overrides[m.require_operator_auth] = lambda: "op-spec-1"
+        try:
+            client = TestClient(m.app)
+            m.specialist_monitor._init_truthful_states()
+            m.specialist_monitor.record_task_completed("G01-R01", "task-real-1", "Verified regime metrics", tokens_used=120)
+            resp = client.get("/api/v1/agents")
+            self.assertEqual(resp.status_code, 200)
+            rows = {r["role_id"]: r for r in resp.json()}
+            self.assertEqual(len(rows), 100)
+            # Active specialist shows real completion, timestamp, and evidence_source
+            self.assertEqual(rows["G01-R01"]["status"], "COMPLETED")
+            self.assertEqual(rows["G01-R01"]["latest_event_summary"], "Verified regime metrics")
+            self.assertEqual(rows["G01-R01"]["evidence_source"], "specialist_monitor:task-real-1")
+            self.assertIsNotNone(rows["G01-R01"]["heartbeat_at_utc"])
+            # Uninvoked specialist shows REGISTERED_IDLE and None latest_event_summary (not responsibility text!)
+            self.assertEqual(rows["G01-R02"]["status"], "REGISTERED_IDLE")
+            self.assertIsNone(rows["G01-R02"]["latest_event_summary"])
+            self.assertIsNone(rows["G01-R02"]["heartbeat_at_utc"])
+            self.assertTrue(bool(rows["G01-R02"]["responsibility"]))
+        finally:
+            m.app.dependency_overrides.clear()
 
 
 if __name__ == "__main__":

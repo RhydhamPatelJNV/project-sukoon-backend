@@ -1783,6 +1783,9 @@ export const setAutonomousMonitorState = internalMutation({
     if (args.expected_revision !== undefined && args.expected_revision !== curRev) {
       throw new Error(`MONITOR_REVISION_CONFLICT: expected=${args.expected_revision} actual=${curRev}`);
     }
+    if (existing && existing.state === target) {
+      return { ok: true, idempotent: true, ...existing };
+    }
     const nextRev = curRev + 1;
     const doc = {
       monitor_key: "primary",
@@ -1831,10 +1834,26 @@ export const recordScanCycleDiagnostic = internalMutation({
     symbols_considered: v.array(v.string()),
     outcome_counts_json: v.string(),
     outcomes_json: v.string(),
+    keep_recent: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
+    if (!args.cycle_id.trim()) {
+      throw new Error("INVALID_SCAN_CYCLE_ID");
+    }
+    if (!Number.isFinite(Date.parse(args.started_at_utc)) || !Number.isFinite(Date.parse(args.ended_at_utc))) {
+      throw new Error("INVALID_SCAN_DIAGNOSTIC_TIMESTAMP");
+    }
     if (args.outcomes_json.length > 65536 || args.outcome_counts_json.length > 8192) {
       throw new Error("SCAN_DIAGNOSTIC_PAYLOAD_TOO_LARGE");
+    }
+    try {
+      const parsedCounts = JSON.parse(args.outcome_counts_json);
+      const parsedOutcomes = JSON.parse(args.outcomes_json);
+      if (!parsedCounts || typeof parsedCounts !== "object" || Array.isArray(parsedCounts) || !Array.isArray(parsedOutcomes)) {
+        throw new Error("bad_shape");
+      }
+    } catch {
+      throw new Error("INVALID_SCAN_DIAGNOSTIC_JSON");
     }
     const existing = await ctx.db
       .query("scan_cycle_diagnostics")
@@ -1843,8 +1862,34 @@ export const recordScanCycleDiagnostic = internalMutation({
     if (existing) {
       return { ok: true, duplicate: true, cycle_id: args.cycle_id };
     }
-    await ctx.db.insert("scan_cycle_diagnostics", args);
-    return { ok: true, duplicate: false, cycle_id: args.cycle_id };
+    await ctx.db.insert("scan_cycle_diagnostics", {
+      cycle_id: args.cycle_id,
+      build_sha: args.build_sha,
+      started_at_utc: args.started_at_utc,
+      ended_at_utc: args.ended_at_utc,
+      monitor_state: args.monitor_state,
+      market_phase: args.market_phase,
+      execution_ready: args.execution_ready,
+      verified_paper_deployments_count: args.verified_paper_deployments_count,
+      symbols_considered: args.symbols_considered,
+      outcome_counts_json: args.outcome_counts_json,
+      outcomes_json: args.outcomes_json,
+    });
+    // Bounded retention cleanup: retain newest keep_recent (default 200), prune up to 20 oldest beyond that
+    const keepRecent = Math.max(1, Math.min(500, Math.trunc(args.keep_recent ?? 200)));
+    const oldestBatch = await ctx.db
+      .query("scan_cycle_diagnostics")
+      .withIndex("by_ended_at_utc")
+      .order("desc")
+      .take(keepRecent + 21);
+    let pruned = 0;
+    if (oldestBatch.length > keepRecent) {
+      for (const oldDoc of oldestBatch.slice(keepRecent)) {
+        await ctx.db.delete(oldDoc._id);
+        pruned += 1;
+      }
+    }
+    return { ok: true, duplicate: false, cycle_id: args.cycle_id, pruned };
   },
 });
 

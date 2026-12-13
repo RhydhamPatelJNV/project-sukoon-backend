@@ -118,6 +118,9 @@ class AutonomousTrader:
         self.scan_history: List[Dict[str, Any]] = []
         self.recent_logs: List[Dict[str, Any]] = []
         self._task: Optional[asyncio.Task] = None
+        self._app_loop: Optional[asyncio.AbstractEventLoop] = None
+        self.last_loop_error: Optional[str] = None
+        self.start_failure_reason: Optional[str] = None
 
         # Track latest verified market prices (no synthetic history fabrication)
         self._price_state: Dict[str, float] = {}
@@ -342,15 +345,16 @@ class AutonomousTrader:
         return verified
 
     async def run_scan_cycle(self) -> None:
-        """Executes a single quantitative scanning and multi-strategy execution iteration with durable diagnostics."""
-        cycle_id = f"scan-{uuid.uuid4().hex[:12]}"
+        """Executes a single quantitative scanning and multi-strategy execution iteration with finally-safe diagnostics."""
+        cycle_id = f"scan-{uuid.uuid4()}"
         started_at_utc = datetime.now(timezone.utc).isoformat()
         build_sha = os.getenv("RENDER_GIT_COMMIT", "local-dev")
+        cycle_start_rev = self.monitor_revision
         # Clear stale current-cycle signal at the start of every cycle
         self.current_cycle_signal = None
 
         mkt_status = USMarketCalendar.current_status()
-        is_rth = mkt_status.get("is_regular_market_open", False)
+        is_rth = bool(mkt_status.get("is_regular_market_open", False))
         market_phase = mkt_status.get("market_phase", "WEEKEND_CLOSED")
         ist_time = mkt_status.get("indian_standard_time", "")
         us_time = mkt_status.get("us_eastern_time", "")
@@ -373,8 +377,35 @@ class AutonomousTrader:
                 entry.update(details)
                 outcomes.append(entry)
 
-        if not self.is_running:
-            _record_outcome("MONITOR_PAUSED", detail="Autonomous monitor is PAUSED")
+        try:
+            await self._run_scan_cycle_body(
+                cycle_id=cycle_id,
+                cycle_start_rev=cycle_start_rev,
+                mkt_status=mkt_status,
+                is_rth=is_rth,
+                market_phase=market_phase,
+                ist_time=ist_time,
+                us_time=us_time,
+                scan_gen=scan_gen,
+                exec_ok=exec_ok,
+                exec_reason=exec_reason,
+                order_submission_allowed=order_submission_allowed,
+                symbols_considered=symbols_considered,
+                _record_outcome=_record_outcome,
+            )
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {str(exc)[:240]}"
+            self.last_loop_error = err_msg
+            _record_outcome("SCAN_EXCEPTION", error=err_msg)
+            self.log("ERROR", f"Scan cycle {cycle_id} exception: {err_msg}")
+        finally:
+            try:
+                deployed_strats_count = len([
+                    d for d in self._load_verified_deployments()
+                    if d.lifecycle == StrategyLifecycle.PAPER_ACTIVE
+                ])
+            except Exception:
+                deployed_strats_count = 0
             self._persist_scan_cycle_summary(
                 cycle_id=cycle_id,
                 build_sha=build_sha,
@@ -383,11 +414,31 @@ class AutonomousTrader:
                 monitor_state=self.monitor_state,
                 market_phase=market_phase,
                 execution_ready=order_submission_allowed,
-                verified_paper_deployments_count=0,
-                symbols_considered=[],
+                verified_paper_deployments_count=deployed_strats_count,
+                symbols_considered=symbols_considered,
                 outcome_counts=outcome_counts,
                 outcomes=outcomes,
             )
+
+    async def _run_scan_cycle_body(
+        self,
+        *,
+        cycle_id: str,
+        cycle_start_rev: int,
+        mkt_status: Dict[str, Any],
+        is_rth: bool,
+        market_phase: str,
+        ist_time: str,
+        us_time: str,
+        scan_gen: Optional[int],
+        exec_ok: bool,
+        exec_reason: str,
+        order_submission_allowed: bool,
+        symbols_considered: List[str],
+        _record_outcome: Any,
+    ) -> None:
+        if not self.is_running:
+            _record_outcome("MONITOR_PAUSED", detail="Autonomous monitor is PAUSED")
             return
 
         # Always poll/reconcile active orders even when system is PAUSED (Section 2.3 & 5.4)
@@ -407,6 +458,9 @@ class AutonomousTrader:
         ]
         if open_syms:
             quotes.update(self.fetch_market_quotes(open_syms))
+        for q_sym in sorted(quotes.keys()):
+            if q_sym not in symbols_considered:
+                symbols_considered.append(q_sym)
 
         research_allowed = market_phase in ("REGULAR_MARKET_OPEN", "PRE_MARKET", "AFTER_HOURS") or self.weekend_replay_mode
 
@@ -417,43 +471,16 @@ class AutonomousTrader:
                 f"MARKET STANDBY: US Markets closed ({market_phase}). Zero live orders permitted.",
                 {"market_phase": market_phase, "us_time": us_time, "ist_time": ist_time}
             )
-            self._persist_scan_cycle_summary(
-                cycle_id=cycle_id,
-                build_sha=build_sha,
-                started_at_utc=started_at_utc,
-                ended_at_utc=datetime.now(timezone.utc).isoformat(),
-                monitor_state=self.monitor_state,
-                market_phase=market_phase,
-                execution_ready=order_submission_allowed,
-                verified_paper_deployments_count=0,
-                symbols_considered=sorted(quotes.keys()),
-                outcome_counts=outcome_counts,
-                outcomes=outcomes,
-            )
             return
 
         # 1. Retrieve runnable strategies: only ledger-backed DeployedStrategy snapshots unless explicit local_simulation_only
         deploy_env = self._get_deploy_env()
         deployed_strats = self._load_verified_deployments()
-        deployed_strats_count = len([d for d in deployed_strats if d.lifecycle == StrategyLifecycle.PAPER_ACTIVE])
         if deploy_env == "DEPLOYED_PAPER" or self.portfolio.execution_mode == "BROKER_CONNECTED_PAPER":
             active_strats: List[Any] = deployed_strats
             if not active_strats:
                 _record_outcome("NO_VERIFIED_PAPER_DEPLOYMENT", deploy_env=deploy_env)
                 self.log("INFO", f"No active ledger deployments in {deploy_env}; skipping scan cycle (zero fallback).")
-                self._persist_scan_cycle_summary(
-                    cycle_id=cycle_id,
-                    build_sha=build_sha,
-                    started_at_utc=started_at_utc,
-                    ended_at_utc=datetime.now(timezone.utc).isoformat(),
-                    monitor_state=self.monitor_state,
-                    market_phase=market_phase,
-                    execution_ready=order_submission_allowed,
-                    verified_paper_deployments_count=0,
-                    symbols_considered=sorted(quotes.keys()),
-                    outcome_counts=outcome_counts,
-                    outcomes=outcomes,
-                )
                 return
         elif deployed_strats:
             active_strats = deployed_strats
@@ -466,19 +493,6 @@ class AutonomousTrader:
         else:
             _record_outcome("NO_VERIFIED_PAPER_DEPLOYMENT", deploy_env=deploy_env)
             self.log("INFO", f"No active ledger deployments in {deploy_env} and local_simulation_only=False; skipping scan cycle (zero implicit fallback).")
-            self._persist_scan_cycle_summary(
-                cycle_id=cycle_id,
-                build_sha=build_sha,
-                started_at_utc=started_at_utc,
-                ended_at_utc=datetime.now(timezone.utc).isoformat(),
-                monitor_state=self.monitor_state,
-                market_phase=market_phase,
-                execution_ready=order_submission_allowed,
-                verified_paper_deployments_count=0,
-                symbols_considered=sorted(quotes.keys()),
-                outcome_counts=outcome_counts,
-                outcomes=outcomes,
-            )
             return
 
         self.log(
@@ -713,6 +727,8 @@ class AutonomousTrader:
                 spread_pct = (q["ask"] - q["bid"]) / q["mid"] if q["mid"] > 0 else 1.0
 
                 def _atomic_auto_guard_and_submit(_ctx=None):
+                    if not self.is_running or self.monitor_state != "RUNNING" or self.monitor_revision != cycle_start_rev:
+                        return {"vetoed": True, "paused_mid_cycle": True, "decision": None, "fill": None}
                     trusted_marks = self.portfolio.build_trusted_marks_from_quotes(quotes)
                     risk_metrics = self.portfolio.get_risk_metrics(
                         {s: q_item["mid"] for s, q_item in quotes.items()},
@@ -764,6 +780,11 @@ class AutonomousTrader:
                     _record_outcome("BROKER_REJECTED", strategy_id=strat.strategy_id, strategy_version=strat_ver, symbol=sym, error=str(sub_err))
                     self.log("WARNING", f"Order submission blocked or failed for {sym}: {sub_err}")
                     continue
+
+                if auto_out.get("paused_mid_cycle"):
+                    _record_outcome("MONITOR_PAUSED", strategy_id=strat.strategy_id, strategy_version=strat_ver, symbol=sym, detail="Monitor paused or revision changed mid-cycle before submission")
+                    self.log("INFO", f"Submission aborted for {sym}: monitor paused mid-cycle.")
+                    break
 
                 decision = auto_out["decision"]
                 if auto_out["vetoed"]:
@@ -881,20 +902,6 @@ class AutonomousTrader:
                     if not self.evolution_mgr.simultaneous_enabled:
                         break
 
-        self._persist_scan_cycle_summary(
-            cycle_id=cycle_id,
-            build_sha=build_sha,
-            started_at_utc=started_at_utc,
-            ended_at_utc=datetime.now(timezone.utc).isoformat(),
-            monitor_state=self.monitor_state,
-            market_phase=market_phase,
-            execution_ready=order_submission_allowed,
-            verified_paper_deployments_count=deployed_strats_count,
-            symbols_considered=symbols_considered,
-            outcome_counts=outcome_counts,
-            outcomes=outcomes,
-        )
-
     def _ensure_sqlite_monitor_tables(self, conn: Any) -> None:
         conn.execute(
             """
@@ -992,67 +999,114 @@ class AutonomousTrader:
             "reason": self.monitor_reason,
         }
 
+    def bind_event_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Binds FastAPI's application asyncio event loop for thread-safe task creation/cancellation."""
+        self._app_loop = loop
+
+    def get_runtime_health(self) -> Dict[str, Any]:
+        """Returns actual background loop task health independent of persisted desired state."""
+        task = self._task
+        return {
+            "task_started": task is not None,
+            "task_alive": bool(task is not None and not task.done()),
+            "last_loop_error": self.last_loop_error,
+            "start_failure_reason": self.start_failure_reason,
+        }
+
     def set_monitor_state(self, target_state: str, operator: str, reason: str) -> Dict[str, Any]:
-        """Atomically persists autonomous monitor PAUSED/RUNNING state and applies it."""
+        """Atomically persists autonomous monitor PAUSED/RUNNING state, handling conflicts and idempotency."""
         target = str(target_state or "").strip().upper()
         if target not in ("PAUSED", "RUNNING"):
             raise ValueError(f"INVALID_MONITOR_STATE: {target_state}")
         now_utc = datetime.now(timezone.utc).isoformat()
         persisted: Dict[str, Any]
+        conflict_reloaded = False
         if self.ledger is not None and getattr(self.ledger, "backend_type", "sqlite") == "convex":
             if self.ledger.convex is None:
                 raise RuntimeError("CONVEX_UNAVAILABLE: cannot persist autonomous monitor state")
-            persisted = self.ledger.convex.mutation(
-                "sukoon:setAutonomousMonitorState",
-                {
-                    "target_state": target,
-                    "operator": operator,
-                    "reason": reason,
-                    "updated_at_utc": now_utc,
-                    "expected_revision": self.monitor_revision,
-                },
-            )
+            try:
+                persisted = self.ledger.convex.mutation(
+                    "sukoon:setAutonomousMonitorState",
+                    {
+                        "target_state": target,
+                        "operator": operator,
+                        "reason": reason,
+                        "updated_at_utc": now_utc,
+                        "expected_revision": self.monitor_revision,
+                    },
+                )
+            except Exception as exc:
+                if "MONITOR_REVISION_CONFLICT" in str(exc):
+                    reloaded = self.restore_monitor_state()
+                    if reloaded["state"] == "RUNNING":
+                        self.start_background_task()
+                    else:
+                        self.stop()
+                    return {**reloaded, "conflict_reloaded": True, "actual_loop_health": self.get_runtime_health()}
+                raise
         elif self.ledger is not None:
             with self.ledger.begin_immediate() as conn:
                 self._ensure_sqlite_monitor_tables(conn)
                 row = conn.execute(
-                    "SELECT state, revision FROM autonomous_monitor_state WHERE monitor_key = 'primary'"
+                    "SELECT state, revision, updated_at_utc, operator, reason FROM autonomous_monitor_state WHERE monitor_key = 'primary'"
                 ).fetchone()
                 from_state = row[0] if row else "PAUSED"
                 cur_rev = int(row[1]) if row else 0
-                next_rev = cur_rev + 1
-                conn.execute(
-                    """
-                    INSERT INTO autonomous_monitor_state (monitor_key, state, revision, updated_at_utc, operator, reason)
-                    VALUES ('primary', ?, ?, ?, ?, ?)
-                    ON CONFLICT(monitor_key) DO UPDATE SET
-                        state=excluded.state, revision=excluded.revision,
-                        updated_at_utc=excluded.updated_at_utc, operator=excluded.operator, reason=excluded.reason
-                    """,
-                    (target, next_rev, now_utc, operator, reason),
-                )
-                conn.execute(
-                    "INSERT INTO autonomous_monitor_events (event_id, from_state, to_state, revision, operator, reason, occurred_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (f"mon-{next_rev}-{now_utc}", from_state, target, next_rev, operator, reason, now_utc),
-                )
+                if row is not None and from_state == target:
+                    persisted = {
+                        "ok": True,
+                        "idempotent": True,
+                        "state": from_state,
+                        "revision": cur_rev,
+                        "updated_at_utc": row[2],
+                        "operator": row[3],
+                        "reason": row[4],
+                    }
+                else:
+                    next_rev = cur_rev + 1
+                    conn.execute(
+                        """
+                        INSERT INTO autonomous_monitor_state (monitor_key, state, revision, updated_at_utc, operator, reason)
+                        VALUES ('primary', ?, ?, ?, ?, ?)
+                        ON CONFLICT(monitor_key) DO UPDATE SET
+                            state=excluded.state, revision=excluded.revision,
+                            updated_at_utc=excluded.updated_at_utc, operator=excluded.operator, reason=excluded.reason
+                        """,
+                        (target, next_rev, now_utc, operator, reason),
+                    )
+                    conn.execute(
+                        "INSERT INTO autonomous_monitor_events (event_id, from_state, to_state, revision, operator, reason, occurred_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (f"mon-{next_rev}-{now_utc}", from_state, target, next_rev, operator, reason, now_utc),
+                    )
+                    persisted = {
+                        "ok": True,
+                        "state": target,
+                        "revision": next_rev,
+                        "updated_at_utc": now_utc,
+                        "operator": operator,
+                        "reason": reason,
+                    }
+        else:
+            if self.monitor_state == target and self.monitor_revision > 0:
+                persisted = {
+                    "ok": True,
+                    "idempotent": True,
+                    "state": self.monitor_state,
+                    "revision": self.monitor_revision,
+                    "updated_at_utc": self.monitor_updated_at_utc or now_utc,
+                    "operator": self.monitor_operator,
+                    "reason": self.monitor_reason,
+                }
+            else:
+                self.monitor_revision += 1
                 persisted = {
                     "ok": True,
                     "state": target,
-                    "revision": next_rev,
+                    "revision": self.monitor_revision,
                     "updated_at_utc": now_utc,
                     "operator": operator,
                     "reason": reason,
                 }
-        else:
-            self.monitor_revision += 1
-            persisted = {
-                "ok": True,
-                "state": target,
-                "revision": self.monitor_revision,
-                "updated_at_utc": now_utc,
-                "operator": operator,
-                "reason": reason,
-            }
 
         self.monitor_state = str(persisted["state"])
         self.monitor_revision = int(persisted["revision"])
@@ -1065,11 +1119,15 @@ class AutonomousTrader:
             self.stop()
         return {
             "state": self.monitor_state,
+            "desired_monitor_state": self.monitor_state,
             "is_running": self.is_running,
             "revision": self.monitor_revision,
             "updated_at_utc": self.monitor_updated_at_utc,
             "operator": self.monitor_operator,
             "reason": self.monitor_reason,
+            "conflict_reloaded": conflict_reloaded,
+            "idempotent": bool(persisted.get("idempotent", False)),
+            "actual_loop_health": self.get_runtime_health(),
         }
 
     def _persist_scan_cycle_summary(
@@ -1201,32 +1259,70 @@ class AutonomousTrader:
     async def _loop(self) -> None:
         """Continuous background execution loop."""
         self.log("INFO", "Autonomous Trader background loop started.")
-        while True:
-            try:
-                await self.run_scan_cycle()
-            except Exception as e:
-                self.log("ERROR", f"Autonomous Trader scan loop exception: {str(e)}")
-            await asyncio.sleep(self.scan_interval_seconds)
+        try:
+            while self.is_running:
+                try:
+                    await self.run_scan_cycle()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    self.last_loop_error = f"{type(e).__name__}: {str(e)[:240]}"
+                    self.log("ERROR", f"Autonomous Trader scan loop exception: {self.last_loop_error}")
+                await asyncio.sleep(self.scan_interval_seconds)
+        except asyncio.CancelledError:
+            self.log("INFO", "Autonomous Trader background loop cancelled cleanly.")
 
-    def start_background_task(self) -> None:
-        """Starts the async background loop if an event loop is running."""
+    def _create_task_on_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        if self._task is None or self._task.done():
+            self._task = loop.create_task(self._loop())
+
+    def start_background_task(self) -> bool:
+        """Starts the async background loop safely on the application event loop."""
         self.is_running = True
         self.monitor_state = "RUNNING"
+        self.start_failure_reason = None
         try:
-            asyncio.get_running_loop()
-            if self._task is None or self._task.done():
-                self._task = asyncio.create_task(self._loop())
-        except RuntimeError:
-            # No running event loop (e.g., synchronous unit test)
-            pass
+            running_loop: Optional[asyncio.AbstractEventLoop] = None
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+
+            target_loop = self._app_loop if (self._app_loop is not None and not self._app_loop.is_closed()) else running_loop
+            if target_loop is None or not target_loop.is_running():
+                self.start_failure_reason = "NO_EVENT_LOOP_AVAILABLE"
+                return False
+
+            if running_loop is target_loop:
+                self._create_task_on_loop(target_loop)
+            else:
+                async def _ensure() -> None:
+                    self._create_task_on_loop(target_loop)
+                fut = asyncio.run_coroutine_threadsafe(_ensure(), target_loop)
+                fut.result(timeout=2.0)
+            return bool(self._task is not None and not self._task.done())
+        except Exception as exc:
+            self.start_failure_reason = f"{type(exc).__name__}: {str(exc)[:200]}"
+            self.last_loop_error = self.start_failure_reason
+            self.log("ERROR", f"Failed to start autonomous background task: {self.start_failure_reason}")
+            return False
 
     def stop(self) -> None:
-        """Stops the autonomous loop."""
+        """Stops the autonomous loop safely via the bound event loop."""
         self.is_running = False
         self.monitor_state = "PAUSED"
-        if self._task:
-            self._task.cancel()
-            self._task = None
+        task = self._task
+        self._task = None
+        if task is not None and not task.done():
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            task_loop = task.get_loop()
+            if running_loop is task_loop:
+                task.cancel()
+            elif task_loop.is_running():
+                task_loop.call_soon_threadsafe(task.cancel)
         self.log("INFO", "Autonomous Trader loop paused.")
 
     def toggle_weekend_replay(self) -> bool:
@@ -1262,10 +1358,13 @@ class AutonomousTrader:
         if not (is_rth or self.weekend_replay_mode):
             blocking_reasons.append(f"MARKET_CLOSED ({market_phase})")
 
+        runtime_health = self.get_runtime_health()
         order_exec_allowed = bool(self.is_running and exec_ready and (is_rth or self.weekend_replay_mode) and len(verified_active) > 0)
         return {
             "is_running": self.is_running,
+            "desired_monitor_state": self.monitor_state,
             "monitor_state": self.monitor_state,
+            "actual_loop_health": runtime_health,
             "monitor_revision": self.monitor_revision,
             "monitor_updated_at_utc": self.monitor_updated_at_utc,
             "monitor_operator": self.monitor_operator,
