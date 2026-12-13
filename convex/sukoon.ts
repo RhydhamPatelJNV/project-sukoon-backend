@@ -521,7 +521,7 @@ export const applyFillTransactionally = internalMutation({
   handler: async (ctx, args) => {
     const ps = await ctx.db
       .query("portfolio_state")
-      .withIndex("by_account_key", (q) => q.eq("account_key", "primary"))
+      .withIndex("by_account_key", (q: any) => q.eq("account_key", "primary"))
       .first();
     const currentRevision = ps?.state_revision ?? 0;
 
@@ -971,7 +971,7 @@ export const getAccountRevision = internalQuery({
   handler: async (ctx) => {
     const ps = await ctx.db
       .query("portfolio_state")
-      .withIndex("by_account_key", (q) => q.eq("account_key", "primary"))
+      .withIndex("by_account_key", (q: any) => q.eq("account_key", "primary"))
       .first();
     return {
       state_revision: ps?.state_revision ?? 0,
@@ -995,7 +995,7 @@ export const setRecoveryState = internalMutation({
   handler: async (ctx, args) => {
     const ps = await ctx.db
       .query("portfolio_state")
-      .withIndex("by_account_key", (q) => q.eq("account_key", "primary"))
+      .withIndex("by_account_key", (q: any) => q.eq("account_key", "primary"))
       .first();
     if (ps) {
       await ctx.db.patch(ps._id, {
@@ -1033,7 +1033,7 @@ export const getPortfolioSnapshot = internalQuery({
   handler: async (ctx) => {
     const portfolio = await ctx.db
       .query("portfolio_state")
-      .withIndex("by_account_key", (q) => q.eq("account_key", "primary"))
+      .withIndex("by_account_key", (q: any) => q.eq("account_key", "primary"))
       .first();
     return { portfolio };
   },
@@ -1064,7 +1064,7 @@ export const updatePeakEquityFromMarkToMarket = internalMutation({
 
     const ps = await ctx.db
       .query("portfolio_state")
-      .withIndex("by_account_key", (q) => q.eq("account_key", "primary"))
+      .withIndex("by_account_key", (q: any) => q.eq("account_key", "primary"))
       .first();
     if (!ps) {
       throw new Error("PORTFOLIO_STATE_MISSING_FOR_MTM");
@@ -1204,15 +1204,24 @@ export const recordBrokerOrphanReconciliation = internalMutation({
         existing.account_id === args.account_id &&
         existing.source_response_hash === args.source_response_hash &&
         existing.resolution_status === args.resolution_status &&
-        existing.operator === args.operator &&
-        existing.reconciled_at_utc === args.reconciled_at_utc;
+        existing.operator === args.operator;
       if (!same) {
         throw new Error(`ORPHAN_RECONCILIATION_ID_CONFLICT: ${args.reconciliation_id}`);
       }
-      return { ok: true, idempotent_retry: true, reconciliation_id: args.reconciliation_id };
+      return {
+        ok: true,
+        idempotent_retry: true,
+        reconciliation_id: args.reconciliation_id,
+        reconciled_at_utc: existing.reconciled_at_utc,
+      };
     }
     await ctx.db.insert("broker_orphan_reconciliations", args);
-    return { ok: true, idempotent_retry: false, reconciliation_id: args.reconciliation_id };
+    return {
+      ok: true,
+      idempotent_retry: false,
+      reconciliation_id: args.reconciliation_id,
+      reconciled_at_utc: args.reconciled_at_utc,
+    };
   },
 });
 
@@ -1229,41 +1238,100 @@ export const listBrokerOrphanReconciliations = internalQuery({
   },
 });
 
-export const resetDailyEquityBaseline = internalMutation({
+function getNewYorkDateAndMinutes(utcMs: number): { dateEt: string; weekday: string; minutesEt: number } {
+  const d = new Date(utcMs);
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    weekday: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).formatToParts(d);
+  const byType: Record<string, string> = {};
+  for (const p of parts) byType[p.type] = p.value;
+  const hour = Number(byType.hour === "24" ? "0" : byType.hour);
+  const minute = Number(byType.minute);
+  return {
+    dateEt: `${byType.year}-${byType.month}-${byType.day}`,
+    weekday: byType.weekday,
+    minutesEt: hour * 60 + minute,
+  };
+}
+
+function isUsEquityHolidayEt(dateEt: string): boolean {
+  const [yStr, mStr, dStr] = dateEt.split("-");
+  const y = Number(yStr);
+  const m = Number(mStr);
+  const d = Number(dStr);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  const dow = dt.getUTCDay(); // 0=Sun..6=Sat
+  const nthDow = (targetMonth: number, targetDow: number, n: number): number => {
+    const firstDow = new Date(Date.UTC(y, targetMonth - 1, 1)).getUTCDay();
+    return 1 + ((targetDow - firstDow + 7) % 7) + (n - 1) * 7;
+  };
+  const lastDow = (targetMonth: number, targetDow: number): number => {
+    const lastDate = new Date(Date.UTC(y, targetMonth, 0));
+    const ldow = lastDate.getUTCDay();
+    return lastDate.getUTCDate() - ((ldow - targetDow + 7) % 7);
+  };
+  const observed = (targetMonth: number, targetDay: number): string => {
+    const base = new Date(Date.UTC(y, targetMonth - 1, targetDay));
+    const bdow = base.getUTCDay();
+    if (bdow === 6) base.setUTCDate(base.getUTCDate() - 1);
+    else if (bdow === 0) base.setUTCDate(base.getUTCDate() + 1);
+    return base.toISOString().slice(0, 10);
+  };
+  // Good Friday (2 days before Gregorian Easter)
+  const a = y % 19;
+  const b = Math.floor(y / 100);
+  const c = y % 100;
+  const dE = Math.floor(b / 4);
+  const e = b % 4;
+  const f = Math.floor((b + 8) / 25);
+  const g = Math.floor((b - f + 1) / 3);
+  const h = (19 * a + b - dE - g + 15) % 30;
+  const i = Math.floor(c / 4);
+  const k = c % 4;
+  const l = (32 + 2 * e + 2 * i - h - k) % 7;
+  const mE = Math.floor((a + 11 * h + 22 * l) / 451);
+  const eMonth = Math.floor((h + l - 7 * mE + 114) / 31);
+  const eDay = ((h + l - 7 * mE + 114) % 31) + 1;
+  const goodFriday = new Date(Date.UTC(y, eMonth - 1, eDay - 2)).toISOString().slice(0, 10);
+
+  if (dateEt === observed(1, 1) || dateEt === observed(6, 19) || dateEt === observed(7, 4) || dateEt === observed(12, 25)) {
+    return true;
+  }
+  if (dateEt === goodFriday) return true;
+  if (m === 1 && d === nthDow(1, 1, 3)) return true; // MLK
+  if (m === 2 && d === nthDow(2, 1, 3)) return true; // Presidents
+  if (m === 5 && d === lastDow(5, 1)) return true; // Memorial
+  if (m === 9 && d === nthDow(9, 1, 1)) return true; // Labor
+  if (m === 11 && d === nthDow(11, 4, 4)) return true; // Thanksgiving
+  void dow;
+  return false;
+}
+
+export async function executeResetDailyEquityBaseline(
+  ctx: any,
   args: {
-    marks: v.array(
-      v.object({
-        symbol: v.string(),
-        price: v.string(),
-        quoted_at_utc: v.string(),
-      })
-    ),
-    trading_date_et: v.string(),
-    calendar_verified: v.boolean(),
-    reset_at_utc: v.string(),
-    max_mark_age_seconds: v.optional(v.number()),
-    operator: v.string(),
+    marks: Array<{ symbol: string; price: string; quoted_at_utc: string }>;
+    max_mark_age_seconds?: number;
+    operator: string;
   },
-  handler: async (ctx, args) => {
-    if (!args.calendar_verified) {
-      throw new Error("TRADING_CALENDAR_UNVERIFIED_FOR_DAILY_RESET");
+  resetMs: number
+) {
+    const resetUtc = new Date(resetMs).toISOString();
+    const { dateEt, weekday, minutesEt } = getNewYorkDateAndMinutes(resetMs);
+    if (weekday === "Sat" || weekday === "Sun" || isUsEquityHolidayEt(dateEt)) {
+      throw new Error(`DAILY_RESET_NON_TRADING_DAY: ${dateEt} (${weekday})`);
     }
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(args.trading_date_et)) {
-      throw new Error(`INVALID_TRADING_DATE_ET: ${args.trading_date_et}`);
-    }
-    const resetMs = Date.parse(args.reset_at_utc);
-    if (!Number.isFinite(resetMs)) {
-      throw new Error(`INVALID_RESET_TIMESTAMP: ${args.reset_at_utc}`);
-    }
-    const derivedEtDate = new Intl.DateTimeFormat("en-CA", {
-      timeZone: "America/New_York",
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-    }).format(new Date(resetMs));
-    if (derivedEtDate !== args.trading_date_et) {
+    // Session-open window only: 09:25 to 09:45 America/New_York
+    if (minutesEt < 565 || minutesEt > 585) {
       throw new Error(
-        `TRADING_DATE_ET_MISMATCH: supplied=${args.trading_date_et} derived_et=${derivedEtDate}`
+        `DAILY_RESET_OUTSIDE_SESSION_WINDOW: et_minutes=${minutesEt} (allowed 565..585 for 09:25-09:45 ET)`
       );
     }
 
@@ -1275,15 +1343,31 @@ export const resetDailyEquityBaseline = internalMutation({
 
     const ps = await ctx.db
       .query("portfolio_state")
-      .withIndex("by_account_key", (q) => q.eq("account_key", "primary"))
+      .withIndex("by_account_key", (q: any) => q.eq("account_key", "primary"))
       .first();
     if (!ps) {
       throw new Error("PORTFOLIO_STATE_MISSING_FOR_DAILY_RESET");
     }
-    if (ps.last_daily_reset_date_et && derivedEtDate <= ps.last_daily_reset_date_et) {
+    if (ps.last_daily_reset_date_et && dateEt <= ps.last_daily_reset_date_et) {
       throw new Error(
-        `DAILY_RESET_ALREADY_APPLIED_OR_BACKWARD: requested=${derivedEtDate} last=${ps.last_daily_reset_date_et}`
+        `DAILY_RESET_ALREADY_APPLIED_OR_BACKWARD: requested=${dateEt} last=${ps.last_daily_reset_date_et}`
       );
+    }
+
+    // Reject if any fill or order intent already exists for today's ET trading date
+    const recentFills = await ctx.db.query("fill_events").order("desc").take(20);
+    for (const f of recentFills) {
+      const fTs = Date.parse(f.processed_at_utc ?? f.timestamp_utc ?? "");
+      if (Number.isFinite(fTs) && getNewYorkDateAndMinutes(fTs).dateEt === dateEt) {
+        throw new Error(`DAILY_RESET_REJECTED_ACTIVITY_EXISTS_TODAY: fill_uid=${f.fill_uid} date=${dateEt}`);
+      }
+    }
+    const recentOrders = await ctx.db.query("order_intents").order("desc").take(20);
+    for (const o of recentOrders) {
+      const oTs = Date.parse(o.created_at_utc);
+      if (Number.isFinite(oTs) && getNewYorkDateAndMinutes(oTs).dateEt === dateEt) {
+        throw new Error(`DAILY_RESET_REJECTED_ACTIVITY_EXISTS_TODAY: order=${o.intent_id} date=${dateEt}`);
+      }
     }
 
     const markMap = new Map<string, bigint>();
@@ -1337,17 +1421,46 @@ export const resetDailyEquityBaseline = internalMutation({
     await ctx.db.patch(ps._id, {
       start_of_day_equity: formatFixed12(eqFixed),
       peak_equity: formatFixed12(nextPeak),
-      last_daily_reset_date_et: derivedEtDate,
-      updated_at_utc: args.reset_at_utc,
+      last_daily_reset_date_et: dateEt,
+      updated_at_utc: resetUtc,
       state_revision: nextRev,
+    });
+    await ctx.db.insert("daily_reset_audit", {
+      reset_id: `reset-${dateEt}-r${nextRev}`,
+      trading_date_et: dateEt,
+      derived_equity: formatFixed12(eqFixed),
+      old_start_of_day_equity: ps.start_of_day_equity,
+      new_start_of_day_equity: formatFixed12(eqFixed),
+      old_peak_equity: ps.peak_equity,
+      new_peak_equity: formatFixed12(nextPeak),
+      state_revision: nextRev,
+      operator: args.operator,
+      reset_at_utc: resetUtc,
     });
     return {
       ok: true,
-      trading_date_et: derivedEtDate,
+      trading_date_et: dateEt,
       start_of_day_equity: formatFixed12(eqFixed),
       peak_equity: formatFixed12(nextPeak),
       state_revision: nextRev,
+      reset_at_utc: resetUtc,
     };
+}
+
+export const resetDailyEquityBaseline = internalMutation({
+  args: {
+    marks: v.array(
+      v.object({
+        symbol: v.string(),
+        price: v.string(),
+        quoted_at_utc: v.string(),
+      })
+    ),
+    max_mark_age_seconds: v.optional(v.number()),
+    operator: v.string(),
+  },
+  handler: async (ctx, args) => {
+    return await executeResetDailyEquityBaseline(ctx, args, Date.now());
   },
 });
 
@@ -1365,7 +1478,7 @@ export const savePortfolioState = internalMutation({
   handler: async (ctx, args) => {
     const ps = await ctx.db
       .query("portfolio_state")
-      .withIndex("by_account_key", (q) => q.eq("account_key", "primary"))
+      .withIndex("by_account_key", (q: any) => q.eq("account_key", "primary"))
       .first();
     if (ps) {
       const nextRev = (ps.state_revision ?? 0) + 1;

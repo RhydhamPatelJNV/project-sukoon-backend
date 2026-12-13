@@ -1372,7 +1372,10 @@ class PaperPortfolio:
             if not isinstance(meta, dict):
                 raise ValueError(f"INVALID_MARK_ENTRY: symbol={sym}")
 
-            feed = str(meta.get("feed") or "iex").strip().lower()
+            raw_feed = meta.get("feed")
+            if not isinstance(raw_feed, str) or not raw_feed.strip():
+                raise ValueError(f"MISSING_MARK_FEED: symbol={sym} explicit trusted feed required")
+            feed = raw_feed.strip().lower()
             if feed not in self.TRUSTED_MARK_FEEDS:
                 raise ValueError(f"UNTRUSTED_MARK_FEED: symbol={sym} feed={feed}")
 
@@ -1474,7 +1477,8 @@ class PaperPortfolio:
     ) -> Dict[str, Any]:
         """
         Authoritative once-per-trading-day baseline reset in America/New_York using the configured
-        trading calendar. Never lowers peak_equity and fails closed if unverified.
+        trading calendar. Permitted only during the session-open window (09:25-09:45 ET) before any
+        order/fill or loss event for that trading day. Never lowers peak_equity and fails closed.
         """
         from sukoon.core.clock import USMarketCalendar
 
@@ -1483,15 +1487,34 @@ class PaperPortfolio:
             if not rec.is_synchronized:
                 raise RuntimeError(f"DAILY_RESET_BLOCKED_UNSYNCHRONIZED: {rec.position_mismatches}")
 
-        now_dt = datetime.now(timezone.utc)
+        clock_obj = getattr(self, "clock", None)
+        now_dt = clock_obj.now() if clock_obj is not None else datetime.now(timezone.utc)
         ny_dt = now_dt.astimezone(USMarketCalendar.get_eastern_tz(now_dt))
         ny_date = ny_dt.date()
         if USMarketCalendar.get_session_bounds_et(ny_date) is None:
             raise RuntimeError(f"DAILY_RESET_NON_TRADING_DAY: {ny_date.isoformat()}")
+        et_minutes = ny_dt.hour * 60 + ny_dt.minute
+        if et_minutes < 565 or et_minutes > 585:
+            raise RuntimeError(f"DAILY_RESET_OUTSIDE_SESSION_WINDOW: et_minutes={et_minutes} (allowed 565..585)")
+
+        trading_date_et = ny_date.isoformat()
+        if getattr(self, "_last_daily_reset_date_et", None) and trading_date_et <= self._last_daily_reset_date_et:
+            raise RuntimeError(f"DAILY_RESET_ALREADY_APPLIED_OR_BACKWARD: {trading_date_et}")
+        # Reject if any order or fill already exists on today's ET date
+        for ord_obj in self.orders.values():
+            raw_ots = getattr(ord_obj, "created_at_utc", None)
+            if raw_ots:
+                o_dt = datetime.fromisoformat(str(raw_ots).replace("Z", "+00:00"))
+                if o_dt.astimezone(USMarketCalendar.get_eastern_tz(o_dt)).date() == ny_date:
+                    raise RuntimeError(f"DAILY_RESET_REJECTED_ACTIVITY_EXISTS_TODAY: order={ord_obj.order_id}")
+        for h_item in self.history:
+            raw_hts = h_item.get("filled_at_utc") or h_item.get("created_at_utc")
+            if raw_hts:
+                h_dt = datetime.fromisoformat(str(raw_hts).replace("Z", "+00:00"))
+                if h_dt.astimezone(USMarketCalendar.get_eastern_tz(h_dt)).date() == ny_date:
+                    raise RuntimeError(f"DAILY_RESET_REJECTED_ACTIVITY_EXISTS_TODAY: history={h_item.get('order_id')}")
 
         marks_payload = self._validate_trusted_marks(trusted_marks, now_dt, max_mark_age_seconds=max_mark_age_seconds)
-        trading_date_et = ny_date.isoformat()
-        reset_utc = now_dt.isoformat()
 
         if self.ledger is not None and getattr(self.ledger, "backend_type", "sqlite") == "convex":
             if self.ledger.convex is None:
@@ -1500,9 +1523,6 @@ class PaperPortfolio:
                 "sukoon:resetDailyEquityBaseline",
                 {
                     "marks": marks_payload,
-                    "trading_date_et": trading_date_et,
-                    "calendar_verified": True,
-                    "reset_at_utc": reset_utc,
                     "max_mark_age_seconds": max_mark_age_seconds,
                     "operator": operator,
                 },
@@ -1512,6 +1532,7 @@ class PaperPortfolio:
             self.start_of_day_equity = float(Decimal(str(res["start_of_day_equity"])))
             self.peak_equity = float(Decimal(str(res["peak_equity"])))
             self.state_revision = int(res["state_revision"])
+            self._last_daily_reset_date_et = str(res.get("trading_date_et") or trading_date_et)
             return res
 
         mark_map = {m["symbol"]: Decimal(m["price"]) for m in marks_payload}
@@ -1548,26 +1569,33 @@ class PaperPortfolio:
         current_prices: Optional[Dict[str, float]] = None,
         max_reconcile_age_seconds: float = 15.0,
         trusted_marks: Optional[Dict[str, Dict[str, Any]]] = None,
+        require_complete_marks: bool = False,
     ) -> Dict[str, Any]:
         """
         Calculates verified, un-fabricated risk inputs for Sukoon Guardian (Section 5 & 8.2).
-        Never reuses stale broker reconciliation in BROKER_CONNECTED_PAPER mode and never
-        advances peak_equity only in memory.
+        Never reuses stale broker reconciliation in BROKER_CONNECTED_PAPER mode, never substitutes
+        cost basis for missing market marks on execution paths, and preserves full Decimal precision
+        for intraday loss and trailing drawdown comparisons.
         """
         if trusted_marks is not None:
             mtm_res = self.sync_peak_equity_mtm(trusted_marks)
-            equity = float(Decimal(str(mtm_res["derived_equity"])))
+            eq_dec = Decimal(str(mtm_res["derived_equity"]))
+        elif require_complete_marks or self.execution_mode == "BROKER_CONNECTED_PAPER":
+            raise ValueError("MISSING_TRUSTED_MARKS: complete fresh trusted marks required for risk check")
         else:
             prices = current_prices or {}
-            equity = self.get_equity(prices)
+            eq_dec = Decimal(str(self.get_equity(prices)))
 
-        intraday_loss_pct = 0.0
-        if self.start_of_day_equity > 0 and equity < self.start_of_day_equity:
-            intraday_loss_pct = round((self.start_of_day_equity - equity) / self.start_of_day_equity, 4)
+        sod_dec = Decimal(str(self.start_of_day_equity))
+        peak_dec = Decimal(str(self.peak_equity))
 
-        trailing_drawdown_pct = 0.0
-        if self.peak_equity > 0 and equity < self.peak_equity:
-            trailing_drawdown_pct = round((self.peak_equity - equity) / self.peak_equity, 4)
+        intraday_loss_dec = Decimal("0")
+        if sod_dec > Decimal("0") and eq_dec < sod_dec:
+            intraday_loss_dec = (sod_dec - eq_dec) / sod_dec
+
+        trailing_dd_dec = Decimal("0")
+        if peak_dec > Decimal("0") and eq_dec < peak_dec:
+            trailing_dd_dec = (peak_dec - eq_dec) / peak_dec
 
         is_reconciled = True
         reconcile_age = 0.0
@@ -1583,15 +1611,20 @@ class PaperPortfolio:
             is_reconciled = self.last_reconciliation_report.is_synchronized
 
         return {
-            "portfolio_equity": round(equity, 2),
+            "portfolio_equity": float(eq_dec),
+            "portfolio_equity_display": round(float(eq_dec), 2),
             "cash": round(self.cash, 2),
-            "start_of_day_equity": round(self.start_of_day_equity, 2),
-            "peak_equity": round(self.peak_equity, 2),
+            "start_of_day_equity": float(sod_dec),
+            "peak_equity": float(peak_dec),
             "realized_pnl": str(self.realized_pnl),
             "total_fees": str(self.total_fees),
             "net_realized_pnl": str(self.net_realized_pnl),
-            "intraday_loss_pct": intraday_loss_pct,
-            "trailing_drawdown_pct": trailing_drawdown_pct,
+            "intraday_loss_pct": float(intraday_loss_dec),
+            "trailing_drawdown_pct": float(trailing_dd_dec),
+            "intraday_loss_pct_exact": str(intraday_loss_dec),
+            "trailing_drawdown_pct_exact": str(trailing_dd_dec),
+            "intraday_loss_pct_display": round(float(intraday_loss_dec), 4),
+            "trailing_drawdown_pct_display": round(float(trailing_dd_dec), 4),
             "is_reconciled": is_reconciled,
             "reconciliation_age_seconds": round(reconcile_age, 2),
             "execution_mode": self.execution_mode,
@@ -1984,6 +2017,7 @@ class PaperPortfolio:
         operator: str,
         expected_account_id: str,
         reconciled_at_utc: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Auditable reconciliation for a broker order that has no local order_intents row.
@@ -2074,7 +2108,8 @@ class PaperPortfolio:
 
         source_hash = hashlib.sha256(json.dumps(bo, sort_keys=True, default=str).encode("utf-8")).hexdigest()
         now_str = reconciled_at_utc or datetime.now(timezone.utc).isoformat()
-        rec_id = f"orphan-{hashlib.sha256(f'{account_id}|{b_id}|{source_hash}'.encode('utf-8')).hexdigest()[:16]}"
+        idem_basis = f"{account_id}|{b_id}|{idempotency_key}" if idempotency_key else f"{account_id}|{b_id}|{source_hash}"
+        rec_id = f"orphan-{hashlib.sha256(idem_basis.encode('utf-8')).hexdigest()[:16]}"
 
         if b_status in self.ALLOWED_TERMINAL_ZERO_FILL_STATUSES and filled_qty_dec == Decimal("0"):
             resolution_status = "TERMINAL_ZERO_FILL_RESOLVED"
@@ -2106,7 +2141,11 @@ class PaperPortfolio:
         if self.ledger is not None:
             if getattr(self.ledger, "backend_type", "sqlite") == "convex" and self.ledger.convex is not None:
                 convex_args = {k: v for k, v in rec_doc.items() if v is not None}
-                self.ledger.convex.mutation("sukoon:recordBrokerOrphanReconciliation", convex_args)
+                c_res = self.ledger.convex.mutation("sukoon:recordBrokerOrphanReconciliation", convex_args)
+                if isinstance(c_res, dict) and c_res.get("reconciled_at_utc"):
+                    rec_doc["reconciled_at_utc"] = str(c_res["reconciled_at_utc"])
+                if isinstance(c_res, dict) and c_res.get("idempotent_retry"):
+                    rec_doc["idempotent_retry"] = True
             else:
                 with self.ledger.begin_immediate() as conn:
                     existing = conn.execute(
@@ -2121,10 +2160,12 @@ class PaperPortfolio:
                     if existing is not None:
                         expected_tuple = (
                             b_id, b_cid or None, b_sym, b_side, str(req_qty_dec), str(filled_qty_dec),
-                            filled_avg, b_status, account_id, source_hash, resolution_status, operator, now_str,
+                            filled_avg, b_status, account_id, source_hash, resolution_status, operator,
                         )
-                        if tuple(existing) != expected_tuple:
+                        if tuple(existing[:12]) != expected_tuple:
                             raise ValueError(f"ORPHAN_RECONCILIATION_ID_CONFLICT: {rec_id}")
+                        rec_doc["reconciled_at_utc"] = str(existing[12])
+                        rec_doc["idempotent_retry"] = True
                     else:
                         conn.execute(
                             """

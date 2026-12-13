@@ -342,6 +342,13 @@ class AutonomousTrader:
         self.last_scan_utc = now_str
         scan_gen = self.execution_control.generation if self.execution_control else None
         quotes = self.fetch_market_quotes()
+        open_syms = [
+            str(s).upper()
+            for s, qty_v in getattr(self.portfolio, "positions", {}).items()
+            if float(qty_v) > 0 and str(s).upper() not in quotes
+        ]
+        if open_syms:
+            quotes.update(self.fetch_market_quotes(open_syms))
 
         # Check market calendar status (Section 5: separate research availability from order eligibility)
         mkt_status = USMarketCalendar.current_status()
@@ -587,20 +594,19 @@ class AutonomousTrader:
                     trusted_marks = {
                         s.upper(): {
                             "price": q_item["mid"],
-                            "quoted_at_utc": datetime.fromtimestamp(float(q_item["timestamp_epoch"]), tz=timezone.utc).isoformat(),
-                            "feed": str(q_item.get("feed") or "iex"),
+                            "quoted_at_utc": (
+                                q_item.get("timestamp_utc")
+                                or datetime.fromtimestamp(float(q_item["timestamp_epoch"]), tz=timezone.utc).isoformat()
+                            ),
+                            "feed": str(q_item.get("feed") or "").strip().lower(),
                         }
                         for s, q_item in quotes.items()
                         if float(q_item.get("timestamp_epoch", 0.0)) > 0 and float(q_item.get("mid", 0.0)) > 0
                     }
-                    all_covered = all(
-                        sym_k.upper() in trusted_marks
-                        for sym_k, qty_v in self.portfolio.positions.items()
-                        if float(qty_v) > 0
-                    )
                     risk_metrics = self.portfolio.get_risk_metrics(
                         {s: q_item["mid"] for s, q_item in quotes.items()},
-                        trusted_marks=trusted_marks if (trusted_marks and all_covered) else None,
+                        trusted_marks=trusted_marks,
+                        require_complete_marks=True,
                     )
                     pending_exp = self.portfolio.get_pending_exposure(sym)
                     decision = self.guardian.evaluate_order(

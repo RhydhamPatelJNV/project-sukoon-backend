@@ -14,6 +14,7 @@ import math
 import os
 from dataclasses import asdict
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Deque, Dict, List, Optional, Tuple
 
 from sukoon.data.symbols import SymbolMaster
@@ -166,15 +167,21 @@ class SukoonGuardianEngine:
         if not checks["broker_reconciled"]:
             veto_reasons.append("VETO: Unreconciled broker state detected. Safe mode active.")
 
-        # Interlock 3: Drawdown Floor & Daily Loss Limit
-        checks["trailing_drawdown_ok"] = math.isfinite(trailing_drawdown_pct) and trailing_drawdown_pct < self.policy.max_drawdown_pct
+        # Interlock 3: Drawdown Floor & Daily Loss Limit (exact unrounded Decimal comparison)
+        trailing_ok = math.isfinite(trailing_drawdown_pct) and (
+            Decimal(str(trailing_drawdown_pct)) < Decimal(str(self.policy.max_drawdown_pct))
+        )
+        checks["trailing_drawdown_ok"] = trailing_ok
         if not checks["trailing_drawdown_ok"]:
             self.kill_switch.engage(
                 f"Trailing drawdown {trailing_drawdown_pct:.2%} breached {self.policy.max_drawdown_pct:.2%}"
             )
             veto_reasons.append(f"VETO: Max drawdown limit breached ({trailing_drawdown_pct:.2%}).")
 
-        checks["daily_loss_ok"] = math.isfinite(intraday_loss_pct) and intraday_loss_pct < self.policy.daily_loss_limit_pct
+        daily_ok = math.isfinite(intraday_loss_pct) and (
+            Decimal(str(intraday_loss_pct)) < Decimal(str(self.policy.daily_loss_limit_pct))
+        )
+        checks["daily_loss_ok"] = daily_ok
         if not checks["daily_loss_ok"]:
             veto_reasons.append(f"VETO: Daily loss limit breached ({intraday_loss_pct:.2%}). Trading halted for day.")
 

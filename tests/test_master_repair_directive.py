@@ -157,7 +157,7 @@ class TestFreshReconciliation(unittest.TestCase):
 
         # Force stale reconciliation timestamp
         port._last_reconcile_epoch = 1.0
-        metrics = port.get_risk_metrics(max_reconcile_age_seconds=5.0)
+        metrics = port.get_risk_metrics(trusted_marks={}, max_reconcile_age_seconds=5.0)
         self.assertTrue(metrics["is_reconciled"])
         self.assertEqual(broker.fetch_account_checked.call_count, 1)
 

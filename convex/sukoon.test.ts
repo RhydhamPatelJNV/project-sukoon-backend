@@ -1,9 +1,9 @@
 /// <reference types="vite/client" />
 import { convexTest } from "convex-test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import schema from "./schema";
 import { internal } from "./_generated/api";
-import { parseFixed12, formatFixed12 } from "./sukoon";
+import { parseFixed12, formatFixed12, executeResetDailyEquityBaseline } from "./sukoon";
 
 const modules = import.meta.glob("./**/*.ts");
 
@@ -2099,37 +2099,55 @@ describe("Convex Sukoon core & governance invariants", () => {
       })
     ).rejects.toThrow(/DUPLICATE_MARK_SYMBOL/);
 
-    // 7. Authoritative daily reset derives equity from cash+positions+marks and America/New_York date
+    // 7. Authoritative daily reset: server-derived time/date/equity, session-open window, holiday/weekend, DST, audit
+    // Weekend (Saturday 2026-01-03 09:30 EST) rejected
     await expect(
-      t.mutation(internal.sukoon.resetDailyEquityBaseline, {
-        marks: [],
-        trading_date_et: "2026-01-02",
-        calendar_verified: true,
-        reset_at_utc: "2026-01-03T14:30:00Z",
-        operator: "cron",
-      })
-    ).rejects.toThrow(/TRADING_DATE_ET_MISMATCH/);
+      t.run((ctx) =>
+        executeResetDailyEquityBaseline(ctx, { marks: [], operator: "cron" }, Date.parse("2026-01-03T14:30:00Z"))
+      )
+    ).rejects.toThrow(/DAILY_RESET_NON_TRADING_DAY/);
 
-    const rst = await t.mutation(internal.sukoon.resetDailyEquityBaseline, {
-      marks: [],
-      trading_date_et: "2026-01-03",
-      calendar_verified: true,
-      reset_at_utc: "2026-01-03T14:30:00Z",
-      operator: "cron",
-    });
+    // Holiday (Thursday 2026-01-01 09:30 EST, New Year's Day) rejected
+    await expect(
+      t.run((ctx) =>
+        executeResetDailyEquityBaseline(ctx, { marks: [], operator: "cron" }, Date.parse("2026-01-01T14:30:00Z"))
+      )
+    ).rejects.toThrow(/DAILY_RESET_NON_TRADING_DAY/);
+
+    // Outside session-open window on valid trading day (Monday 2026-01-05 09:24 EST / 09:46 EST / 12:00 EST) rejected
+    for (const iso of ["2026-01-05T14:24:00Z", "2026-01-05T14:46:00Z", "2026-01-05T17:00:00Z"]) {
+      await expect(
+        t.run((ctx) => executeResetDailyEquityBaseline(ctx, { marks: [], operator: "cron" }, Date.parse(iso)))
+      ).rejects.toThrow(/DAILY_RESET_OUTSIDE_SESSION_WINDOW/);
+    }
+
+    // Valid session-open window (Monday 2026-01-05 09:30 EST = 14:30 UTC) succeeds & records audit
+    const rst = await t.run((ctx) =>
+      executeResetDailyEquityBaseline(ctx, { marks: [], operator: "cron" }, Date.parse("2026-01-05T14:30:00Z"))
+    );
+    expect(rst.trading_date_et).toBe("2026-01-05");
     expect(rst.start_of_day_equity).toBe("10035.5");
     expect(rst.peak_equity).toBe("10035.5");
+
+    // Duplicate same-day reset rejected
     await expect(
-      t.mutation(internal.sukoon.resetDailyEquityBaseline, {
-        marks: [],
-        trading_date_et: "2026-01-03",
-        calendar_verified: true,
-        reset_at_utc: "2026-01-03T15:00:00Z",
-        operator: "cron",
-      })
+      t.run((ctx) =>
+        executeResetDailyEquityBaseline(ctx, { marks: [], operator: "cron" }, Date.parse("2026-01-05T14:35:00Z"))
+      )
     ).rejects.toThrow(/DAILY_RESET_ALREADY_APPLIED_OR_BACKWARD/);
 
-    // 8. Durable broker orphan reconciliation invariants & 13-field conflict rejection
+    // DST spring-forward boundary (Monday 2026-03-09 09:30 EDT = 13:30 UTC) succeeds
+    const rstDst = await t.run((ctx) =>
+      executeResetDailyEquityBaseline(ctx, { marks: [], operator: "cron" }, Date.parse("2026-03-09T13:30:00Z"))
+    );
+    expect(rstDst.trading_date_et).toBe("2026-03-09");
+    expect(rstDst.start_of_day_equity).toBe("10035.5");
+
+    // Verify append-only daily_reset_audit rows were written
+    const auditCount = await t.run(async (ctx) => (await ctx.db.query("daily_reset_audit").collect()).length);
+    expect(auditCount).toBe(2);
+
+    // 8. Durable broker orphan reconciliation invariants & idempotent retry preserving reconciled_at_utc
     await expect(
       t.mutation(internal.sukoon.recordBrokerOrphanReconciliation, {
         reconciliation_id: "orphan-bad-1",
@@ -2164,6 +2182,7 @@ describe("Convex Sukoon core & governance invariants", () => {
       reconciled_at_utc: "2026-01-03T15:05:00Z",
     });
     expect(orp1.idempotent_retry).toBe(false);
+    // Retry with later wall-clock reconciled_at_utc succeeds idempotently and preserves original timestamp
     const orpRetry = await t.mutation(internal.sukoon.recordBrokerOrphanReconciliation, {
       reconciliation_id: "orphan-test-1",
       broker_order_id: "c275680c-b70a-4077-bf06-92cad3164d65",
@@ -2177,9 +2196,10 @@ describe("Convex Sukoon core & governance invariants", () => {
       source_response_hash: "abc123",
       resolution_status: "TERMINAL_ZERO_FILL_RESOLVED",
       operator: "AUTHENTICATED_OPERATOR",
-      reconciled_at_utc: "2026-01-03T15:05:00Z",
+      reconciled_at_utc: "2026-01-03T15:10:00Z",
     });
     expect(orpRetry.idempotent_retry).toBe(true);
+    expect(orpRetry.reconciled_at_utc).toBe("2026-01-03T15:05:00Z");
     await expect(
       t.mutation(internal.sukoon.recordBrokerOrphanReconciliation, {
         reconciliation_id: "orphan-test-1",

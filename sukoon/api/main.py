@@ -42,6 +42,7 @@ from sukoon.api.session_auth import (
 )
 
 from sukoon.core.clock import USMarketCalendar
+from sukoon.core.convex_store import ConvexStorageError
 from sukoon.core.events import EventEnvelope, EventType
 from sukoon.core.ledger import EventLedger
 from sukoon.cortex.catalog import get_specialist, list_all_specialists
@@ -58,7 +59,7 @@ from sukoon.ops.safe_mode import SystemStateManager, IncidentClass, SafeModeMana
 from sukoon.adapters.finnhub_news import FinnhubNewsAdapter
 from sukoon.evolution.strategy_manager import StrategyEvolutionManager
 from sukoon.orders.models import Order, OrderAction, OrderType
-from sukoon.orders.paper_adapter import PaperPortfolio
+from sukoon.orders.paper_adapter import PaperPortfolio, PersistenceError
 
 # Initialize FastAPI App
 app = FastAPI(
@@ -704,10 +705,12 @@ def reconcile_orphan_order(
     if not expected_account_id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="expected_account_id is required")
     try:
+        idem_key = str(payload.get("idempotency_key") or "").strip() or None
         res = paper_portfolio.reconcile_broker_orphan(
             broker_order_id=broker_order_id,
             operator=_auth,
             expected_account_id=expected_account_id,
+            idempotency_key=idem_key,
         )
     except Exception as e:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
@@ -765,9 +768,11 @@ def submit_paper_order(req: PaperOrderRequest, _auth: str = Depends(require_oper
             detail=f"Execution blocked until startup recovery and readiness gates pass: {reason}"
         )
 
-    # 1. Fetch & validate live market quote (never synthesize bid/ask from req.limit_price)
+    # 1. Fetch & validate live market quotes for the target symbol and all open positions
     sym_upper = req.symbol.upper()
-    live_quotes = autonomous_trader.fetch_market_quotes([sym_upper])
+    open_syms = {s.upper() for s, qty_v in paper_portfolio.positions.items() if float(qty_v) > 0}
+    quote_syms = sorted(open_syms | {sym_upper})
+    live_quotes = autonomous_trader.fetch_market_quotes(quote_syms)
     q = live_quotes.get(sym_upper)
 
     if q and q.get("bid", 0.0) > 0 and q.get("ask", 0.0) > 0:
@@ -815,14 +820,32 @@ def submit_paper_order(req: PaperOrderRequest, _auth: str = Depends(require_oper
     # 3-5. Atomically evaluate Guardian, verify token, persist intent, and dispatch under ExecutionControl lock
     def _atomic_guard_and_dispatch(_ctx):
         mark_p = (market_bid + market_ask) / 2.0
-        q_ts = (q or {}).get("timestamp_utc") or (datetime.now(timezone.utc) - timedelta(seconds=quote_age)).isoformat()
-        feed_src = str((q or {}).get("feed") or "unknown").lower()
-        t_marks = None
-        if mark_p > 0 and feed_src in paper_portfolio.TRUSTED_MARK_FEEDS:
-            open_syms = {s.upper() for s, qty_v in paper_portfolio.positions.items() if float(qty_v) > 0}
-            if open_syms.issubset({sym_upper}):
-                t_marks = {sym_upper: {"price": mark_p, "quoted_at_utc": q_ts, "feed": feed_src}}
-        risk_metrics = paper_portfolio.get_risk_metrics({sym_upper: mark_p}, trusted_marks=t_marks)
+        feed_src = str((q or {}).get("feed") or "").strip().lower()
+        t_marks: Optional[Dict[str, Dict[str, Any]]] = None
+        if live_quotes:
+            t_marks = {}
+            for s_k, q_item in live_quotes.items():
+                s_u = str(s_k).upper()
+                q_bid = float(q_item.get("bid", 0.0) or 0.0)
+                q_ask = float(q_item.get("ask", 0.0) or 0.0)
+                q_mid = float(q_item.get("mid", 0.0) or 0.0)
+                if q_mid <= 0 and q_bid > 0 and q_ask > 0:
+                    q_mid = (q_bid + q_ask) / 2.0
+                q_ts_item = q_item.get("timestamp_utc")
+                if not q_ts_item and float(q_item.get("timestamp_epoch", 0.0) or 0.0) > 0:
+                    q_ts_item = datetime.fromtimestamp(float(q_item["timestamp_epoch"]), tz=timezone.utc).isoformat()
+                q_feed = str(q_item.get("feed") or "").strip().lower()
+                t_marks[s_u] = {
+                    "price": q_mid,
+                    "quoted_at_utc": q_ts_item,
+                    "feed": q_feed,
+                }
+        require_marks = getattr(paper_portfolio, "execution_mode", "") == "BROKER_CONNECTED_PAPER"
+        risk_metrics = paper_portfolio.get_risk_metrics(
+            {sym_upper: mark_p},
+            trusted_marks=t_marks,
+            require_complete_marks=require_marks,
+        )
         pending_exp = paper_portfolio.get_pending_exposure(sym_upper)
         decision = guardian.evaluate_order(
             order=order,
@@ -864,6 +887,8 @@ def submit_paper_order(req: PaperOrderRequest, _auth: str = Depends(require_oper
         atomic_out = execution_control.execute_atomic_submission(_atomic_guard_and_dispatch)
     except HTTPException:
         raise
+    except (PersistenceError, ConvexStorageError) as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
     except RuntimeError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
     except ValueError as exc:

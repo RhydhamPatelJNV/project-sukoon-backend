@@ -128,6 +128,21 @@ export default defineSchema({
     .index("by_reconciliation_id", ["reconciliation_id"])
     .index("by_broker_order_id", ["broker_order_id"]),
 
+  daily_reset_audit: defineTable({
+    reset_id: v.string(),
+    trading_date_et: v.string(),
+    derived_equity: v.string(),
+    old_start_of_day_equity: v.string(),
+    new_start_of_day_equity: v.string(),
+    old_peak_equity: v.string(),
+    new_peak_equity: v.string(),
+    state_revision: v.number(),
+    operator: v.string(),
+    reset_at_utc: v.string(),
+  })
+    .index("by_trading_date_et", ["trading_date_et"])
+    .index("by_reset_id", ["reset_id"]),
+
   fifo_lots: defineTable({
     lot_id: v.string(),
     symbol: v.string(),
